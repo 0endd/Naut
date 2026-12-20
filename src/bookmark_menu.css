@@ -1,0 +1,134 @@
+/* Keep the inline bookmarks independent of the browser's header and tab styling. */
+#bookmarkBar{flex:0 0 auto;max-width:min(36vw,580px);gap:0;overflow:hidden;height:28px}
+#bookmarkBar button{height:26px;max-width:170px;gap:5px;padding:0 6px;font-size:12.5px;color:var(--text)}
+#bookmarkBar svg{height:15px;width:15px;color:var(--sub)}
+#bookmarkBar button[aria-expanded=true],.bookmarkPopup button[aria-expanded=true]{background:var(--hover);color:var(--accent)}
+#bookmarkBar .drop{box-shadow:inset 2px 0 var(--accent)}
+#bookmarkBar #bookmarkOverflow{width:28px;gap:0}
+#bookmarkBar span,.subfolder span,#currentFolder,.bookmarkPopup button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bookmarkPopup{position:fixed;z-index:6;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;min-width:225px;max-width:min(400px,calc(100vw - 16px));max-height:calc(100vh - var(--header) - 8px);padding:5px;background:var(--surface);border:1px solid var(--line);border-radius:10px;color:var(--text);font-size:13px}
+.bookmarkPopup button{width:100%;display:flex;justify-content:flex-start;gap:8px;padding:5px 9px;min-height:29px;text-align:left}
+.bookmarkPopup button:is(:hover,:focus-visible){background:var(--hover)}
+.bookmarkPopup svg{width:16px;height:16px;color:var(--sub)}
+.bookmarkPopup .folder{color:var(--accent)}
+.bookmarkPopup .chevron{width:13px;margin-left:auto}
+
+#toolbar [data-op="privacy"][aria-expanded=true]{background:var(--hover);color:var(--accent)}
+#quickSettings{width:284px;padding:6px;border-radius:12px;max-height:calc(100vh - var(--header) - 14px)}
+#quickSettings .quickSection{padding:7px 10px 3px;color:var(--sub);font-weight:600;font-size:11px;letter-spacing:.05em;text-transform:uppercase}
+#quickSettings .quickLinks{display:grid;grid-template-columns:1fr 1fr}
+#quickSettings .quickLinks button{font-size:12px;gap:6px}
+#quickSettings [data-toggle]{min-height:30px;padding:5px 10px}
+.quickHeading{font-weight:600;padding:7px 10px 8px;font-size:14px}
+#quickSettings button{gap:10px;padding:7px 10px;min-height:34px}
+#quickSettings button[aria-checked=true] svg{color:var(--accent)}
+:is(#quickSettings,#downloadsMenu) i{width:28px;height:16px;border-radius:10px;margin-left:auto;flex:none;background:color-mix(in srgb,var(--sub) 48%,var(--field))}
+:is(#quickSettings,#downloadsMenu) i:before{content:'';display:block;margin:3px;width:10px;height:10px;border-radius:50%;background:var(--text)}
+:is(#quickSettings,#downloadsMenu) [aria-checked=true] i{background:var(--accent)}
+:is(#quickSettings,#downloadsMenu) [aria-checked=true] i:before{background:var(--field);transform:translateX(12px)}
+#quickSettings .historyItem{border-top:1px solid var(--line);margin-top:5px;border-radius:0 0 7px 7px}
+#quickSettings kbd{margin-left:auto;font:12px 'Segoe UI',sans-serif;color:var(--sub)}
+.quickZoom{display:flex;align-items:center;padding:4px 5px 4px 10px;border-radius:7px;background:var(--field);margin-bottom:5px}
+#quickSettings .quickZoom button{width:28px;min-height:26px;justify-content:center;padding:0}
+#quickSettings .quickZoom button:first-child{margin-left:auto}
+#quickSettings .quickZoom button:nth-child(2){width:46px;font-variant-numeric:tabular-nums}
+@media(prefers-reduced-motion:no-preference){
+ .motion #quickSettings{animation:quickAppear .12s ease-out}
+ .motion :is(#quickSettings,#downloadsMenu) i:before{transition:transform .14s ease-out}
+ @keyframes quickAppear{from{opacity:0}to{opacity:1}}
+}
+#downloadsBtn{position:relative}
+#downloadsBtn.unread:not(.downloading):after{content:'';position:absolute;top:3px;right:4px;width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--bar)}
+#downloadsBtn .dlRing{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;opacity:0;transform:rotate(-90deg)}
+#downloadsBtn.downloading .dlRing{opacity:1}
+#downloadsBtn .dlRing circle{fill:none;stroke-width:2}
+#downloadsBtn .dlRing .ringTrack{stroke:color-mix(in srgb,var(--text) 14%,transparent)}
+#downloadsBtn .dlRing .ringFill{stroke:var(--accent);stroke-linecap:round;stroke-dasharray:72.257;stroke-dashoffset:var(--dl-offset,72.257)}
+#downloadsBtn.downloading.indeterminate .dlRing{animation:dlSpin 1.05s linear infinite}
+#downloadsBtn.downloading.indeterminate .dlRing .ringFill{stroke-dasharray:22 52;stroke-dashoffset:0}
+@keyframes dlSpin{from{transform:rotate(-90deg)}to{transform:rotate(270deg)}}
+#downloadsBtn[aria-expanded=true],.incognito #privateBtn{background:var(--hover);color:var(--accent)}
+
+#downloadsMenu{width:336px;padding:6px;border-radius:12px}
+#downloadsMenu .downloadsHeader{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#downloadsMenu .clearDownloads{width:auto;min-height:24px;padding:2px 8px;border-radius:6px;font-size:12px;font-weight:500;color:var(--sub)}
+#downloadsMenu .clearDownloads:is(:hover,:focus-visible){background:var(--hover);color:var(--text)}
+#downloadsMenu .files{max-height:min(252px,calc(100vh - var(--header) - 110px));overflow-y:auto;scrollbar-width:thin}
+.downloadItem{display:flex;align-items:center;gap:4px;padding:7px 4px 7px 10px}
+.downloadInfo{flex:1;min-width:0}
+.downloadInfo b,.downloadInfo small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.downloadInfo b{font-weight:550;unicode-bidi:isolate}
+.downloadItem .play,.downloadItem .pause{fill:currentColor;stroke:none}
+.downloadInfo small{font-size:11.5px;margin-top:2px;color:var(--sub);font-variant-numeric:tabular-nums}
+#downloadsMenu .downloadItem button{width:28px;justify-content:center;padding:4px;flex:none}
+#downloadsMenu .downloadItem button.cancelBtn{width:auto;min-height:26px;padding:3px 8px;gap:4px;border-radius:6px;font-size:11.5px;font-weight:600;color:#f47983;background:color-mix(in srgb,#f47983 12%,transparent)}
+#downloadsMenu .downloadItem button.cancelBtn:is(:hover,:focus-visible){background:color-mix(in srgb,#f47983 22%,transparent);color:#ff9aa2}
+#downloadsMenu .downloadItem button.cancelBtn svg{width:12px;height:12px;color:currentColor}
+#downloadsMenu .openDownloads{border-top:1px solid var(--line);margin-top:5px;border-radius:0 0 7px 7px;padding:8px 10px}
+#downloadsMenu .emptyMenu{padding:14px 10px 20px}
+.emptyMenu{padding:6px 14px;color:var(--sub)}
+@media(max-width:850px){#bookmarkBar{max-width:min(32vw,calc(100vw - 560px))}#bookmarkBar button{padding:0 5px;gap:4px}}
+.siteIcon{display:inline-grid;place-items:center;width:16px;height:16px;flex:none;overflow:hidden;border-radius:3px;pointer-events:none}
+.siteIcon img{display:block;width:100%;height:100%;object-fit:contain}
+.siteIcon.letter{color:#fff;font:600 11px/1 "Segoe UI",sans-serif}
+#bookmarkBar .siteIcon{width:15px;height:15px}
+#list .siteIcon{margin-left:8px}
+
+#downloadsMenu .idmSwitch{border-bottom:1px solid var(--line);padding:8px 10px 10px;border-radius:6px 6px 0 0}
+#downloadsMenu .files{max-height:min(252px,calc(100vh - var(--header) - 156px))}
+.progressTrack{position:relative;height:5px;width:100%;margin-top:6px;border-radius:999px;background:var(--field);overflow:hidden}
+.progressFill{height:100%;width:0%;border-radius:999px;background:var(--accent)}
+.progressTrack[data-indeterminate=true] .progressFill{position:absolute;inset:0 auto 0 0;width:36%;animation:progressSlide 1.15s ease-in-out infinite}
+@media(prefers-reduced-motion:no-preference){
+ .motion .progressFill{transition:width .2s ease-out}
+ .motion #downloadsBtn .dlRing .ringFill{transition:stroke-dashoffset .25s ease-out}
+ @keyframes progressSlide{0%{transform:translateX(-110%)}100%{transform:translateX(300%)}}
+}
+
+.markMenu form{display:grid;gap:8px;padding:7px}
+.markMenu :is(input,select){min-width:0;width:100%;border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:6px;padding:8px}
+.markMenu .primary{background:var(--accent);color:#111;justify-content:center}
+.markMenu .danger{color:#f47983}
+.suggestions{max-width:calc(100vw - 16px)}
+.suggestions small{margin-left:auto;max-width:34%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sub)}
+.suggestions button.picked{background:var(--hover)}
+
+#extensionsBtn:is([aria-expanded=true],.activePanel){background:var(--hover);color:var(--accent)}
+#extensionsMenu{width:308px;padding:6px;border-radius:12px}
+#extensionsMenu .extRow{display:flex;align-items:center;gap:6px;padding-right:8px}
+#extensionsMenu .extRow button:first-child{min-width:0;flex:1;padding:8px 9px}
+#extensionsMenu .extRow button:disabled{opacity:.76}
+#extensionsMenu .extRow button span{display:block;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+#extensionsMenu small{display:block;color:var(--sub);font-size:11px;margin-top:3px}
+#extensionsMenu .extStore{border-top:1px solid var(--line);margin-top:5px;padding-top:10px;border-radius:0}
+#extensionsMenu button.switch,#extList button.switch{display:block;flex:0 0 38px;width:38px;height:22px;min-height:22px;border:0;border-radius:20px;padding:3px;background:var(--line)}
+#extensionsMenu button.switch.checked,#extList button.switch.checked{background:var(--picked,var(--accent))}
+#extensionsMenu button.switch:before,#extList button.switch:before{background:var(--text)}
+#extensionsMenu button.switch.checked:before,#extList button.switch.checked:before{background:var(--on-picked,var(--field))}
+
+#quickEditor .quickGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:4px;padding:4px 12px 12px}
+#quickEditor [role=checkbox]{display:flex;align-items:center;text-align:left;gap:9px;min-height:36px;border-radius:7px;padding:6px 9px;font-size:13px;color:var(--sub)}
+#quickEditor [role=checkbox]:hover{background:var(--hover)}
+#quickEditor [role=checkbox]::before{content:"";width:15px;height:15px;border-radius:5px;border:1px solid var(--line);background:var(--field);flex:none;text-align:center;line-height:15px}
+#quickEditor [aria-checked=true]{color:var(--text)}
+#quickEditor [aria-checked=true]::before{content:"\2713";background:var(--picked);color:var(--on-picked);font-weight:700}
+
+#scheme{padding:0;margin:0;flex:none;width:18px;height:22px;border-radius:5px}
+#scheme:disabled{opacity:1;cursor:default}
+#scheme[aria-expanded=true]{color:var(--accent);background:var(--hover)}
+#devicePanel,#protocolPanel{width:256px;min-width:0;padding:11px;border-radius:10px}
+#protocolPanel{width:280px}
+#devicePanel strong,#protocolPanel strong{display:flex;align-items:center;gap:7px;color:var(--text);font-size:13px;line-height:18px;font-weight:600}
+#devicePanel strong svg,#protocolPanel strong svg{width:16px;height:16px;color:var(--accent);flex:none}
+#devicePanel b,#protocolPanel b{display:block;font-size:12px;line-height:16px;font-weight:400;margin:3px 0 10px 23px;overflow-wrap:anywhere;color:var(--sub)}
+#devicePanel p,#protocolPanel p{line-height:1.4;color:var(--sub);margin:0 0 8px}
+#devicePanel button,#protocolPanel button{border-radius:6px;min-height:29px;font-size:12px}
+#devicePanel button span,#protocolPanel button span{margin-left:auto;color:var(--accent)}
+#devicePanel>div,#protocolPanel>div{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+#devicePanel>div button,#protocolPanel>div button{width:auto;min-width:0;padding:5px 6px;background:var(--hover);justify-content:center;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#devicePanel>div .grant,#protocolPanel>div .grant{background:var(--picked);color:var(--on-picked)}
+#devicePanel>div button:hover,#protocolPanel>div button:hover{box-shadow:inset 0 0 0 1px var(--accent)}
+
+#devicePanel>div.withAlways{grid-template-columns:auto auto auto;gap:5px}
+#devicePanel>div.withAlways button{padding-inline:4px;white-space:nowrap}
+#devicePanel>div .always{color:var(--accent);box-shadow:inset 0 0 0 1px var(--line)}

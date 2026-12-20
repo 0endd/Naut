@@ -1,0 +1,1426 @@
+use super::*;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use tao::event_loop::EventLoopWindowTarget;
+use windows::Win32::Foundation::{POINT, RECT};
+
+const AUTO_VIDEO_FINDER: &str = r#"
+function findAutoVideo(){
+ if(location.hostname==='music.youtube.com'||location.hostname==='open.spotify.com')return null
+ const list=[...document.querySelectorAll('video')].filter(m=>{
+  if(m.paused||m.ended||m.readyState<2||m.mediaKeys||!(m.currentSrc||m.srcObject))return false
+  if(m.videoWidth<160||m.videoHeight<90)return false
+  const mutedPlayer=m.muted&&!m.loop&&(m.controls||!!m.closest('.html5-video-player,[data-a-target="video-player"],.video-js,.plyr'))
+  if(m.muted&&!mutedPlayer)return false
+  if(!m.muted&&!m.volume&&!document[Symbol.for('naut.tabVolume')])return false
+  const r=m.getBoundingClientRect()
+  if(r.width<200||r.height<112)return false
+  const st=getComputedStyle(m)
+  return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)>0
+ })
+ return list.sort((a,b)=>(b.clientWidth*b.clientHeight)-(a.clientWidth*a.clientHeight))[0]||null
+}
+"#;
+
+// A single, short-lived permission for this source tab's blank media surface.
+// The child is a site webview with no access to the browser controls IPC.
+#[derive(Default, Clone)]
+pub struct Gate(Rc<RefCell<Option<(u64, ICoreWebView2)>>>);
+impl Gate {
+    pub fn take(&self, id: u64, url: &str) -> Option<NewWindowResponse> {
+        if url != "about:blank" {
+            return None;
+        }
+        let mut slot = self.0.borrow_mut();
+        if !slot.as_ref().is_some_and(|(source, _)| *source == id) {
+            return None;
+        }
+        slot.take()
+            .map(|(_, webview)| NewWindowResponse::Create { webview })
+    }
+}
+pub struct DockDrag {
+    edge: Option<u32>,
+    cursor: POINT,
+    rect: RECT,
+}
+fn dock_anchor(pos: [i32; 2], size: [i32; 2], bounds: RECT) -> [f64; 2] {
+    let fraction = |position, origin, end, length| {
+        let slack = end - origin - length;
+        if slack > 0 {
+            ((position - origin) as f64 / slack as f64).clamp(0., 1.)
+        } else {
+            1.
+        }
+    };
+    [
+        fraction(pos[0], bounds.left, bounds.right, size[0]),
+        fraction(pos[1], bounds.top, bounds.bottom, size[1]),
+    ]
+}
+
+pub struct DockSnap {
+    start: [i32; 2],
+    target: [f64; 2],
+    started: Instant,
+    next_frame: Instant,
+}
+pub struct Dock {
+    pub anchor: [f64; 2],
+    pub width: f64,
+    pub rect: Cell<[i32; 4]>,
+    pub drag: Option<DockDrag>,
+    pub snap: Option<DockSnap>,
+}
+pub enum PlayerHost {
+    Window(Window),
+    Docked(Dock),
+}
+pub struct Player {
+    pub source: u64,
+    pub serial: u64,
+    pub view: WebView,
+    pub host: PlayerHost,
+    pub deadline: Option<Instant>,
+    pub auto: bool,
+    pub locked: bool,
+    aspect: Option<f64>,
+}
+fn aspect(message: &str) -> Option<f64> {
+    let (x, y) = message.strip_prefix("aspect:")?.split_once('x')?;
+    let (x, y) = (x.parse::<u16>().ok()?, y.parse::<u16>().ok()?);
+    let ratio = x as f64 / y as f64;
+    (0.2..=6.).contains(&ratio).then_some(ratio)
+}
+fn resize_edge(name: &str) -> Option<u32> {
+    Some(match name {
+        "w" => WMSZ_LEFT,
+        "e" => WMSZ_RIGHT,
+        "n" => WMSZ_TOP,
+        "nw" => WMSZ_TOPLEFT,
+        "ne" => WMSZ_TOPRIGHT,
+        "s" => WMSZ_BOTTOM,
+        "sw" => WMSZ_BOTTOMLEFT,
+        "se" => WMSZ_BOTTOMRIGHT,
+        _ => return None,
+    })
+}
+impl Player {
+    pub fn is_docked(&self) -> bool {
+        matches!(self.host, PlayerHost::Docked(_))
+    }
+    pub fn is_open(&self) -> bool {
+        self.deadline.is_none()
+    }
+    pub fn window(&self) -> Option<&Window> {
+        match &self.host {
+            PlayerHost::Window(w) => Some(w),
+            PlayerHost::Docked(_) => None,
+        }
+    }
+    pub fn ratio(&self) -> f64 {
+        self.aspect.unwrap_or(16. / 9.)
+    }
+    pub fn dock_track(&self, scale: f64) -> Option<resize::DockTrack> {
+        if !self.is_open() {
+            return None;
+        }
+        let PlayerHost::Docked(d) = &self.host else {
+            return None;
+        };
+        Some(resize::dock_track(
+            &self.view,
+            d.anchor,
+            d.width,
+            self.ratio(),
+            scale,
+        ))
+    }
+    fn fit_video(&mut self, ratio: f64) -> bool {
+        if self.aspect.is_some_and(|old| (old - ratio).abs() < 0.001) {
+            return false;
+        }
+        let had = self.aspect.replace(ratio).is_some();
+        let PlayerHost::Window(window) = &self.host else {
+            return true;
+        };
+        let scale = window.scale_factor();
+        let (max_w, max_h) = window
+            .current_monitor()
+            .map(|m| {
+                let size = m.size().to_logical::<f64>(scale);
+                (size.width * 0.92, size.height * 0.87)
+            })
+            .unwrap_or((1280., 720.));
+        let current = window.inner_size().to_logical::<f64>(scale);
+        let width = if had {
+            current.width
+        } else {
+            496_f64.min(496. * ratio)
+        };
+        let width = width
+            .min(max_w)
+            .min(max_h * ratio)
+            .max(220.)
+            .max(126. * ratio);
+        resize::video(HWND(window.hwnd() as _), &self.view, ratio, scale);
+        window.set_inner_size(LogicalSize::new(width, width / ratio));
+        false
+    }
+
+    pub fn resize(&self) {
+        if let PlayerHost::Window(window) = &self.host {
+            let dim = window.inner_size();
+            if dim.width > 0 && dim.height > 0 {
+                let _ = self.view.set_bounds(rect(0, 0, dim.width, dim.height));
+            }
+        }
+    }
+    pub fn protect(&self, on: bool) -> bool {
+        match &self.host {
+            PlayerHost::Window(window) => privacy::capture(HWND(window.hwnd() as _), on),
+            PlayerHost::Docked(_) => true,
+        }
+    }
+}
+pub fn theme(prefs: &Settings) -> serde_json::Value {
+    if prefs.theme == "Custom" {
+        json!([prefs.base_colour, prefs.accent_colour])
+    } else {
+        serde_json::Value::Null
+    }
+}
+pub fn update_theme(view: &WebView, prefs: &Settings) -> Result<()> {
+    view.evaluate_script(&format!(
+        "window[Symbol.for('naut.playerTheme')]?.({})",
+        theme(prefs)
+    ))?;
+    Ok(())
+}
+fn expression(prefs: &Settings, docked: bool) -> String {
+    include_str!("player.js")
+        .replace("MUSIC_PANEL", include_str!("music.js"))
+        .replace("PLAYER_CSS", &json!(include_str!("player.css")).to_string())
+        .replace("PLAYER_PALETTE", include_str!("palette.js"))
+        .replace("PLAYER_THEME", &theme(prefs).to_string())
+        .replace("PLAYER_SAVER", if prefs.saver { "true" } else { "false" })
+        .replace("PLAYER_MOTION", if prefs.motion { "true" } else { "false" })
+        .replace("PLAYER_DOCKED", if docked { "true" } else { "false" })
+        .replace("AUTO_VIDEO_FINDER", AUTO_VIDEO_FINDER)
+}
+pub fn probe_video(source: &WebView, done: impl Fn(bool) + Send + 'static) -> Result<()> {
+    let script = format!("(()=>{{{AUTO_VIDEO_FINDER}return !!findAutoVideo()}})()");
+    source.evaluate_script_with_callback(&script, move |data| {
+        done(data.trim() == "true");
+    })?;
+    Ok(())
+}
+pub fn start(
+    source: &WebView,
+    prefs: &Settings,
+    done: impl FnOnce(String) + 'static,
+) -> Result<()> {
+    start_mode(source, prefs, false, done)
+}
+pub fn start_mode(
+    source: &WebView,
+    prefs: &Settings,
+    docked: bool,
+    done: impl FnOnce(String) + 'static,
+) -> Result<()> {
+    // Runtime.evaluate lets the asynchronous result follow the toolbar gesture.
+    let args = HSTRING::from(
+        json!({"expression":expression(prefs, docked),"awaitPromise":true,
+         "userGesture":true,"returnByValue":true})
+        .to_string(),
+    );
+    unsafe {
+        source.webview().CallDevToolsProtocolMethod(
+            windows::core::w!("Runtime.evaluate"),
+            &args,
+            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                move |_, s| {
+                    let status = serde_json::from_str::<serde_json::Value>(&s).ok();
+                    let result = match status.as_ref().and_then(|v| v["result"]["value"].as_str()) {
+                        Some("music") => "music",
+                        Some("video") => "video",
+                        Some("empty") => "empty",
+                        _ => "unsupported",
+                    };
+                    done(result.into());
+                    Ok(())
+                },
+            )),
+        )?;
+    }
+    Ok(())
+}
+pub fn surface(
+    parent: &Window,
+    source: &WebView,
+    action: impl Fn(&str) + 'static,
+) -> Result<WebView> {
+    surface_in(parent, source, true, action)
+}
+pub fn surface_in(
+    parent: &Window,
+    source: &WebView,
+    visible: bool,
+    action: impl Fn(&str) + 'static,
+) -> Result<WebView> {
+    let mut builder = WebViewBuilder::new()
+        .with_environment(source.environment())
+        .with_profile_name("Sites")
+        .with_visible(visible)
+        .with_focused(false)
+        .with_devtools(false)
+        .with_default_context_menus(false)
+        .with_browser_accelerator_keys(false)
+        .with_general_autofill_enabled(false)
+        .with_permission_handler(|_| PermissionResponse::Deny)
+        .with_navigation_handler(|url| url == "about:blank")
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_background_color((9, 9, 14, 255))
+        .with_ipc_handler(move |req| {
+            let msg = req.body().as_str();
+            if aspect(msg).is_some()
+                || msg
+                    .strip_prefix("size:")
+                    .is_some_and(|s| resize_edge(s).is_some())
+                || msg
+                    .strip_prefix("size-start:")
+                    .is_some_and(|s| resize_edge(s).is_some())
+                || matches!(
+                    msg,
+                    "music-layout"
+                        | "music-compact"
+                        | "music-full"
+                        | "return"
+                        | "detach"
+                        | "lock"
+                        | "drag"
+                        | "drag-start"
+                        | "drag-move"
+                        | "drag-end"
+                        | "size-move"
+                        | "size-end"
+                        | "close"
+                )
+            {
+                action(msg)
+            }
+        });
+    if !visible {
+        builder = builder.with_bounds(rect(0, 0, 1, 1));
+    }
+    Ok(builder.build_as_child(parent)?)
+}
+impl Browser {
+    pub fn content_box(&self) -> [i32; 4] {
+        let dim = self.window.inner_size();
+        let [x, y, right, bottom] = self.margins();
+        [
+            x,
+            y,
+            (dim.width as i32 - right - x).max(1),
+            (dim.height as i32 - y - bottom).max(1),
+        ]
+    }
+    pub fn position_docked(&self, holes: &[[i32; 4]]) {
+        let Some(p) = &self.player else { return };
+        if !p.is_open() {
+            return;
+        }
+        let PlayerHost::Docked(d) = &p.host else {
+            return;
+        };
+        let scale = self.window.scale_factor();
+        let r = resize::dock_rect(self.content_box(), scale, d.anchor, d.width, p.ratio());
+        d.rect.set(r);
+        resize::fit_top(&p.view, self.hwnd(), r);
+        resize::apply_round_region(p.view.hwnd(), r[2], r[3], scale, holes, [r[0], r[1]]);
+        let _ = p.view.set_visible(true);
+    }
+    fn end_player_inner(&mut self, keep_source_visible: bool) {
+        self.gate.0.borrow_mut().take();
+        if let Some(p) = self.player.take() {
+            let was_docked = p.is_docked();
+            if p.locked {
+                resize::set_lock_hotkey(self.hwnd(), false);
+            }
+            if let PlayerHost::Window(window) = &p.host {
+                let hwnd = HWND(window.hwnd() as _);
+                resize::stop_video(hwnd);
+                window.set_visible(false);
+            } else {
+                let _ = p.view.set_visible(false);
+            }
+            let active_id = self.tabs[self.active].id;
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == p.source) {
+                if let Some(page) = &tab.page {
+                    let _ = page.evaluate_script("window[Symbol.for('naut.endPlayer')]?.()");
+                    if tab.id != active_id && !keep_source_visible {
+                        let _ = page.set_visible(false);
+                    }
+                }
+                if self.prefs.saver && tab.id != active_id && !keep_source_visible {
+                    tab.sleep_at = Some(Instant::now() + MEMORY_DELAY);
+                }
+            }
+            self.tabs[self.active].sleep_at = None;
+            drop(p);
+            if was_docked {
+                self.layout();
+            }
+        }
+    }
+    pub fn toggle_player_lock(&mut self) {
+        let hwnd = self.hwnd();
+        let Some(p) = self.player.as_mut() else {
+            return;
+        };
+        if !p.is_open() {
+            return;
+        }
+        p.locked = !p.locked;
+        let locked = p.locked;
+        resize::set_lock_hotkey(hwnd, locked);
+        let _ = p.view.evaluate_script(if locked {
+            "window.__nautLock?.(true)"
+        } else {
+            "window.__nautLock?.(false)"
+        });
+    }
+    pub fn end_player(&mut self) {
+        self.end_player_inner(false);
+    }
+    pub fn player_action(&mut self, serial: u64, op: &str) -> Result<()> {
+        let Some(p) = self.player.as_mut().filter(|p| p.serial == serial) else {
+            return Ok(());
+        };
+        if p.locked && (op.starts_with("drag") || op.starts_with("size-")) {
+            return Ok(());
+        }
+        if let Some(ratio) = aspect(op) {
+            if p.deadline.is_some() || p.aspect.is_some() {
+                let relayout = p.fit_video(ratio) && p.is_open();
+                if relayout {
+                    self.layout();
+                }
+            }
+            return Ok(());
+        }
+        match op {
+            "music" if p.auto => self.end_player(),
+            "video" | "music" if p.deadline.is_some() => {
+                self.gate.0.borrow_mut().take();
+                p.deadline = None;
+                let source = p.source;
+                if p.is_docked() {
+                    if op != "video" || self.tabs[self.active].id == source {
+                        self.end_player();
+                        return Ok(());
+                    }
+                    if p.aspect.is_none() {
+                        p.aspect = Some(16. / 9.);
+                    }
+                    let _ = p
+                        .view
+                        .evaluate_script("document.body.classList.add('open')");
+                    self.layout();
+                } else {
+                    if op == "music" {
+                        if let PlayerHost::Window(window) = &p.host {
+                            let scale = window.scale_factor();
+                            resize::video(HWND(window.hwnd() as _), &p.view, 0., scale);
+                            window.set_inner_size(LogicalSize::new(560., 184.));
+                            window.set_resizable(false);
+                            window.set_title("Naut Music");
+                        }
+                    } else if p.aspect.is_none() {
+                        p.fit_video(16. / 9.);
+                    }
+                    p.resize();
+                    if let PlayerHost::Window(window) = &p.host {
+                        window.set_visible(true);
+                    }
+                    p.view
+                        .evaluate_script("document.body.classList.add('open')")?;
+                }
+            }
+            "music-layout" if p.aspect.is_some() => {
+                if let PlayerHost::Window(window) = &p.host {
+                    let scale = window.scale_factor();
+                    resize::video(HWND(window.hwnd() as _), &p.view, 0., scale);
+                    window.set_inner_size(LogicalSize::new(560., 184.));
+                    window.set_resizable(false);
+                    window.set_title("Naut Music");
+                }
+                p.aspect = None;
+                p.resize();
+            }
+            "music-compact" => {
+                if let PlayerHost::Window(window) = &p.host {
+                    window.set_inner_size(LogicalSize::new(368., 92.));
+                }
+                p.resize();
+            }
+            "music-full" => {
+                if let PlayerHost::Window(window) = &p.host {
+                    window.set_inner_size(LogicalSize::new(560., 184.));
+                }
+                p.resize();
+            }
+            "empty" | "unsupported" => {
+                let silent = p.auto;
+                self.end_player();
+                if !silent {
+                    self.warning = if op == "empty" {
+                        "Start a video or song in this tab first."
+                    } else {
+                        "This player can’t share its media. Playback is still in the tab."
+                    }
+                    .into();
+                }
+            }
+            "close" => self.end_player(),
+            "lock" => self.toggle_player_lock(),
+            "return" => {
+                let source = p.source;
+                let floating = !p.is_docked();
+                self.end_player();
+                if let Some(i) = self.tabs.iter().position(|t| t.id == source) {
+                    if floating {
+                        self.window.set_minimized(false);
+                        self.window.set_focus();
+                    }
+                    self.select_tab(i, false);
+                }
+            }
+            "drag" => {
+                if let PlayerHost::Window(window) = &p.host {
+                    let _ = window.drag_window();
+                }
+            }
+            "drag-start" => {
+                if let PlayerHost::Docked(d) = &mut p.host {
+                    d.snap = None;
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        let [x, y, w, h] = d.rect.get();
+                        d.drag = Some(DockDrag {
+                            edge: None,
+                            cursor: pt,
+                            rect: RECT {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            },
+                        });
+                    }
+                }
+            }
+            "drag-move" => {
+                let scale = self.window.scale_factor();
+                let bounds = resize::dock_bounds(self.content_box(), scale);
+                let mut updated = None;
+                if let Some(p) = self.player.as_mut()
+                    && let PlayerHost::Docked(d) = &mut p.host
+                    && let Some(drag) = &d.drag
+                    && drag.edge.is_none()
+                {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        let w = drag.rect.right - drag.rect.left;
+                        let h = drag.rect.bottom - drag.rect.top;
+                        let max_x = (bounds.right - w).max(bounds.left);
+                        let max_y = (bounds.bottom - h).max(bounds.top);
+                        let x = (drag.rect.left + pt.x - drag.cursor.x).clamp(bounds.left, max_x);
+                        let y = (drag.rect.top + pt.y - drag.cursor.y).clamp(bounds.top, max_y);
+                        let slack_x = (max_x - bounds.left).max(0);
+                        let slack_y = (max_y - bounds.top).max(0);
+                        d.anchor = [
+                            if slack_x > 0 {
+                                (x - bounds.left) as f64 / slack_x as f64
+                            } else {
+                                1.
+                            },
+                            if slack_y > 0 {
+                                (y - bounds.top) as f64 / slack_y as f64
+                            } else {
+                                1.
+                            },
+                        ];
+                        if [x, y, w, h] != d.rect.get() {
+                            d.rect.set([x, y, w, h]);
+                            resize::move_top(&p.view, x, y);
+                            let holes = self.menu_holes.borrow();
+                            if !holes.is_empty() {
+                                resize::apply_round_region(
+                                    p.view.hwnd(),
+                                    w,
+                                    h,
+                                    scale,
+                                    &holes,
+                                    [x, y],
+                                );
+                            }
+                        }
+                        updated = Some(d.anchor);
+                    }
+                }
+                if let Some(anchor) = updated {
+                    self.dock_anchor = anchor;
+                    self.update_resize_track();
+                }
+            }
+            "drag-end" | "size-end" => {
+                let scale = self.window.scale_factor();
+                let bounds = resize::dock_bounds(self.content_box(), scale);
+                let thresh = (44. * scale).round() as i32;
+                let now = Instant::now();
+                if let Some(p) = self.player.as_mut()
+                    && let PlayerHost::Docked(d) = &mut p.host
+                {
+                    d.drag = None;
+                    let [x, y, w, h] = d.rect.get();
+                    let target = resize::dock_target([x, y], [w, h], bounds, thresh);
+                    if target != [x, y] {
+                        let target = dock_anchor(target, [w, h], bounds);
+                        d.snap = Some(DockSnap {
+                            start: [x, y],
+                            target,
+                            started: if self.prefs.motion {
+                                now
+                            } else {
+                                now - Duration::from_millis(155)
+                            },
+                            next_frame: now,
+                        });
+                    }
+                }
+                self.update_resize_track();
+            }
+            _ if op.starts_with("size-start:") => {
+                if let Some(edge) = resize_edge(&op[11..])
+                    && let PlayerHost::Docked(d) = &mut p.host
+                {
+                    d.snap = None;
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                        let [x, y, w, h] = d.rect.get();
+                        d.drag = Some(DockDrag {
+                            edge: Some(edge),
+                            cursor: pt,
+                            rect: RECT {
+                                left: x,
+                                top: y,
+                                right: x + w,
+                                bottom: y + h,
+                            },
+                        });
+                    }
+                }
+            }
+            "size-move" => {
+                let scale = self.window.scale_factor();
+                let bounds = resize::dock_bounds(self.content_box(), scale);
+                let hwnd = self.hwnd();
+                let mut updated = None;
+                if let Some(p) = self.player.as_mut() {
+                    let ratio = p.ratio();
+                    if let PlayerHost::Docked(d) = &mut p.host
+                        && let Some(drag) = &d.drag
+                        && let Some(edge) = drag.edge
+                    {
+                        let mut pt = POINT::default();
+                        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                            let dx = pt.x - drag.cursor.x;
+                            let dy = pt.y - drag.cursor.y;
+                            let mut r = drag.rect;
+                            if matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+                                r.left += dx;
+                            }
+                            if matches!(edge, WMSZ_RIGHT | WMSZ_TOPRIGHT | WMSZ_BOTTOMRIGHT) {
+                                r.right += dx;
+                            }
+                            if matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+                                r.top += dy;
+                            }
+                            if matches!(edge, WMSZ_BOTTOM | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT) {
+                                r.bottom += dy;
+                            }
+                            resize::constrain_in_bounds(&mut r, edge, ratio, scale, bounds);
+                            let w = (r.right - r.left).max(1);
+                            let h = (r.bottom - r.top).max(1);
+                            let slack_x = ((bounds.right - bounds.left) - w).max(0);
+                            let slack_y = ((bounds.bottom - bounds.top) - h).max(0);
+                            d.width = w as f64 / scale;
+                            d.anchor = [
+                                if slack_x > 0 {
+                                    (r.left - bounds.left) as f64 / slack_x as f64
+                                } else {
+                                    1.
+                                },
+                                if slack_y > 0 {
+                                    (r.top - bounds.top) as f64 / slack_y as f64
+                                } else {
+                                    1.
+                                },
+                            ];
+                            d.rect.set([r.left, r.top, w, h]);
+                            resize::fit_top(&p.view, hwnd, [r.left, r.top, w, h]);
+                            resize::apply_round_region(
+                                p.view.hwnd(),
+                                w,
+                                h,
+                                scale,
+                                &self.menu_holes.borrow(),
+                                [r.left, r.top],
+                            );
+                            updated = Some((d.anchor, d.width));
+                        }
+                    }
+                }
+                if let Some((anchor, width)) = updated {
+                    self.dock_anchor = anchor;
+                    self.dock_width = width;
+                    self.update_resize_track();
+                }
+            }
+            _ if op.starts_with("size:") => {
+                if let PlayerHost::Window(window) = &p.host {
+                    use ResizeDirection::*;
+                    let side = match &op[5..] {
+                        "n" => North,
+                        "s" => South,
+                        "w" => West,
+                        "e" => East,
+                        "nw" => NorthWest,
+                        "ne" => NorthEast,
+                        "sw" => SouthWest,
+                        "se" => SouthEast,
+                        _ => return Ok(()),
+                    };
+                    let _ = window.drag_resize_window(side);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn open_floating(
+        &mut self,
+        target: &EventLoopWindowTarget<Msg>,
+        source: u64,
+    ) -> Result<()> {
+        self.menu_region(&[]);
+        self.counter += 1;
+        let serial = self.counter;
+        let page = self
+            .tabs
+            .iter()
+            .find(|t| t.id == source && !t.url.is_empty())
+            .and_then(|t| t.page.as_ref())
+            .ok_or("Start a video or song first.")?;
+        let window = WindowBuilder::new()
+            .with_title("Naut Video")
+            .with_decorations(false)
+            .with_undecorated_shadow(false)
+            .with_visible(false)
+            .with_always_on_top(true)
+            .with_inner_size(LogicalSize::new(496., 279.))
+            .with_min_inner_size(LogicalSize::new(220., 126.))
+            .with_theme(Some(Theme::Dark))
+            .with_background_color((9, 9, 14, 255))
+            .with_window_icon(Icon::from_resource(32512, None).ok())
+            .with_taskbar_icon(Icon::from_resource(32512, None).ok())
+            .build(target)?;
+        let hwnd = HWND(window.hwnd() as _);
+        frame_style(hwnd);
+        set_border_colour(
+            hwnd,
+            self.stream_border_active()
+                .then_some(self.prefs.stream_border_colour.as_str()),
+        );
+        if privacy::protected(self.hwnd()) && !privacy::capture(hwnd, true) {
+            return Err("Windows could not apply capture exclusion to the player.".into());
+        }
+        let proxy = self.proxy.clone();
+        let view = surface(&window, page, move |op| {
+            let _ = proxy.send_event(Msg::Player(serial, op.into()));
+        })?;
+        unsafe {
+            view.webview().cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
+        }
+        self.gate.0.replace(Some((source, view.webview())));
+        let proxy = self.proxy.clone();
+        if let Err(e) = start(page, &self.prefs, move |status| {
+            let _ = proxy.send_event(Msg::Player(serial, status));
+        }) {
+            self.gate.0.borrow_mut().take();
+            return Err(e);
+        }
+        self.player = Some(Player {
+            source,
+            serial,
+            view,
+            host: PlayerHost::Window(window),
+            aspect: None,
+            auto: false,
+            locked: false,
+            deadline: Some(Instant::now() + Duration::from_secs(6)),
+        });
+        Ok(())
+    }
+    pub fn step_dock_snap(&mut self) -> Option<Instant> {
+        let scale = self.window.scale_factor();
+        let content = self.content_box();
+        let bounds = resize::dock_bounds(content, scale);
+        let hwnd = self.hwnd();
+        let holes = self.menu_holes.borrow();
+        let ratio = self.player.as_ref().map_or(16. / 9., Player::ratio);
+        let mut finished_anchor = None;
+        let mut next_tick = None;
+        let now = Instant::now();
+        if let Some(p) = self.player.as_mut()
+            && let PlayerHost::Docked(d) = &mut p.host
+            && let Some(snap) = &mut d.snap
+        {
+            if now < snap.next_frame {
+                return Some(snap.next_frame);
+            }
+            let t = (now.duration_since(snap.started).as_secs_f64() / 0.15).clamp(0., 1.);
+            let ease = 1. - (1. - t).powi(3);
+            let old = d.rect.get();
+            let [tx, ty, w, h] = resize::dock_rect(content, scale, snap.target, d.width, ratio);
+            let x = (snap.start[0] as f64 + (tx - snap.start[0]) as f64 * ease).round() as i32;
+            let y = (snap.start[1] as f64 + (ty - snap.start[1]) as f64 * ease).round() as i32;
+            let x = x.clamp(bounds.left, (bounds.right - w).max(bounds.left));
+            let y = y.clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+            let rect = [x, y, w, h];
+            if rect != old {
+                d.rect.set(rect);
+                if old[2..] == rect[2..] {
+                    resize::move_top(&p.view, x, y);
+                } else {
+                    resize::fit_top(&p.view, hwnd, rect);
+                }
+                if old[2..] != rect[2..] || !holes.is_empty() {
+                    resize::apply_round_region(p.view.hwnd(), w, h, scale, &holes, [x, y]);
+                }
+            }
+            d.anchor = if t >= 1. {
+                snap.target
+            } else {
+                dock_anchor([x, y], [w, h], bounds)
+            };
+            if t >= 1. {
+                finished_anchor = Some(d.anchor);
+                d.snap = None;
+            } else {
+                snap.next_frame = now + Duration::from_millis(16);
+                next_tick = Some(snap.next_frame);
+            }
+        }
+        drop(holes);
+        if let Some(anchor) = finished_anchor {
+            self.dock_anchor = anchor;
+            self.update_resize_track();
+        }
+        next_tick
+    }
+    pub fn start_docked(&mut self, source: u64) -> Result<()> {
+        if self.player.is_some() || self.tabs[self.active].id == source {
+            return Ok(());
+        }
+        let Some(page) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == source && !t.url.is_empty())
+            .and_then(|t| t.page.as_ref())
+        else {
+            return Ok(());
+        };
+        self.counter += 1;
+        let serial = self.counter;
+        let proxy = self.proxy.clone();
+        let view = surface_in(&self.window, page, false, move |op| {
+            let _ = proxy.send_event(Msg::Player(serial, op.into()));
+        })?;
+        unsafe {
+            view.webview().cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
+        }
+        self.gate.0.replace(Some((source, view.webview())));
+        let proxy = self.proxy.clone();
+        if let Err(e) = start_mode(page, &self.prefs, true, move |status| {
+            let _ = proxy.send_event(Msg::Player(serial, status));
+        }) {
+            self.gate.0.borrow_mut().take();
+            return Err(e);
+        }
+        self.player = Some(Player {
+            source,
+            serial,
+            view,
+            host: PlayerHost::Docked(Dock {
+                anchor: self.dock_anchor,
+                width: self.dock_width,
+                rect: Cell::new([0; 4]),
+                drag: None,
+                snap: None,
+            }),
+            aspect: None,
+            auto: true,
+            locked: false,
+            deadline: Some(Instant::now() + Duration::from_secs(4)),
+        });
+        Ok(())
+    }
+    pub fn detach_player(
+        &mut self,
+        target: &EventLoopWindowTarget<Msg>,
+        serial: u64,
+    ) -> Result<()> {
+        let Some(source) = self
+            .player
+            .as_ref()
+            .filter(|p| p.serial == serial && p.is_docked())
+            .map(|p| p.source)
+        else {
+            return Ok(());
+        };
+        self.end_player_inner(true);
+        if let Err(e) = self.open_floating(target, source) {
+            self.hide_inactive_tab(source);
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub fn float_automatically(&mut self, target: &EventLoopWindowTarget<Msg>, id: u64) {
+        if self.open_floating(target, id).is_ok() {
+            if let Some(p) = &mut self.player {
+                p.auto = true;
+            }
+        } else {
+            self.hide_inactive_tab(id)
+        }
+    }
+    pub fn minimise_player(&mut self, target: &EventLoopWindowTarget<Msg>, min: bool) {
+        self.min_probe = None;
+        if !min {
+            if let Some(p) = self.player.as_ref().filter(|p| p.auto && !p.is_docked()) {
+                let source = p.source;
+                let redock = self.prefs.auto_pip && self.tabs[self.active].id != source;
+                self.end_player_inner(redock);
+                if redock && self.start_docked(source).is_err() {
+                    self.hide_inactive_tab(source)
+                }
+            }
+            return;
+        }
+        if !self.prefs.minimise_pip {
+            return;
+        }
+        if let Some(p) = &self.player {
+            if p.is_docked() && p.is_open() {
+                let id = p.source;
+                self.end_player_inner(true);
+                self.float_automatically(target, id);
+            }
+            return;
+        }
+        let tab = &self.tabs[self.active];
+        if tab.loading || !crate::privacy::is_web(&tab.url) {
+            return;
+        }
+        if let Some(page) = &tab.page {
+            let id = tab.id;
+            self.counter += 1;
+            let token = self.counter;
+            let proxy = self.proxy.clone();
+            if probe_video(page, move |playing| {
+                let _ = proxy.send_event(Msg::MinVideo(id, token, playing));
+            })
+            .is_ok()
+            {
+                self.min_probe = Some((id, token));
+            }
+        }
+    }
+    pub fn toggle_player(&mut self, target: &EventLoopWindowTarget<Msg>) -> Result<()> {
+        self.menu_region(&[]);
+        if self.player.is_some() {
+            self.end_player();
+            return Ok(());
+        }
+        let source = self.tabs[self.active].id;
+        self.open_floating(target, source)
+    }
+}
+#[cfg(test)]
+// Use the production popup gate and the same two WebView2 profiles as Naut.
+pub fn verify_players(
+    events: &EventLoopWindowTarget<Msg>,
+    controls: &WebView,
+    parent: &Window,
+    proxy: Proxy,
+) -> Result<()> {
+    let gate = player::Gate::default();
+    let popups = crate::popups::Popups::default();
+    let page = WebViewBuilder::new()
+        .with_environment(controls.environment())
+        .with_profile_name("Sites")
+        .with_devtools(false)
+        .build_as_child(parent)?;
+    popups.observe(&page, 7, proxy, gate.clone())?;
+    unsafe {
+        page.webview().cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
+    }
+    let js = |page: &WebView, expression: &str| -> Result<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let args=HSTRING::from(json!({"expression":expression,"awaitPromise":true,"userGesture":true,"returnByValue":true}).to_string());
+        unsafe {
+            page.webview().CallDevToolsProtocolMethod(
+                windows::core::w!("Runtime.evaluate"),
+                &args,
+                &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |_, s| {
+                        let _ = tx.send(s);
+                        Ok(())
+                    },
+                )),
+            )?;
+        }
+        Ok(webview2_com::wait_with_pump(rx)?)
+    };
+    for kind in ["video", "music", "spotify", "empty"] {
+        let float = WindowBuilder::new()
+            .with_visible(false)
+            .with_inner_size(LogicalSize::new(496., 279.))
+            .build(events)?;
+        let returned = std::rc::Rc::new(std::cell::Cell::new(false));
+        let signal = returned.clone();
+        let source_ratio = std::rc::Rc::new(std::cell::Cell::new(None));
+        let ratio = source_ratio.clone();
+        let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let switched = changed.clone();
+        let compact_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let compact_flag = compact_seen.clone();
+        let child = player::surface(&float, &page, move |action| {
+            if let Some(r) = aspect(action) {
+                ratio.set(Some(r));
+            }
+            if action == "music-layout" {
+                switched.set(true);
+            }
+            if action == "music-compact" {
+                compact_flag.set(true);
+            }
+            if action == "return" {
+                signal.set(true);
+            }
+        })?;
+        if kind == "music" || kind == "spotify" {
+            child.set_bounds(rect(0, 0, 560, 184))?;
+        }
+        let setup = r#"(async()=>{
+            window[Symbol.for('naut.endPlayer')]?.()
+            document.body.replaceChildren()
+            document.title='Sample track'
+            const page=document.createElement('h1')
+            page.textContent='Original page';document.body.append(page)
+            if('KIND'==='empty')return true
+            if('KIND'==='spotify'){
+              navigator.mediaSession.metadata=null
+              const node=(tag,id,value='',parent=document.body)=>{
+                const n=document.createElement(tag)
+                n.dataset.testid=id;n.textContent=value;parent.append(n);return n
+              }
+              node('span','context-item-link','Northern Lights')
+              node('span','context-item-info-artist','Test Artist')
+              node('span','playback-position','1:07')
+              node('span','playback-duration','3:29')
+              const barWrap=node('div','playback-progressbar')
+              const prog=document.createElement('input');prog.type='range';prog.min='0';prog.max='100';prog.value='32'
+              prog.oninput=()=>window.sought=Number(prog.value)
+              barWrap.append(prog)
+              const play=node('button','control-button-playpause')
+              play.ariaLabel='Pause';play.onclick=()=>window.paused=true
+              const lyrics=node('button','lyrics-button')
+              lyrics.onclick=()=>setTimeout(()=>node('div','lyrics-line-text','Sample lyrics'),70)
+              window.fetch=async()=>({ok:false,status:404})
+              const q=node('aside','queue')
+              for(let i=0;i<10;i++){
+                const row=node('div','tracklist-row','',q)
+                node('span','internal-track-link','Song '+i,row)
+                node('button','play-button','',row).onclick=()=>window.played=i
+              }
+              return true
+            }
+            const video=document.createElement('KIND'==='video'?'video':'audio')
+            document.body.append(video);video.muted=true
+            if('KIND'==='video'){
+              const attach=Element.prototype.attachShadow
+              Element.prototype.attachShadow=function(opts){
+                 const shadow=attach.call(this,opts)
+                 if(this.hasAttribute('data-naut-player'))window.noticeRoot=shadow
+                 Element.prototype.attachShadow=attach
+                 return shadow
+              }
+              const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180
+              const c=canvas.getContext('2d')
+              c.fillStyle='#337789';c.fillRect(0,0,320,180)
+              window.draw=setInterval(()=>c.fillRect(0,0,100,100),50)
+              video.srcObject=canvas.captureStream(24)
+            }else{
+              clearInterval(window.draw)
+              const art=document.createElement('canvas')
+              art.width=256;art.height=256
+              const c=art.getContext('2d')
+              const fill=c.createLinearGradient(0,0,170,256)
+              fill.addColorStop(0,'#185578');fill.addColorStop(1,'#ff9c85')
+              c.fillStyle=fill;c.fillRect(0,0,256,256)
+              c.fillStyle='#fff2b9';c.beginPath();c.arc(122,138,44,0,7);c.fill()
+              c.fillStyle='#262546';c.fillRect(0,156,256,100)
+              const first=art.toDataURL()
+              c.fillStyle='#476045';c.fillRect(0,0,256,256)
+              const second=art.toDataURL()
+              const bar=document.createElement('ytmusic-player-bar')
+              const thumb=document.createElement('img')
+              thumb.className='image'
+              bar.append(thumb)
+              document.body.append(bar)
+              for(const [i,title] of ['In Orbit','Night Drive','Light Years','Afterglow','Midnight','Deep Blue','Closing Time'].entries()){
+                const row=document.createElement('ytmusic-player-queue-item')
+                const label=document.createElement('span')
+                label.className='song-title';label.textContent=title
+                const image=new Image();image.src=i%2?second:first
+                row.append(label,image);row.onclick=()=>window.played=i;document.body.append(row)
+              }
+              const expand=document.createElement('button')
+              expand.id='expand-player'
+              bar.append(expand)
+              expand.onclick=()=>setTimeout(()=>{
+                const page=document.createElement('ytmusic-player-page')
+                document.body.append(page)
+                for(const name of ['Up next','Lyrics','Related']){
+                  const tab=document.createElement('tp-yt-paper-tab')
+                  tab.textContent=name;page.append(tab)
+                  if(name==='Lyrics')tab.onclick=()=>setTimeout(()=>{
+                    const shelf=document.createElement('ytmusic-description-shelf-renderer')
+                    const content=document.createElement('div')
+                    content.className='description'
+                    content.textContent='Sample lyrics';shelf.append(content);page.append(shelf)
+                  },50)
+                }
+              },50)
+              for(const cls of ['shuffle','repeat']){
+               const b=document.createElement('button')
+               b.className=cls;b.onclick=()=>window[cls]=true;bar.append(b)
+              }
+              for(const direction of ['previous','next']){
+                const b=document.createElement('button')
+                b.className=direction+'-button'
+                b.onclick=()=>{
+                  thumb.src=direction==='next'?second:first
+                  document.title=direction==='next'?'New song':'Sample track'
+                  navigator.mediaSession.metadata=new MediaMetadata({title:document.title,artist:'Test artist',artwork:direction==='next'?[]:[{src:first,sizes:'256x256'}]})
+                }
+                bar.append(b)
+                if(direction==='previous')b.click()
+              }
+              window.fetch=async()=>({ok:true,json:async()=>({duration:222,syncedLyrics:'[00:00.00]Intro\n[00:24.00]Verse\n[01:00.00]Chorus'})})
+              window.ctx=new AudioContext()
+              await ctx.resume()
+              const dest=ctx.createMediaStreamDestination()
+              const osc=ctx.createOscillator()
+              osc.connect(dest);osc.start()
+              video.srcObject=dest.stream
+              Object.defineProperty(video,'duration',{value:222})
+              Object.defineProperty(video,'currentTime',{value:67,writable:true})
+            }
+            await Promise.race([video.play(),new Promise((_,reject)=>setTimeout(reject,2500))])
+            return true
+        })()"#
+            .replace("KIND", kind);
+        let status = js(&page, &setup)?;
+        assert!(status.contains("\"value\":true"), "{status}");
+        gate.0.replace(Some((7, child.webview())));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let prefs = Settings {
+            theme: "Custom".into(),
+            base_colour: "#000000".into(),
+            accent_colour: "#ffffff".into(),
+            ..Default::default()
+        };
+        player::start(&page, &prefs, move |s| {
+            let _ = tx.send(s);
+        })?;
+        let mode = webview2_com::wait_with_pump(rx)?;
+        assert_eq!(mode, if kind == "spotify" { "music" } else { kind });
+        if kind != "empty" {
+            let initial = js(
+                &child,
+                r#"(()=>{
+                const body=document.body,play=getComputedStyle(document.querySelector('.play'))
+                return body.classList.contains('custom')&&getComputedStyle(body).backgroundColor==='rgb(0, 0, 0)'&&
+                 (body.classList.contains('music') ? play.backgroundColor==='rgb(255, 255, 255)'&&play.color==='rgb(0, 0, 0)' : play.color==='rgb(255, 255, 255)')
+            })()"#,
+            )?;
+            assert!(
+                initial.contains("\"value\":true"),
+                "{mode} theme: {initial}"
+            );
+            update_theme(
+                &child,
+                &Settings {
+                    theme: "Custom".into(),
+                    base_colour: "#ffffff".into(),
+                    accent_colour: "#0044aa".into(),
+                    ..Default::default()
+                },
+            )?;
+            let palette_changed = js(
+                &child,
+                "document.body.style.getPropertyValue('--picked')==='#0044aa'&&getComputedStyle(document.body).backgroundColor==='rgb(255, 255, 255)'",
+            )?;
+            assert!(
+                palette_changed.contains("\"value\":true"),
+                "{mode} update: {palette_changed}"
+            );
+            update_theme(&child, &Settings::default())?;
+            let reset = js(
+                &child,
+                "!document.body.classList.contains('custom')&&!document.body.style.getPropertyValue('--picked')",
+            )?;
+            assert!(reset.contains("\"value\":true"), "{mode} reset: {reset}");
+            if kind == "music" {
+                let loaded = js(
+                    &child,
+                    r#"(async()=>{
+                 for(let i=0;i<40&&!document.querySelector('.cover');i++)await new Promise(resolve=>setTimeout(resolve,25))
+                 return !!document.querySelector('.ambient')&&document.querySelector('.cover')?.naturalWidth===256
+                })()"#,
+                )?;
+                assert!(loaded.contains("\"value\":true"), "{loaded}");
+            }
+            if mode == "music" {
+                let queue = js(
+                    &child,
+                    r#"(async()=>{
+                  const q=document.querySelector('.queue')
+                  q.scrollTop=90
+                  if(q.scrollTop<=0||document.querySelector('time').textContent!=='1:07')return false
+                  q.querySelectorAll('.song')[5].click()
+                  const mic=document.querySelector('.mic')
+                  mic.click()
+                  if(document.querySelector('.syncLyrics'))return false
+                  const lyrics=document.querySelector('.words')
+                  for(let i=0;i<45&&!document.querySelector('.lyric')&&lyrics.textContent!=='Sample lyrics';i++){
+                    await new Promise(resolve=>setTimeout(resolve,50))
+                  }
+                  if(lyrics.hidden||(!document.querySelector('.lyric')&&lyrics.textContent!=='Sample lyrics'))return false
+                  mic.click()
+                  document.querySelector('.shuffle').click();document.querySelector('.repeat').click()
+                  return lyrics.hidden&&!q.hidden&&q.scrollTop>0
+                })()"#,
+                )?;
+                assert!(queue.contains("\"value\":true"), "{kind} {queue}");
+                let played = js(
+                    &page,
+                    "window.played===5&&(!document.querySelector('ytmusic-player-bar')||(window.shuffle&&window.repeat))",
+                )?;
+                assert!(played.contains("\"value\":true"), "{kind} {played}");
+                if kind == "music" {
+                    let sync = js(
+                        &child,
+                        r#"(async()=>{
+                          const s=document.querySelector('.level'),m=window.opener.document.querySelector('audio')
+                          const set=position=>{s.value=position;s.dispatchEvent(new Event('input'))}
+                          set(.5)
+                          if(m.muted||Math.abs(m.volume-.25)>.001)return 'level'
+                          set(0)
+                          if(!m.muted||m.volume!==0)return 'mute'
+                          const mic=document.querySelector('.mic')
+                          mic.click()
+                          if(document.querySelector('.syncLyrics'))return 'extra-button'
+                          for(let i=0;i<20&&!document.querySelector('.lyric');i++)await new Promise(resolve=>setTimeout(resolve,30))
+                          const lines=document.querySelectorAll('.lyric')
+                          if(lines.length!==3||!lines[2].matches('[aria-current]'))return 'initial '+lines.length
+                          lines[1].click()
+                          if(!lines[1].matches('[aria-current]')||m.currentTime!==24)return 'seek'
+                          mic.click()
+                          return true
+                        })()"#,
+                    )?;
+                    assert!(sync.contains("\"value\":true"), "{sync}");
+                }
+                // Verify timestamp seeking and compact music toggle.
+                let seek_and_compact = js(
+                    &child,
+                    r#"(()=>{
+                     const s=document.querySelector('.seek')
+                     if(!s||s.disabled)return 'seek-disabled:'+!!s+':'+s?.disabled+':'+[...document.querySelectorAll('time')].map(t=>t.textContent).join('/')
+                     s.value='0.5'
+                     s.dispatchEvent(new Event('input',{bubbles:true}))
+                     s.dispatchEvent(new Event('change',{bubbles:true}))
+                     const c=document.querySelector('button.shrink')
+                     if(!c)return 'no-shrink'
+                     c.click()
+                     const entered=document.body.classList.contains('compact')&&!!document.querySelector('.transport .play')
+                     if(!entered)return 'enter-fail:'+document.body.className+':'+!!document.querySelector('.transport .play')
+                     c.click()
+                     const exited=!document.body.classList.contains('compact')&&!!document.querySelector('.tools .play')
+                     return exited?'ok':'exit-fail:'+document.body.className+':'+!!document.querySelector('.tools .play')
+                    })()"#,
+                )?;
+                assert!(
+                    seek_and_compact.contains("\"value\":\"ok\""),
+                    "{kind} {seek_and_compact}"
+                );
+                assert!(compact_seen.get(), "{kind} compact IPC missing");
+                if kind == "music" {
+                    let sought = js(
+                        &page,
+                        "Math.abs(document.querySelector('audio').currentTime-111)<2",
+                    )?;
+                    assert!(sought.contains("\"value\":true"), "{sought}");
+                }
+            }
+            let check = js(
+                &child,
+                r#"(()=>{
+                document.body.classList.add('open')
+                const video=document.querySelector('video')
+                const art=document.querySelector('.art')
+                const ok=(!document.querySelector('h1')&&document.querySelector('.play')&&document.querySelector('.seek')&&
+                   (video?video.videoWidth===320&&video.muted&&!art:!!art))
+                document.querySelector('.play').click()
+                return !!ok
+            })()"#,
+            )?;
+            assert!(check.contains("\"value\":true"), "{check}");
+            if kind == "spotify" {
+                let paused = js(&page, "window.paused===true")?;
+                assert!(paused.contains("\"value\":true"), "{paused}");
+                continue;
+            }
+            if kind == "music" {
+                let skipped = js(
+                    &child,
+                    r#"(async()=>{
+                  const before=document.querySelector('.cover').src
+                  document.querySelector('.next').click()
+                  for(let i=0;i<50;i++){
+                     await new Promise(resolve=>setTimeout(resolve,30))
+                     if(document.querySelector('.cover').src!==before)break
+                  }
+                  if(document.querySelector('strong').textContent!=='New song'||document.querySelector('.cover').src===before)return false
+                  document.querySelector('.previous').click()
+                  for(let i=0;i<50;i++){
+                    await new Promise(resolve=>setTimeout(resolve,30))
+                    if(document.querySelector('.cover').src===before)break
+                  }
+                  return document.querySelector('strong').textContent==='Sample track' && document.querySelector('.cover').src===before
+                })()"#,
+                )?;
+                assert!(skipped.contains("\"value\":true"), "{skipped}");
+            } else {
+                let hidden = js(
+                    &page,
+                    "document.querySelector('video').style.opacity==='0' && !!document.querySelector('[data-naut-player]')",
+                )?;
+                assert!(hidden.contains("\"value\":true"), "{hidden}");
+                js(&page, "window.noticeRoot.querySelector('button').click()")?;
+                js(&child, "new Promise(resolve=>setTimeout(resolve,100))")?;
+                assert_eq!(source_ratio.get(), Some(16. / 9.));
+                assert!(returned.get(), "Return to tab did not reach the host");
+                js(
+                    &child,
+                    "document.querySelector('button.music').click();new Promise(resolve=>setTimeout(resolve,150))",
+                )?;
+                assert!(changed.get(), "Switching to music view failed");
+                let restored = js(
+                    &page,
+                    "window[Symbol.for('naut.endPlayer')](); !document.querySelector('video').style.opacity && !document.querySelector('[data-naut-player]')",
+                )?;
+                assert!(restored.contains("\"value\":true"), "{restored}");
+            }
+            let source = js(
+                &page,
+                "!!document.querySelector('h1') && document.querySelector('audio,video').paused",
+            )?;
+            assert!(source.contains("\"value\":true"), "{source}");
+        }
+    }
+    // Verify auto-PiP probe filtering and docked in-browser video player mode.
+    let probe_setup = r#"(async()=>{
+        window[Symbol.for('naut.endPlayer')]?.()
+        document.body.replaceChildren()
+        const bg=document.createElement('video')
+        bg.muted=true;bg.loop=true;bg.style.width='320px';bg.style.height='180px'
+        const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180
+        const c=canvas.getContext('2d');c.fillStyle='#225566';c.fillRect(0,0,320,180)
+        bg.srcObject=canvas.captureStream(24)
+        document.body.append(bg)
+        await bg.play()
+        return true
+    })()"#;
+    assert!(js(&page, probe_setup)?.contains("\"value\":true"));
+    let (ptx, prx) = std::sync::mpsc::channel();
+    probe_video(&page, move |found| {
+        let _ = ptx.send(found);
+    })?;
+    assert!(
+        !webview2_com::wait_with_pump(prx)?,
+        "muted loop video should not auto-pop"
+    );
+    assert!(js(&page, "(()=>{const v=document.querySelector('video');v.loop=false;v.controls=true;return true})()")?.contains("\"value\":true"));
+    let (ptx, prx) = std::sync::mpsc::channel();
+    probe_video(&page, move |found| {
+        let _ = ptx.send(found);
+    })?;
+    assert!(
+        webview2_com::wait_with_pump(prx)?,
+        "playing video should auto-pop"
+    );
+    let dock_child = player::surface(parent, &page, |_| {})?;
+    dock_child.set_bounds(rect(20, 20, 384, 216))?;
+    gate.0.replace(Some((7, dock_child.webview())));
+    let (dtx, drx) = std::sync::mpsc::channel();
+    start_mode(&page, &Settings::default(), true, move |s| {
+        let _ = dtx.send(s);
+    })?;
+    assert_eq!(webview2_com::wait_with_pump(drx)?, "video");
+    let docked_ok = js(
+        &dock_child,
+        "document.body.classList.contains('docked')&&!!document.querySelector('button.detach')&&!!document.querySelector('button.lock')&&!document.querySelector('button.music')&&document.querySelector('video')?.videoWidth===320",
+    )?;
+    assert!(docked_ok.contains("\"value\":true"), "{docked_ok}");
+    // As in production, apply bounds again once the popup has attached.
+    dock_child.set_bounds(rect(20, 20, 384, 216))?;
+    let compact = js(
+        &dock_child,
+        r#"(async()=>{
+            const main=document.querySelector('main')
+            main.style.width='384px'
+            main.style.height='216px'
+            const controls=document.querySelector('.controls')
+            const options=document.querySelector('#videoOptions')
+            return !options.hidden && !!options.querySelector('.detach') && !!controls.querySelector('.level') &&
+                controls.querySelector('.seek').offsetWidth>100 && !controls.querySelector('.more')
+        })()"#,
+    )?;
+    assert!(compact.contains("\"value\":true"), "{compact}");
+    let lock_ok = js(
+        &dock_child,
+        "window.__nautLock(true);const a=document.body.classList.contains('locked')&&['.lock','.close','.play','.level','.detach'].every(sel=>document.querySelector(sel).offsetWidth>0);window.__nautLock(false);a&&!document.body.classList.contains('locked')",
+    )?;
+    assert!(lock_ok.contains("\"value\":true"), "{lock_ok}");
+    js(&page, "window[Symbol.for('naut.endPlayer')]?.()")?;
+    Ok(())
+}

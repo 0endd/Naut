@@ -1,0 +1,10 @@
+/target
+
+*.log
+/dist/
+/test-output/
+
+/vendor/*/
+/Naut.exe
+/Naut.exe.bak
+/Naut-Updated.exe

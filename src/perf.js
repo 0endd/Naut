@@ -1,0 +1,34 @@
+// Synthetic controls-view benchmark. No websites are loaded.
+(()=>{
+ try{
+  const sample=STATE
+  const measure=(times,work)=>{
+   const runs=[]
+   for(let pass=0;pass<6;pass++){
+    const start=performance.now()
+    for(let i=0;i<times;i++)work(i)
+    void document.body.offsetWidth
+    if(pass)runs.push(performance.now()-start)
+   }
+   return +runs.sort((a,b)=>a-b)[2].toFixed(2)
+  }
+  const tabs=Array.from({length:24},(_,i)=>({...sample.tabs[0],id:i+1,title:'Example '+i,url:'https://site'+i+'.invalid/'}))
+  const s={...sample,panel:'',prefs:{...sample.prefs,motion:false},tabs}
+  update(s)
+  catalog([Array.from({length:20},(_,i)=>['Folder '+i]),[],Array.from({length:20},(_,i)=>i),null])
+  const result={}
+  result.title100=measure(100,i=>update({...s,tabs:tabs.map((t,k)=>k===5?{...t,title:'Updated '+i}:t)}))
+  result.select60=measure(60,i=>update({...s,active:i%24}))
+  result.fit100=measure(100,()=>fitBookmarks())
+  const banner=document.createElement('div')
+  banner.style.cssText='position:fixed;inset:0 0 auto;height:45px;background:#254061;z-index:100'
+  document.body.append(banner)
+  result.sample100=measure(100,()=>{const color=SAMPLE_CODE
+   if(color!=='#254061')throw Error('wrong colour')})
+  banner.remove()
+  const target=$('.slot[data-id="6"]')
+  const burst=()=>{for(let i=0;i<100;i++)target.dispatchEvent(new WheelEvent('wheel',{deltaY:i%2?100:-100,bubbles:true}))}
+  burst()
+  setTimeout(()=>send('perf',JSON.stringify(result)),150)
+ }catch(e){send('perf',String(e)+' '+e.stack)}
+})()

@@ -1,0 +1,235 @@
+//! Keep the controls view in sync without re-sending preferences on every tab event.
+use super::*;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Configuration<'a> {
+    extension_panel: Option<&'a str>,
+    video: u64,
+    picture: u64,
+    processing: bool,
+    saved_profile: bool,
+    incognito: bool,
+    idm_available: bool,
+    idm_enabled: bool,
+    winrar_available: bool,
+    extractor_name: Option<&'a str>,
+    ubo: bool,
+    maximized: bool,
+    muted: bool,
+    stream: bool,
+    panel: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Activity<'a> {
+    tabs: &'a [Tab],
+    active: usize,
+    floating: bool,
+    bar: bool,
+    page_zoom: Option<u16>,
+    login_origin: Option<String>,
+    recent_revision: u64,
+    sessions: serde_json::Value,
+    star: bool,
+    preview: [usize; 3],
+    status: &'a str,
+    revision: u64,
+    counts: [usize; 3],
+    warning: &'a str,
+    back: bool,
+    forward: bool,
+}
+
+// Compare the actual wire data. No manual dirty bits for settings or extensions.
+// Always commit a frame after WebView2 accepts the update, never before.
+#[derive(Default)]
+pub struct Frame {
+    prefs: String,
+    extensions: String,
+    configuration: String,
+    activity: String,
+}
+impl Frame {
+    pub fn clear(&mut self) {
+        self.prefs.clear();
+        self.extensions.clear();
+        self.configuration.clear();
+        self.activity.clear();
+    }
+    fn script(&self, previous: &Self) -> Option<String> {
+        let config = !self.configuration.is_empty() && self.configuration != previous.configuration;
+        let tabs = self.activity != previous.activity;
+        let prefs = !self.prefs.is_empty() && self.prefs != previous.prefs;
+        let extensions = !self.extensions.is_empty() && self.extensions != previous.extensions;
+        if !config && !tabs && !prefs && !extensions {
+            return None;
+        }
+        // Send large lists only when changed. The UI can use object identity
+        // rather than re-serializing the extensions on every settings update.
+        Some(format!(
+            "window.receiveFrame?.({},{},{},{})",
+            if config { &self.configuration } else { "null" },
+            if tabs { &self.activity } else { "null" },
+            if prefs { &self.prefs } else { "null" },
+            if extensions { &self.extensions } else { "null" }
+        ))
+    }
+}
+
+impl Browser {
+    fn serialize_configuration(&self) -> String {
+        let config = Configuration {
+            extension_panel: self.extension_panel.as_ref().map(|(id, _)| id.as_str()),
+            video: self.video,
+            picture: self.picture,
+            processing: self.processing,
+            saved_profile: self.saved_profile,
+            incognito: self.incognito,
+            idm_available: self.extensions.idm.available(),
+            idm_enabled: self.extensions.idm.enabled(),
+            winrar_available: self.winrar.available(),
+            extractor_name: self.winrar.backend_name(),
+            ubo: self.blocker.enabled(),
+            maximized: self.window.is_maximized(),
+            muted: self.muted,
+            stream: privacy::protected(self.hwnd()),
+            panel: &self.panel,
+        };
+        serde_json::to_string(&config).expect("serializable settings")
+    }
+
+    fn serialize_activity(&self) -> String {
+        let page = self.page();
+        let active = &self.tabs[self.active];
+        let activity = Activity {
+            tabs: &self.tabs,
+            active: self.active,
+            floating: self.player.is_some(),
+            bar: self.toolbar(),
+            page_zoom: page.map(|_| active.zoom),
+            login_origin: self
+                .settings_source()
+                .and_then(|tab| icons::origin(&tab.url)),
+            recent_revision: self.recent.revision,
+            sessions: self.recovery.summary(),
+            star: self.bookmarks.find(&self.library, &active.url).is_some(),
+            preview: self.pending.counts(),
+            status: &self.import_status,
+            revision: self.revision,
+            counts: self.library.counts(),
+            warning: &self.warning,
+            back: page.is_some_and(|v| v.can_go_back().unwrap_or(false)),
+            forward: page.is_some_and(|v| v.can_go_forward().unwrap_or(false)),
+        };
+        serde_json::to_string(&activity).expect("serializable tabs")
+    }
+
+    pub fn render(&self) {
+        self.render_frame(false);
+    }
+
+    pub fn render_frame(&self, activity_only: bool) {
+        if self.tray.is_some() {
+            return;
+        }
+        let partial = activity_only && !self.painting.borrow().configuration.is_empty();
+        let frame = Frame {
+            prefs: if partial {
+                String::new()
+            } else {
+                serde_json::to_string(&self.prefs).expect("serializable preferences")
+            },
+            extensions: if partial {
+                String::new()
+            } else {
+                serde_json::to_string(self.extensions.list()).expect("serializable extensions")
+            },
+            configuration: if partial {
+                // Tab notifications cannot change the user's settings. Skip asking
+                // WebView2 about extensions and serializing preferences in this path.
+                String::new()
+            } else {
+                self.serialize_configuration()
+            },
+            activity: self.serialize_activity(),
+        };
+        let script = frame.script(&self.painting.borrow());
+        if let Some(script) = script
+            && self.ui.evaluate_script(&script).is_ok()
+        {
+            let mut previous = self.painting.borrow_mut();
+            if !frame.configuration.is_empty() {
+                previous.configuration = frame.configuration;
+                previous.prefs = frame.prefs;
+                previous.extensions = frame.extensions;
+            }
+            previous.activity = frame.activity;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extension_list_is_only_sent_on_change() {
+        let mut frame = Frame {
+            configuration: r#"{"muted":true}"#.into(),
+            prefs: "{}".into(),
+            extensions: "[]".into(),
+            activity: "{}".into(),
+        };
+        let old = Frame {
+            extensions: "[]".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            frame.script(&old).unwrap(),
+            r#"window.receiveFrame?.({"muted":true},{},{},null)"#
+        );
+        frame.extensions = "[1]".into();
+        assert_eq!(
+            frame.script(&old).unwrap(),
+            r#"window.receiveFrame?.({"muted":true},{},{},[1])"#
+        );
+    }
+
+    #[test]
+    fn only_changed_parts_cross_the_bridge_and_reset_resends_both() {
+        let mut old = Frame {
+            configuration: r#"{"prefs":{}}"#.into(),
+            activity: r#"{"active":0}"#.into(),
+            ..Default::default()
+        };
+        assert!(old.script(&old).is_none());
+        let mut next = Frame {
+            configuration: old.configuration.clone(),
+            activity: r#"{"active":1}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            next.script(&old).unwrap(),
+            r#"window.receiveFrame?.(null,{"active":1},null,null)"#
+        );
+        next.configuration.clear();
+        assert_eq!(
+            next.script(&old).unwrap(),
+            r#"window.receiveFrame?.(null,{"active":1},null,null)"#
+        );
+        next.activity.clone_from(&old.activity);
+        assert!(next.script(&old).is_none());
+        next.configuration = r#"{"muted":true}"#.into();
+        assert_eq!(
+            next.script(&old).unwrap(),
+            r#"window.receiveFrame?.({"muted":true},null,null,null)"#
+        );
+        old.clear();
+        assert_eq!(
+            next.script(&old).unwrap(),
+            r#"window.receiveFrame?.({"muted":true},{"active":0},null,null)"#
+        );
+    }
+}

@@ -1,0 +1,151 @@
+# Naut for Windows
+
+Naut is a Rust desktop browser with a custom interface and Microsoft Edge WebView2 for rendering. Run Naut.exe on Windows 11 with the current Evergreen WebView2 Runtime. To build it from this repository, see [Build and verification](#build-and-verification). Naut is an experimental build. It does not implement Gecko, Firefox Sync, general Firefox add-ons or LibreWolf's fingerprinting defenses. The app has no built-in updater or security audit.
+
+Upgrades keep existing data in %LOCALAPPDATA%\Vesper. New profiles use %LOCALAPPDATA%\Naut.
+
+## Background playback
+
+Close a regular window with **X** or **Alt+F4** to keep Naut in the Windows system tray. Click its icon or launch Naut again to reopen it. Right-click the icon and choose **Quit Naut** to exit completely. While the window is open you can also press **Ctrl+Shift+Q**. Quit before replacing the executable. You can turn off **Settings > General > Keep Naut in the system tray** to make the close button exit.
+
+- Music can continue on the original site. The pop-out closes, the wallpaper stops and the controls sleep. Active sites, extensions and downloads still use resources. Sites control whether they play while hidden.
+- Incognito tabs close immediately. A window containing only private tabs exits.
+- **Unload untouched tabs** checks for eligible pages after two seconds in the tray. Blank windows can release WebView2 completely. A saved profile with **Session recovery** enabled can also release it when only recoverable web addresses remain. Reopening then starts the runtime again and loads the selected address first. Dynamic page state, scroll position and blank tabs can be lost on this restart. Edited or busy pages can keep the runtime open.
+- Rust indexes bookmark URLs, folders and icon origins in memory. Tab activity updates reuse the current settings in the controls view. Neither feature changes the saved bookmark format.
+
+## Streaming
+
+The small monitor icon beside the address bar is green when Windows confirms capture exclusion for the main window. Red means it is off. Streamproof mode starts off by default, including the first launch after upgrading from a version that enabled it automatically. When enabled, it uses a single one-pixel outline by default. Use **Settings → Streaming** to toggle startup protection, turn the outline on or off, choose whether it shows while protected or as an unprotected warning, and pick its colour and thickness. Use Ctrl+Shift+S to toggle Streamproof mode. Use Ctrl+Shift+M to mute the whole window, including interface sounds.
+
+[Windows capture exclusion](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) is best effort. Share a specific game or other app when possible. Check the actual viewer output with an innocuous page, particularly after changing a capture method. OBS Window Capture with BitBlt returned black pixels in a local test. The Windows Graphics Capture source reported zero dimensions with protection on, but the unprotected baseline also looked black. Discord was not tested in a live call. Other capture paths may show content. Exclusion does not cover audio, separate native dialogs, other apps, or physical cameras.
+
+## Controls
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+T / Ctrl+W | Open or close a tab |
+| Ctrl+Shift+Q | Quit the current Naut window and stop playback |
+| Ctrl+Shift+T | Reopen the last closed tab |
+| Ctrl+Shift+K | Duplicate the active tab |
+| Ctrl+1–8 / Ctrl+9 | Jump to tab 1–8 or the last tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next or previous tab |
+| Ctrl+PgDn / Ctrl+PgUp | Cycle next or previous tab |
+| Ctrl+L / Alt+D | Select the address bar |
+| Ctrl+R / Ctrl+Shift+R | Reload or hard reload (bypass cache) |
+| Ctrl++ / Ctrl+- / Ctrl+0 | Zoom in, out, or reset tab zoom |
+| Ctrl+F / F11 | Find in page / toggle fullscreen |
+| Alt+P | Toggle pop-out media player |
+| F12 / Ctrl+Shift+I | Open WebView2 Developer Tools (when enabled in Settings) |
+| Ctrl+Shift+L | Lock or unlock the pop-out position |
+| Alt+Left / Alt+Right | Back or forward |
+| Ctrl+J | Show downloads for this window |
+| Ctrl+H | Open History in Settings |
+| Ctrl+Shift+N | New Incognito tab |
+| Ctrl+D | Add or edit a bookmark |
+| Ctrl+B | Show the library |
+| Ctrl+Shift+B | Toggle the bookmarks toolbar |
+| Ctrl+, | Open or focus the Settings tab |
+
+Choose the star to name a bookmark and select a folder. Use New folder to add a subfolder. The library pencil edits names and parent folders. Empty folders can be deleted. The inline toolbar sits between Reload and the address bar. Imported LibreWolf toolbar folders appear directly here. Click a folder to open the menu, right-click a folder or bookmark to edit it directly (or focus it and press F2), drag to reorder folders, or middle-click a link to open a new tab. Extra items appear under the double-chevron. Folder ordering is stored in toolbar-order.json.
+
+The address bar and new tab search show suggestions from this window's recent searches, visited pages and bookmarks. Use the arrow keys and Enter to select a result. Incognito skips suggestions. Choose **Settings > General > Open default apps** to register the current executable and select Naut for HTTP and HTTPS links in Windows. External links open in the running Naut window (or wake it from the tray) as a new tab, and loopback HTTP OAuth callbacks remain allowed even in HTTPS-only mode. Repeat registration after moving Naut. Right-clicking Naut on the Windows taskbar also provides a **Jump List** with **New window** and **New Incognito window** shortcuts.
+
+Links for external desktop apps (`steam://`, `discord://`, `magnet:`, `vscode://`, `mailto:`, and other registered Windows URL protocols) prompt for confirmation before opening outside Naut.
+
+Desktop wallpaper has a separate Dim control that starts at 0%. Wallpaper Engine scenes may look different because Naut uses local assets without the original scene effects.
+
+## Audio and video
+
+**Settings > General > Picture-in-picture when minimised** floats playing video above other windows and returns it on restore. A video already docked in a corner goes back to its corner if the source is still in the background. Manually opened players stay open. Music, protected video and muted looping clips are excluded from automatic detection.
+
+- Click or right-click the Settings button, or focus it and press Down to open **Quick settings**. Adjust zoom, uBlock Origin, Memory saver, site dark mode, website colour matching, wallpaper power use, pop-out behaviour, background playback and sounds. Shortcuts lead to Extensions, Wallpapers, Privacy and Sessions. Choose **All settings > General > Quick settings** to hide or restore individual menu items. **Ctrl+,** opens the full settings tab. Clicking the zoom percentage restores the default zoom. Press Escape to close the menu.
+- Open **History** from Quick settings, the Settings sidebar or Ctrl+H. Search by title or address and click a result to reopen it in a new tab. **Recent** holds up to 1,000 distinct pages from regular tabs, newest first. This list is kept in memory until the window closes. **Imported** shows history saved through Import. Clearing one list leaves the other list, bookmarks and saved tabs alone. Clearing Recent does not erase WebView2 profile data or the recently closed tab list.
+- Open the full Settings tab by left-clicking the button, with Ctrl+, or at `naut://settings`. Closing the Settings tab returns you to the tab you came from if it is still open.
+- Start a song or video and press the player button beside Settings (or Alt+P). A video appears in the floating player while its tab shows **Playing in pop-out**. Choose **Return to tab** to bring it back without losing your place. Closing the floating player leaves playback in the original tab.
+- **Auto pop-out video** (Settings → General) automatically pops a playing video into a draggable, aspect-ratio-locked corner player inside the browser whenever you switch tabs, and returns it when you switch back. Hover over the video for detach, return, lock, volume, speed and ten-second skips.
+- The music player shows the full artwork over a blurred background when the site provides a cover, a clickable/draggable timestamp seek bar, scrollable playlist/queue, and a lyrics toggle. Use the compact arrows button in the top bar to switch between the full layout and a slim compact bar. Use the outer buttons to go to the previous or next track on supported sites.
+- Click the microphone to show lyrics automatically—synced lyrics load and follow playback right away (click any line to seek; scrolling pauses auto-centering briefly), falling back to plain site lyrics when timestamps aren't available.
+- The music slider has a gentler curve at low volumes. Zero mutes the player. Separate tab and master volume settings still apply.
+- Drag the video or album art to move the player. Press the padlock button in the pop-out (or **Ctrl+Shift+L**) to **lock its position and size** while keeping playback controls available. Press **Ctrl+Shift+L** to unlock it. The source tab handles playback and must stay open. Protected streams, cross-origin embeds and some custom players may be unavailable. The floating player requests the same capture exclusion setting as the main window.
+- Tabs playing audio show a **Play / Pause** button right on the tab so you can pause or resume media without switching tabs.
+- **Settings > Sounds > Master volume** adjusts all tabs from 0% to 200%. Click the percentage to reset it. Scroll over any individual tab to change that tab's volume by 5% per step. Shift + wheel scrolls the tab strip. Levels apply to standard HTML audio and video in the tab and accessible frames. Some embedded players and Web Audio apps manage their own volume. Zero uses WebView2 mute. Ctrl+Shift+M still controls the entire window.
+
+Naut remembers the last tab volume you set for each site. New visits use that level. Other open tabs keep their own levels. Scroll back to 100% to forget an override. Normal windows save only the scheme, hostname, port and level in site-volume.json. Incognito tabs share a separate set of levels until you close the last private tab.
+
+**Settings > General > Remember video playback position** (on by default) saves where you left off in long-form videos (including videos inside embedded iframes) periodically, on pause/tab switch, and right before a full quit (`Ctrl+Shift+Q` or window close) in `video-progress.json`. When you reopen the video or restart Naut (especially paired with **Continue where you left off**), Naut automatically seeks back to where you left off (rewound by 2 seconds for context). Short clips, live streams, music sites, explicit timestamp links, and Incognito tabs are skipped, and finished videos clear their saved spot automatically.
+
+## Personalisation
+
+**Settings > Appearance > Automatic dark mode for websites** requests dark colours from websites and uses WebView2 to adapt light pages. It works independently of your browser theme. Switch it off if a site's colours look wrong.
+
+**Settings > Appearance > Wallpapers** controls the new-tab page. Choose **Use desktop** to follow the locally selected Wallpaper Engine project or Windows background. Automatic selection treats the primary display as Monitor 1. Select a specific monitor to override the mapping. Naut checks when you return to the new tab, move between monitors and every 30 seconds while the desktop background is visible. The refresh button also checks for changes.
+
+- Wallpaper Engine video projects play their local MP4 or WebM directly. For supported scenes, Naut loads full-resolution artwork up to 34 megapixels, including compatible compressed textures and static layers. Unsupported projects use their preview. Fill mode adds optional slow pan and zoom. Naut does not run scene packages, web projects, shaders or executables, or capture open windows.
+- **Choose video** saves a local copy of an MP4 or WebM up to 256 MB. Playback loops silently. Codec support depends on the installed WebView2 runtime.
+- **Low-resource mode** is on by default. Motion pauses after 12 seconds and Naut releases the video when you leave the new-tab page. All modes pause hidden backgrounds. Windows reduced motion and the Animations switch take priority.
+
+Fresh installs and Restore defaults use Vencord (Discord) and FMHY Storage. The Discord vector comes from Simple Icons and the FMHY tile uses the site's application icon. Other custom shortcuts can use a larger icon advertised on the same site during a regular visit.
+
+Use the **+** (**Add shortcut**) tile on the new tab page to add a shortcut directly, or right-click any shortcut to edit or remove it. Use Settings → Appearance to manage up to ten shortcuts, restore the defaults or hide them all.
+
+Match website colour is optional. The browser remembers recent site colours in memory. The toolbar samples the page’s top background, then checks for a declared theme or page background. Image backgrounds and changing content can give an approximate result. Settings and new tabs use your chosen theme.
+
+
+Open Settings → Appearance. Pick a base and accent under Custom colours. New-tab tiles, the Add shortcut button and both media players use these colours. Changes also apply to an open player. Text contrast adjusts automatically. Select any theme tile to return to a preset. The standard header is 72 pixels high and Compact toolbar reduces it to 62.
+
+Use Choose image to pick a JPG, PNG or WebP up to 32 MB and 50 megapixels. Naut saves an optimised JPEG in %LOCALAPPDATA%\Naut\wallpaper.jpg. Fill crops to the window, Fit shows the entire image, and Dim adjusts brightness. Select a built-in background to keep the picture for later or click Remove to delete the local copy. The original file stays untouched.
+
+## Privacy and speed
+
+Camera and microphone requests appear under the address-bar lock. Check the requesting site, then choose **Block**, **Allow once** or **Always allow** for each device. **Always allow** saves a decision for that HTTPS site and device in your saved profile. In a temporary profile, **Always allow** lasts until the session ends. Incognito and cross-site embedded requests only offer one-time access. The prompt waits for your choice, even if you click elsewhere or switch windows. Changing tabs or navigating away cancels it. To clear an old decision, click the lock, reset that device and reload. **Settings > Privacy > Camera** and **Microphone** enable prompts separately. A switch does not grant access. Turn it off to block new requests for that device. To change a remembered decision, open **Privacy > Saved site permissions**, click **Reset** beside the device for that site, then reload the site and request access again. To stop a live stream immediately, stop sharing on the site or close its tab.
+
+**Settings > Privacy** shows requests that WebView2 reports as blocked and permissions Naut automatically denied in this window. These are event counts. They can include ad blocks or other restrictions and do not identify individual trackers. Refresh to check current cookie totals by domain, saved site permissions and storage for the website that opened Settings. The dashboard excludes Incognito activity and does not read cookie values.
+
+**Settings > General > Session recovery** can restore regular web addresses in tab order after a crash or a clean window close. Enable **Continue where you left off** to automatically reopen your previous regular tabs on startup, or use the restore button on a new tab / choose a previous session in General. Only the selected tab loads immediately. Incognito tabs, Settings, forms, page contents and navigation stacks are excluded. Saved addresses may contain private query strings. Naut encrypts checkpoints with Windows user protection and keeps up to eight previous sessions of up to 500 tabs each. Use Forget to discard a session or turn off recovery to clear saved checkpoints. Recovery starts off on a fresh installation and follows the saved-profile preference on upgrade.
+
+- Fresh installations start with an empty library and a temporary WebView2 profile per window. This allows the bundled full uBlock Origin extension to filter requests. A normal exit removes the temporary profile. A crash, forced exit or cleanup failure can leave files under %LOCALAPPDATA%\Naut\Session-*. Downloads, library.json and settings.json persist. Saved links and preferences are local, unencrypted files. Use one window when editing the library or settings to avoid conflicting writes.
+- Settings → Privacy → Keep me signed in uses a local saved WebView2 profile for new windows. This stores cookies, web storage, cache and browsing history under %LOCALAPPDATA%\Naut\SavedProfile. Existing windows keep their original mode. Turning this off does not erase saved data. Sign in directly on each site and choose its stay-signed-in option where available. Sites may expire sign-ins.
+- Strict tracking prevention, disabled password saving and autofill, camera and microphone prompts, automatic denial of other permission requests, DuckDuckGo, Global Privacy Control and Do Not Track are defaults. Sites may disregard signals. WebView2 and uBlock Origin can make their own network requests, including safety checks or filter updates.
+- When video follows you to another tab, drag it toward any side of the browser. On release it settles against the nearest edge. A drop near a corner pins it to that corner.
+- **Settings → Privacy** offers Cloudflare Secure DNS for encrypted DNS queries and **Strip tracking parameters from links** (on by default) to remove tracking tags (`utm_*`, `fbclid`, `gclid`, `si`, etc.) automatically or via right-click **Copy clean link**.
+- **Downloads** shows regular WebView2 downloads in this window with a live circular progress ring directly around the Downloads toolbar icon (plus full progress bar, Pause/Resume, Cancel, and a **Clear** button for finished entries inside the Downloads dropdown). Under **Settings > Downloads**, you can configure IDM integration & minimum file size (`All downloads`, `100 MB`, `250 MB`, `500 MB`, or `1 GB`), WinRAR / 7-Zip background extraction into a dedicated subfolder (and optional archive deletion), **Auto-clear downloads list** (`Off`, `1`, `2`, `7`, or `30 days`; downloaded files on disk are always kept), and open the Downloads folder. **Auto-clear history** lives under **Settings > History**, and **Developer Tools** (`F12` / `Ctrl+Shift+I`) lives under **Settings > General**.
+- **Incognito** opens a labelled tab in your current window. Private tabs share a separate temporary site profile and downloads list. Naut removes that profile when you close the last private tab. A crash or cleanup failure can leave temporary files behind. Saved files, bookmarks and settings persist. Private tabs skip recently closed tabs, IDM and custom extensions. uBlock Origin is available.
+- Drag tabs to reorder them. Escape cancels a drag. The active tab stays selected. To find a setting, type in the search box above the Settings categories and choose a result.
+- **IDM Integration Module** detects `IDMan.exe` via the Windows registry or Program Files and automatically hands off downloads larger than the configured **IDM minimum file size** (default `500 MB`; configurable under **Settings > Downloads** to `All downloads`, `100 MB`, `250 MB`, `500 MB`, or `1 GB`). If IDM is not installed (or unavailable at download time), Naut falls back seamlessly to its built-in downloader. Smaller files stay in Naut's built-in downloader, and the third-party IDM Chromium extension is kept disabled so it does not intercept smaller files. Use the toggle in Downloads or Settings → Downloads to turn this on or off. Right-click any HTTP or HTTPS link to send it to IDM manually. Because Naut sends the download URL directly to `IDMan.exe`, sites requiring authentication cookies may fail in IDM. The IDM program is not distributed with Naut.
+- Use the puzzle button beside Downloads to open an extension panel, turn extensions on or off, or manage installations. The panel closes when you switch tabs. Some actions, sign-in popups and Chrome APIs may be unavailable. Downloads are limited to 64 MiB and expanded packages to 192 MiB and 4,000 entries.
+- **Settings > Extensions > Chrome Web Store** searches the catalog in a new tab. On a listing, click **Add to Naut** in the address bar. Naut verifies the CRX3 developer signature and listing ID, then installs and enables immediately. Only add extensions you trust with your browsing data. Available panels open automatically on the active listing. Review requested access in Settings > Extensions. Existing pages may need a reload for content scripts. WebView2 support varies, especially for toolbar actions and Chrome-specific APIs. Updates require manual reinstallation.
+- [Vencord Web](https://github.com/Vendicated/Vencord) 1.15.22 is included for ordinary profiles under GPLv3 (see Vencord-LICENSE.txt). Its developers warn that Discord prohibits client modifications. Disable or remove it in Settings > Extensions before opening Discord if you prefer.
+- **Extensions (Settings → Extensions)**: Install Chromium extensions from unpacked folders or `.crx` / `.zip` packages (for example SponsorBlock, Dark Reader, 7TV, or Return YouTube Dislike). Extensions persist across launches, can be toggled or removed anytime, and open their own options pages inside Naut when available.
+- Settings → Privacy toggles uBlock Origin across the current window. Reload pages after changing it. WebView2 tracking prevention is separate. Some sites, popup-based logins and permission-dependent features may behave differently. Changing the extension setting is remembered on future launches.
+- **Settings → Performance → Music memory saver** is enabled with Memory saver by default. When YouTube Music or Spotify is the active tab and plays audio alone for eight seconds, Naut asks Windows to reclaim resident pages from that WebView2 environment. It skips video, pop-outs and other loading or playing tabs. It does this once per listening tab with a five-minute cooldown between tabs. Windows can bring those pages back as needed, so the first interaction may take longer. This lowers physical memory use temporarily and does not reduce the amount of memory reserved by the browser.
+- Settings → Performance lets you prepare a blank renderer for new tabs (suspended while idle when Memory saver is on) and reduce memory use across active, background, minimized, and tray states. Memory saver disables unused Edge/Chromium background services and ML models, caps renderer processes at 4, disables BackForwardCache so closed/previous DOMs and GPU textures are freed immediately, freezes the hidden extension anchor WebView, gently purges Blink/Skia/PartitionAlloc caches via moderate memory-pressure notifications during browsing and after 3 seconds in the background, suspends silent background tabs after 10 seconds, and suspends silent tabs + trims working sets on minimize and system-tray close — without throttling JavaScript execution speed or interrupting audio/video playback. Websites can also enter true borderless fullscreen for HTML5 videos (exit with Escape, F11, or switching tabs). When **Memory saver** and **Unload untouched tabs** are both on, links opened in the background from bookmarks or history wait until you select them to load. Website popups and download requests keep their existing handling. Naut checks eligible silent pages without edits or navigation history after about 8–11 seconds. Select the dimmed tab to reload its URL and restore the scroll position. This can require a connection and reset dynamic page state. Turn off this option to keep pages loaded. Naut can still suspend other silent background tabs until selected. Active playback and pop-outs stay awake. On supported captured tracks, the pop-out requests frames sized to its window independently of the main video.
+- Settings → Appearance includes themes, backgrounds, compact mode, reduced animation, shortcuts, the clock and default page zoom. Interface sounds can be adjusted or disabled under Sounds.
+
+## Import
+
+Open **Settings → Import** to detect profiles on this PC. Choose a profile, click **Preview**, check the categories you want and click **Import selected**. Refresh repeats detection. Use **Scan folder** to check a portable installation, a parent folder with several profiles or a custom location. Use **Choose file** for compatible browser exports.
+
+Detection checks file names locally. A login store can be empty. Its presence enables no access to saved passwords. Use **Import logins** with a CSV you exported yourself.
+
+Close the source browser first to include recent database changes. Naut only saves the categories you confirm. The library stores titles, HTTP(S) addresses and supported bookmark folder paths. Links in history and saved tabs are a searchable snapshot. Imported tabs do not open automatically.
+
+- Chromium profiles including Chrome, Edge, Brave, Opera, Opera GX, Vivaldi and compatible forks can supply Bookmarks and History.
+- Firefox, LibreWolf, Zen, Waterfox, Floorp and compatible profiles support places.sqlite and supported sessionstore JSONLZ4 files. Browser profiles are read locally. No passwords, authentication cookies, account sessions, installed add-ons or browser settings are transferred.
+- Other formats include bookmarks HTML, browser bookmarks JSON, Firefox JSONLZ4 backups, history CSV with a URL column and optional title, Google Takeout Browser History JSON and plain text tab lists with one address per line.
+- Imports skip duplicate addresses within the same folder and unsupported schemes. Empty imported folders may be omitted. Database history imports include up to 100,000 recent addresses. Non-database exports are limited to 64 MB.
+
+Naut reads cached icons for bookmarked sites from favicons.sqlite when you import Firefox or LibreWolf bookmarks. It also learns icons from pages you open and keeps only bookmarked origins in bookmark-icons.json. Sites without an icon use a letter tile. No external icon service is used.
+
+## Importing saved logins
+
+Export a password CSV from your browser with URL, username and password columns. Open **Settings → Import**. Naut lists likely CSV exports from Downloads, Desktop and Documents, newest first. Check the folder, filename and date, then choose **Import logins**. Use **Refresh** after exporting or **Choose CSV** for an unlisted file. The scan uses filenames and file metadata. Naut reads the CSV only after you select it for import.
+
+Keep the file private and delete it after verifying the import. The file contains readable passwords. Duplicates with the same origin and username are skipped. Naut stores the imported entries using [Windows Data Protection](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) in logins.dpapi. Software running under your Windows account can also access that data. Temporary browsing does not clear it.
+
+Open the saved site, then use Settings → Import → Show login to see one matching username and password for 20 seconds. The scheme, host and port must match. Avoid revealing passwords while sharing a screen. You sign in directly with the site. Active sessions, passkeys and two-factor codes are not imported. Remove all deletes only Naut’s imported logins.
+
+## Build and verification
+
+Use Rust stable with the Windows MSVC toolchain, Visual Studio C++ build tools and the Windows SDK. Build with `cargo build --release --locked`. The executable is written to `target/release/naut.exe`. Run `cargo test --release --locked` with WebView2 installed for the interface test. The import and volume tests use synthetic data.
+
+The unmodified [uBlock Origin 1.77.4 Chromium release](https://github.com/gorhill/uBlock/releases/tag/1.77.4) by Raymond Hill and contributors is bundled from vendor/uBlock0_1.77.4.chromium.zip. [Corresponding source](https://github.com/gorhill/uBlock/tree/1.77.4) and the included GNU GPL v3 license are available. The verified archive SHA-256 is fe5c6ed9c6edfaf0dce1cff875b2629f647be40b8ac571c1a5f8fece8d22e5c4. Support for this Manifest V2 extension depends on WebView2. Check Settings → Privacy after runtime upgrades.

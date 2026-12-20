@@ -1,0 +1,612 @@
+// The controls webview is isolated from web content and has no network access.
+const themes={
+ Dusk:['#14131e','#36324c','#c2acff'],Ocean:['#0b1c2d','#21435e','#73ccff'],
+ Forest:['#0d211e','#28564b','#8ce4ba'],Rose:['#281623','#59314b','#ffa2cc'],
+ Graphite:['#141517','#3c3d40','#ced1dc'],Daylight:['#dfe1ee','#fff','#8263de']
+}
+const filters={Alpine:'none',Aurora:'hue-rotate(-89deg) saturate(1.25)',Sunset:'hue-rotate(68deg) saturate(1.55)',Midnight:'hue-rotate(-34deg) brightness(.63)',Solid:'none'}
+const navDividers={shield:'Privacy & data',speed:'Power & media',puzzle:'Tools'}
+const groups=[
+ ['General','globe',[
+  ['Search & default browser',[['engine','Search engine','Used in both search fields.',['DuckDuckGo','Brave','Google','Bing','Startpage','Wikipedia']]]],
+  ['Startup & sessions',[['startup_restore','Continue where you left off','Automatically reopen your last regular tabs when Naut starts.'],['recover_tabs','Session recovery','Offer to restore regular web tabs after a restart or crash. Addresses are encrypted on this PC. Turning this off clears saved sessions.']]],
+  ['Tabs & video',[['new_foreground','Switch to links opened in new tabs'],['close_last','Close window with last tab','Turn off to stay on a fresh new tab.'],['resume_video','Remember video playback position','Save where you left off in videos and automatically resume when you reopen the page or restart Naut.'],['auto_pip','Auto pop-out video','Keep a playing video floating inside the browser when you switch tabs, and return it when you switch back.'],['minimise_pip','Picture-in-picture when minimised','Keep playing video on top of other apps. Restore Naut to return it to the tab.']]],
+  ['Background',[['background','Keep Naut in the system tray','Music keeps playing while idle pages sleep. Incognito tabs close. Click the tray icon to reopen or press Ctrl + Shift + Q to quit Naut.']]],
+  ['Advanced',[['devtools','Developer Tools','Allow opening WebView2 DevTools with F12, Ctrl + Shift + I, or right-click Inspect on websites.'],['reset','Restore defaults','Keeps bookmarks and the current capture setting.']]]
+ ]],
+ ['Appearance','palette',[
+  ['Browser & toolbar',[['dark_sites','Automatic dark mode for websites','Request a dark theme and adapt light pages. Some sites manage their own colours.'],['match_site','Match website colour','Blend the toolbar into the top of each site. New tabs and Settings keep your own theme.'],['compact','Compact toolbar','Make more room for the page.'],['motion','Animations','Use smooth transitions and twinkling stars. Windows reduced motion takes priority.']]],
+  ['New tab & zoom',[['bar','Bookmarks toolbar','Shown when you have bookmarks or folders. Ctrl + Shift + B toggles it.'],['shortcuts','Show site shortcuts'],['clock','Show clock and date'],['zoom','Default page zoom','Applies to all tabs.',[75,80,90,100,110,125,150,175,200]]]],
+  ['',[['wallpaper','New tab background','',[...Object.keys(filters),'Desktop','Picture','Video']]]],
+  ['',[['wallpaper_motion','Wallpaper motion','Play videos and gently move still images in Fill mode. Requires Animations in Appearance.'],['wallpaper_saver','Low-resource mode','Pause after 12 seconds and release video memory when leaving the new tab.']]]
+ ]],
+ ['Downloads','download',[
+  ['Download manager (IDM)',[['idm_min_mb','IDM minimum file size','Send downloads larger than this size to IDM when installed.',[[0,'All downloads'],[100,'100 MB'],[250,'250 MB'],[500,'500 MB'],[1024,'1 GB']]]]],
+  ['Auto-extraction',[['winrar_extract','Auto-extract downloads (WinRAR / 7-Zip)','Silently extract .rar, .zip and .7z downloads (non-IDM) into a dedicated subfolder in the background.'],['winrar_delete','Delete archive after extracting','Remove the original .rar, .zip or .7z file once extraction finishes.']]],
+  ['List & folder',[['auto_clear_downloads_days','Auto-clear downloads list','Automatically remove finished items from the Downloads dropdown after this period. Files on disk are kept.',[[0,'Off'],[1,'Every day'],[2,'Every 2 days'],[7,'Every 7 days'],[30,'Every 30 days']]]]]
+ ]],
+ ['Privacy','shield',[
+  ['Ad & tracker blocking',[['ublock','uBlock Origin','Full Chromium extension · 1.77.4. Applies to all tabs in this window. Reload open pages after switching.'],['strict','Strict tracking prevention','Turn off to use WebView2 Balanced protection. This is separate from uBlock Origin.']]],
+  ['Connections & links',[['https','HTTPS-only navigation','Block unencrypted top-level addresses, including local HTTP sites.'],['strip_tracking','Strip tracking parameters from links','Remove tracking tags like utm_, fbclid, gclid, and share IDs from links automatically.'],['cloudflare_dns','Cloudflare 1.1.1.1 Secure DNS','Encrypt DNS lookups with Cloudflare DNS-over-HTTPS in new windows. This setting covers DNS lookups.'],['signals','Send privacy signals','Request Global Privacy Control and Do Not Track. Sites decide whether to honor them.']]],
+  ['Site permissions',[['camera_prompt','Camera','Ask before a site uses your webcam. Turn off to block new requests.'],['microphone_prompt','Microphone','Ask before a site uses your microphone. Reset saved decisions above and reload the site to ask again.'],['ask','Other permission prompts','Allow prompts for location, notifications and other permissions. Camera and microphone have separate controls.']]],
+  ['Profile & sign-in',[['remember_sites','Keep me signed in','Use a saved profile for future windows. It keeps cookies, site storage, cache and browsing history on this PC. Websites can still expire sign-ins. Turning this off opens future windows in temporary mode and leaves the saved profile intact.'],['info','This window','']]]
+ ]],
+ ['History','history',[
+  ['Automatic cleanup',[['auto_clear_history_days','Auto-clear history','Automatically remove browsing history older than this period.',[[0,'Off'],[1,'Every day'],[2,'Every 2 days'],[7,'Every 7 days'],[30,'Every 30 days']]]]]
+ ]],
+ ['Import','import',[]],
+ ['Performance','speed',[
+  ['Memory management',[['saver','Memory saver','Reduces RAM during active browsing, trims background tabs after 3 seconds, suspends silent tabs after 10 seconds, and trims on minimize or tray close without slowing page loads.'],['music_memory','Music memory saver','After audio starts in YouTube Music or Spotify, let Windows reclaim RAM once while you listen. Other tabs may briefly respond more slowly when revisited.'],['unload_idle','Unload untouched tabs','Release untouched background pages after about 8–11 seconds. They reload when selected and restore scroll position. Edited pages and media stay open.']]],
+  ['Start page',[['warm','Prepare new tabs','Keep a blank renderer ready for faster navigation (suspended while idle when Memory saver is on).'],['info','Local start page','The landscape, icons and sounds are generated on this PC. Shortcut sites are contacted only when opened.']]]
+ ]],
+ ['Streaming','screen',[
+  ['Capture protection',[['stream','Streamproof mode','Hide this window from Windows screen capture. The toolbar monitor icon is green when on and red when off. Ctrl + Shift + S toggles it.'],['stream_start','Start in Streamproof mode','Automatically turn capture protection on each time Naut launches.'],['info','Discord and OBS','For the most reliable setup, share only your game or another app. If you share a whole display, check the viewer feed first using a harmless page. Some capture methods, pop-up dialogs and menus may still be visible.']]],
+  ['Window border',[['stream_border','Streamproof border','Show a simple outline around the window.'],['stream_border_mode','Show border when','Choose whether the outline appears while protected or as a warning when protection is off.',[['Protected','Streamproof is on'],['Unprotected','Streamproof is off (warning)']]],['stream_border_width','Border thickness','',[1,2,3]]]],
+  ['Window audio',[['mute','Mute this window','Silence pages and interface sounds. Ctrl + Shift + M toggles it.'],['mute_start','Start muted','Applies when a new window opens.']]]
+ ]],
+ ['Sounds','sound',[
+  ['Interface sounds',[['sounds','Interface sounds','Gentle notes for tabs, bookmarks and switches. Capture exclusion does not block audio.'],['tone','Sound style','',['Chime','Bubble','Arcade']],['volume','Sound volume'],['preview','Preview sound','Uses the current volume and mute setting.']]]
+ ]],
+ ['Extensions','puzzle',[]],
+ ['Shortcuts','keyboard',[
+  ['Tabs & windows',[['keys','New tab','Ctrl + T'],['keys','Incognito tab','Ctrl + Shift + N'],['keys','Close tab','Ctrl + W'],['keys','Reopen closed tab','Ctrl + Shift + T'],['keys','Duplicate tab','Ctrl + Shift + K'],['keys','Jump to tab 1–8 / last','Ctrl + 1–8  /  Ctrl + 9'],['keys','Next or previous tab','Ctrl + Tab  /  Ctrl + Shift + Tab'],['keys','Cycle tabs','Ctrl + PgDn  /  Ctrl + PgUp'],['keys','Quit Naut completely','Ctrl + Shift + Q']]],
+  ['Navigation & page',[['keys','Select address bar','Ctrl + L  /  Alt + D'],['keys','Back or forward','Alt + ←  /  Alt + →'],['keys','Reload / Hard reload','Ctrl + R  /  Ctrl + Shift + R'],['keys','Zoom in / out / reset','Ctrl + +  /  Ctrl + -  /  Ctrl + 0'],['keys','Find in page','Ctrl + F'],['keys','Fullscreen','F11'],['keys','Developer Tools','F12  /  Ctrl + Shift + I']]],
+  ['Media & streaming',[['keys','Pop-out media player','Alt + P'],['keys','Lock / unlock pop-out','Ctrl + Shift + L'],['keys','Tab volume','Scroll over a tab'],['keys','Scroll the tab strip','Shift + wheel'],['keys','Streamproof mode','Ctrl + Shift + S'],['keys','Mute window','Ctrl + Shift + M']]],
+  ['Library & tools',[['keys','Bookmark page','Ctrl + D'],['keys','Bookmarks library','Ctrl + B'],['keys','Bookmarks toolbar','Ctrl + Shift + B'],['keys','Downloads','Ctrl + J'],['keys','History','Ctrl + H'],['keys','Settings','Ctrl + ,']]]
+ ]]
+]
+let audioContext,audioSleep
+function note(kind,force=false){
+ if(!state||state.muted||(!force&&!state.prefs.sounds)||!state.prefs.volume)return
+ try{
+ const ctx=audioContext??=new AudioContext()
+ if(ctx.state==='suspended')ctx.resume().catch(()=>{})
+ const {tone,volume}=state.prefs
+ let notes={new:[523,784],close:[587,392],bookmark:[660,830,988],on:[660,880],off:[659,494],tap:[587]}[kind]||[523]
+ notes.forEach((f,i)=>{
+  const o=ctx.createOscillator(),g=ctx.createGain(),t=ctx.currentTime+i*.063
+  o.type=tone==='Arcade'?'triangle':'sine'
+  o.frequency.setValueAtTime(tone==='Bubble'?f*.5:f,t)
+  o.frequency.exponentialRampToValueAtTime(tone==='Bubble'?f*1.32:f*.99,t+.064)
+  g.gain.setValueAtTime(.00001,t);g.gain.exponentialRampToValueAtTime(volume*.0015,t+.009)
+  g.gain.exponentialRampToValueAtTime(.00001,t+.19)
+  o.connect(g).connect(ctx.destination);o.start(t);o.stop(t+.21)
+ })
+ clearTimeout(audioSleep)
+ audioSleep=setTimeout(()=>{if(audioContext?.state==='running')audioContext.suspend().catch(()=>{})},1500)
+ }catch{}
+}
+function change(key,value){
+ let prefs={...state.prefs,[key]:value}
+ send('settings',JSON.stringify(prefs))
+}
+function openSection(symbol){
+ showGroup(groups.findIndex(g=>g[1]===symbol))
+ const target={palette:'[data-pref=wallpaper]',globe:'[data-pref=recover_tabs]'}[symbol]
+ if(target)$(target)?.closest('.row')?.scrollIntoView({block:'center'})
+}
+function showGroup(i){
+ $('#settingQuery').value=''
+ $('#settingResults').hidden=true
+ hideAccount()
+ all('#pages section').forEach((page,j)=>page.hidden=j!==i)
+ all('nav button').forEach((b,j)=>b.classList.toggle('current',i===j))
+ $('#pages').scrollTop=0
+ if(groups[i]?.[1]==='import')detectProfiles()
+ if(groups[i]?.[1]==='history')loadHistory()
+ if(groups[i]?.[1]==='palette')refreshDesktop()
+ else syncPreview()
+ if(groups[i]?.[1]==='shield')loadDashboard()
+}
+function setupSettingsSearch(){
+ const input=$('#settingQuery'),results=$('#settingResults')
+ const pages=all('#pages section')
+ const entries=[]
+ for(const [index,page] of pages.entries()){
+  const category=groups[index][0]
+  function add(title,target,detail=''){
+   entries.push({index,category,title,target,search:(category+' '+title+' '+detail).toLowerCase()})
+  }
+  add(category,page)
+  for(const row of page.querySelectorAll('.group > .row')){
+   if(row.closest('.group[hidden]')||row.hidden)continue
+   const title=row.querySelector('h3')?.textContent
+   if(title)add(title,row,row.textContent)
+  }
+  if(groups[index][1]==='palette'){
+   add('Themes',page.querySelector('.choices'),Object.keys(themes).join(' '))
+   add('Wallpapers',page.querySelector('.desktopCard'),'background desktop wallpaper engine image picture mp4 video webm')
+   add('Custom background image',page.querySelector('.pictureCard'),'wallpaper wallpaper image photo dim fit fill')
+   add('Custom colours',page.querySelector('#useColours'),'color theme')
+  }
+ }
+ const category=()=>Math.max(0,Array.from(all('nav button')).findIndex(b=>b.classList.contains('current')))
+ input.oninput=()=>{
+  hideAccount()
+  const query=input.value.trim().toLowerCase()
+  if(!query){showGroup(category());return}
+  const terms=query.split(/\s+/)
+  const matches=entries.filter(e=>terms.every(t=>e.search.includes(t)))
+  matches.sort((a,b)=>Number(b.title.toLowerCase().includes(query))-Number(a.title.toLowerCase().includes(query)))
+  pages.forEach(page=>page.hidden=true)
+  syncPreview()
+  results.hidden=false
+  results.innerHTML='<h1>Search results</h1>'
+  const box=document.createElement('div')
+  box.className='group'
+  for(const {index,title,target,category} of matches){
+   const b=document.createElement('button')
+   b.textContent=title
+   const sub=document.createElement('small')
+   sub.textContent=category===title?'Open section':category
+   b.append(sub)
+   b.onclick=()=>{
+    showGroup(index)
+    if(target===pages[index]){$('nav button.current').focus();return}
+    target.scrollIntoView({block:'center'})
+    target.classList.add('searchHit')
+    setTimeout(()=>target.classList.remove('searchHit'),1200)
+    const control=target.matches('button')?target:target.querySelector('button:enabled,input:enabled,select:enabled')
+    control?.focus({preventScroll:true})
+   }
+   box.append(b)
+  }
+  if(!matches.length)box.innerHTML='<div class="emptyMenu">No settings found. Try a different word.</div>'
+  results.append(box)
+  $('#pages').scrollTop=0
+ }
+ input.onkeydown=e=>{
+  if(e.key==='Escape'){showGroup(category());e.stopPropagation();e.preventDefault()}
+  if(e.key==='Enter'&&!results.hidden){results.querySelector('button')?.click();e.preventDefault()}
+  if(e.key==='ArrowDown'&&!results.hidden){results.querySelector('button')?.focus();e.preventDefault()}
+ }
+}
+function showMaster(value){
+ const reset=$('#masterReset')
+ $('#masterSlider').value=value
+ reset.textContent=value+'%'
+ reset.classList.toggle('boosted',value>100)
+}
+function masterVolumeRow(page){
+ const heading=document.createElement('h2')
+ heading.className='sectionHeading'
+ heading.textContent='Volume'
+ const group=document.createElement('div')
+ group.className='group'
+ const row=document.createElement('div')
+ row.className='row'
+ row.innerHTML='<div><h3>Master volume</h3><p>Adjust all tabs. Click the percentage to reset.</p></div><div class="wallActions"><input id="masterSlider" type="range" min="0" max="200" value="100" aria-label="Master volume"><button class="outline" id="masterReset" title="Reset to 100%">100%</button></div>'
+ group.append(row)
+ page.querySelector('h1').after(heading,group)
+ const slider=row.querySelector('input')
+ function adjust(v,save){
+  showMaster(v)
+  send('masterVolume',JSON.stringify([v,save]))
+ }
+ slider.oninput=()=>adjust(+slider.value,false)
+ slider.onchange=()=>adjust(+slider.value,true)
+ row.querySelector('button').onclick=()=>adjust(100,true)
+}
+function downloadsSettingsPage(page){
+ const idmRow=document.createElement('div')
+ idmRow.className='row'
+ idmRow.id='idmGroup'
+ idmRow.innerHTML='<div><h3>IDM Integration Module</h3><p id="idmInfo"></p></div><button id="idmToggle" type="button" role="switch" aria-label="IDM Integration Module" class="switch"></button>'
+ page.querySelector('[data-pref=idm_min_mb]').closest('.group').prepend(idmRow)
+ $('#idmToggle').onclick=()=>change('idm',!state.idmEnabled)
+ const folderRow=document.createElement('div')
+ folderRow.className='row'
+ folderRow.innerHTML='<div><h3>Downloads folder</h3><p>Open the folder where Naut saves downloaded files.</p></div><button type="button" class="outline" data-op="downloadsFolder">Open folder</button>'
+ page.querySelector('[data-pref=auto_clear_downloads_days]').closest('.group').append(folderRow)
+}
+function buildSettings(){
+ for(const [i,[title,symbol,sections]] of groups.entries()){
+  if(navDividers[symbol]){
+   const label=document.createElement('div')
+   label.className='navGroup'
+   label.textContent=navDividers[symbol]
+   $('nav').append(label)
+  }
+  let nav=document.createElement('button')
+  nav.innerHTML=icon(symbol)+title;nav.onclick=()=>{showGroup(i);note('tap')}
+  $('nav').append(nav)
+  let page=document.createElement('section')
+  page.innerHTML='<h1>'+title+'</h1>'
+  if(symbol==='palette'){
+   const h=document.createElement('h2')
+   h.className='sectionHeading';h.textContent='Theme'
+   page.append(h)
+   let box=document.createElement('div');box.className='choices'
+   for(const [name,[bg,demo,tint]] of Object.entries(themes)){
+    let b=document.createElement('button');b.dataset.theme=name;b.className='choice'
+    b.innerHTML='<div class="sample" style="background:'+bg+';--demo:'+demo+';--tint:'+tint+'"></div>'+name
+    b.onclick=()=>{change('theme',name);note('tap')};box.append(b)
+   }
+   page.append(box)
+   buildCustom(page)
+  }
+  for(const [sectionTitle,entries] of sections){
+   if(sectionTitle){
+    const h=document.createElement('h2')
+    h.className='sectionHeading'
+    h.textContent=sectionTitle
+    page.append(h)
+   }
+   let group=document.createElement('div');group.className='group'
+   for(const [key,label,description,options] of entries){
+    let row=document.createElement('div');row.className='row'
+    row.innerHTML='<div><h3>'+label+'</h3>'+(description&&key!=='keys'?'<p>'+description+'</p>':'')+'</div>'
+    if(label==='This window')row.firstChild.insertAdjacentHTML('beforeend','<p id="sessionNote"></p>')
+    if(key==='keys'){let k=document.createElement('kbd');k.textContent=description;row.append(k)}
+    else if(key!=='info'){
+     let control=document.createElement(options?'select':key==='volume'?'input':'button')
+     control.ariaLabel=label;control.dataset.pref=key
+     if(options){
+      for(let opt of options){
+       const [val,text]=Array.isArray(opt)?opt:[opt,opt+(key==='zoom'?'%':key==='stream_border_width'?' px':'')]
+       control.add(new Option(text,val))
+      }
+      control.onchange=()=>{change(key,['zoom','stream_border_width','idm_min_mb','auto_clear_downloads_days','auto_clear_history_days'].includes(key)?+control.value:control.value);note('tap')}
+     }else if(key==='volume'){
+      control.type='range';control.min=0;control.max=100;control.onchange=()=>change(key,+control.value)
+      control.oninput=()=>control.title=control.value+'%'
+     }else if(key==='reset'||key==='preview'){
+      control.className='outline';control.textContent=key==='reset'?'Reset':'Play'
+      control.onclick=()=>key==='reset'?send('reset'):note('bookmark',true)
+     }else{
+      control.className='switch';control.setAttribute('role','switch')
+      control.onclick=()=>{
+       let to=!control.classList.contains('checked')
+       if(key==='mute'||key==='stream')send(key)
+       else change(key,to)
+       if(key!=='mute'&&(key!=='sounds'||to))note(to?'on':'off',key==='sounds')
+      }
+     }
+     row.append(control)
+    }
+    group.append(row)
+   }
+   page.append(group)
+   if(entries[0][0]==='wallpaper')group.firstChild.after(pictureControls())
+   if(entries[0][0]==='stream_border')group.append(streamBorderColours())
+  }
+
+  $('#pages').append(page)
+  if(symbol==='sound')masterVolumeRow(page)
+  if(symbol==='palette')wallpaperControls(page)
+  if(symbol==='download')downloadsSettingsPage(page)
+  if(symbol==='shield')dashboardControls(page)
+  if(symbol==='globe'){
+   const defRow=document.createElement('div')
+   defRow.className='row'
+   defRow.innerHTML='<div><h3>Default browser</h3><p>Choose Naut for HTTP and HTTPS links in Windows.</p></div><button type="button" class="outline" data-op="defaultBrowser">Open default apps</button>'
+   page.querySelector('[data-pref=engine]').closest('.group').append(defRow)
+   sessionControls(page)
+   buildQuickEditor(page)
+  }
+  if(symbol==='import')importPage(page)
+  if(symbol==='history')historyPage(page)
+  if(symbol==='puzzle')extensionsPage(page)
+ }
+ showGroup(0)
+ setupSettingsSearch()
+}
+function extensionsPage(page){
+ page.insertAdjacentHTML('beforeend',
+  '<h2 class="sectionHeading">Chrome Web Store</h2>'+
+  '<div class="group"><div class="row"><div><h3>Chrome Web Store</h3><p>Choose Add to Naut in the address bar to install and enable immediately. Extensions may read or change your browsing data. Only install extensions you trust. Some Chrome features are unavailable in WebView2. Updates are manual.</p><form class="row" id="storeSearch"><input aria-label="Search Chrome Web Store" placeholder="Find extensions" maxlength="160"><button class="outline primary" type="submit">Search store</button></form><p>Vencord Web is enabled by default. Discord prohibits client modifications. Disable or remove it below before opening Discord if you prefer.</p></div></div></div>'+
+  '<h2 class="sectionHeading">Manual installation</h2>'+
+  '<div class="group"><div class="row"><div><h3>Install Chromium extension</h3><p>Load unpacked extension folders or .crx / .zip packages (for example SponsorBlock, Dark Reader, 7TV, or Return YouTube Dislike). Extensions run natively in WebView2 across tabs.</p><p role="status" id="extStatus"></p></div><div class="linkTools"><button class="outline primary" id="extArchive">Add .crx / .zip</button><button class="outline" id="extFolder">Add folder</button></div></div></div>'+
+  '<h2 class="sectionHeading">Installed extensions</h2>'+
+  '<div class="group" id="extList"></div>'+
+  '<p>uBlock Origin is built into Naut and can be toggled under Settings → Privacy. IDM integration is configured under Settings → Downloads. After adding or toggling an extension, reload open tabs for content scripts to apply.</p>')
+ $('#storeSearch').onsubmit=e=>{
+  e.preventDefault()
+  const q=e.target.elements[0].value.trim()
+  send('open','https://chromewebstore.google.com/'+(q?'search/'+encodeURIComponent(q):'category/extensions'))
+ }
+ $('#extArchive').onclick=()=>send('extInstall','file')
+ $('#extFolder').onclick=()=>send('extInstall','folder')
+}
+function extStatus(msg){
+ const el=$('#extStatus')
+ if(el)el.textContent=msg||''
+}
+function refreshExtensions(s){
+ const box=$('#extList')
+ if(!box)return
+ const items=s.extensions||[]
+ box.replaceChildren()
+ if(!items.length){
+  box.innerHTML='<div class="row"><div><h3>No custom extensions installed</h3><p>Choose an unpacked extension folder or a .crx / .zip package above to install one.</p></div></div>'
+  return
+ }
+ for(const ext of items){
+  const row=document.createElement('div')
+  row.className='row'
+  const info=document.createElement('div')
+  info.innerHTML='<h3></h3><p></p>'
+  info.firstChild.textContent=ext.name+' · '+ext.version
+  info.lastChild.textContent=ext.description||'Installed Chromium extension.'
+  if(ext.access){
+   const details=document.createElement('details')
+   details.innerHTML='<summary>Requested access</summary><p></p>'
+   details.lastChild.textContent=ext.access
+   info.append(details)
+  }
+  const tools=document.createElement('div')
+  tools.className='linkTools'
+  if(ext.options&&ext.enabled&&ext.runtime_id){
+   const opt=document.createElement('button')
+   opt.className='outline';opt.textContent='Options'
+   opt.onclick=()=>send('extOptions',ext.id)
+   tools.append(opt)
+  }
+  const rem=document.createElement('button')
+  rem.className='outline';rem.textContent='Remove'
+  rem.onclick=()=>{send('extRemove',ext.id);note('close')}
+  const sw=document.createElement('button')
+  sw.className='switch'
+  sw.classList.toggle('checked',!!ext.enabled)
+  sw.setAttribute('role','switch');sw.setAttribute('aria-checked',String(!!ext.enabled))
+  sw.ariaLabel='Toggle '+ext.name
+  sw.onclick=()=>{send('extToggle',JSON.stringify([ext.id,!ext.enabled]));note(ext.enabled?'off':'on')}
+  tools.append(rem,sw)
+  row.append(info,tools)
+  box.append(row)
+ }
+}
+function streamBorderColours(){
+ const row=document.createElement('div')
+ row.className='streamColourRow'
+ row.innerHTML='<div><h3>Border colour</h3><p>Pick a preset or choose any custom colour.</p></div><div class="swatches"></div>'
+ const box=row.querySelector('.swatches')
+ for(const [label,hex] of [['Red','#ff3b5c'],['Green','#38e59b'],['Purple','#b18cff'],['Blue','#4cc3ff'],['Amber','#ffb84d'],['White','#f4f2ff']]){
+  const b=document.createElement('button')
+  b.className='swatch';b.type='button';b.style.background=hex;b.dataset.swatch=hex
+  b.title=label;b.setAttribute('aria-label',label+' border')
+  b.onclick=()=>{change('stream_border_colour',hex);note('tap')}
+  box.append(b)
+ }
+ const wrap=document.createElement('label')
+ wrap.innerHTML='Custom<input type="color" aria-label="Border colour" data-pref="stream_border_colour"><output id="streamHex"></output>'
+ const picker=wrap.querySelector('input')
+ picker.oninput=()=>{
+  document.body.style.setProperty('--stream-ring',picker.value)
+  $('#streamHex').textContent=picker.value.toUpperCase()
+ }
+ picker.onchange=()=>change('stream_border_colour',picker.value)
+ box.append(wrap)
+ return row
+}
+function appearance(s){
+ const p=s.prefs,b=document.body
+ const hiddenQuick=new Set(p.quick_hidden||[])
+ for(const b of all('#quickEditor [data-quick-key]'))b.setAttribute('aria-checked',String(!hiddenQuick.has(b.dataset.quickKey)))
+ $('#quickEditor .outline').disabled=!hiddenQuick.size
+ const showRing=p.stream_border&&((p.stream_border_mode==='Protected'&&s.stream)||(p.stream_border_mode==='Unprotected'&&!s.stream))
+ b.classList.toggle('streamRing',!!showRing)
+ b.style.setProperty('--stream-ring',p.stream_border_colour)
+ b.style.setProperty('--stream-ring-w',p.stream_border_width+'px')
+ if($('#streamHex'))$('#streamHex').textContent=p.stream_border_colour.toUpperCase()
+ for(const sw of all('.swatch'))sw.classList.toggle('chosen',sw.dataset.swatch.toLowerCase()===p.stream_border_colour.toLowerCase())
+ for(const key of ['stream_border_mode','stream_border_width','stream_border_colour']){
+  const el=document.querySelector('[data-pref='+key+']')
+  if(el)el.disabled=!p.stream_border
+ }
+ for(const sw of all('.swatch'))sw.disabled=!p.stream_border
+ $('#idmToggle').disabled=!s.idmAvailable||s.incognito
+ $('#idmToggle').classList.toggle('checked',!!s.idmEnabled)
+ $('#idmToggle').setAttribute('aria-checked',String(!!s.idmEnabled))
+ const idmMb=p.idm_min_mb??500
+ const idmLimitText=idmMb===0?'all web downloads':('downloads over '+(idmMb===1024?'1 GB':idmMb+' MB'))
+ $('#idmInfo').textContent=s.incognito?'IDM is off in Incognito.':s.idmAvailable?'Automatically sends '+idmLimitText+' to IDM.'+(idmMb>0?' Smaller files use Naut.':'')+' Right-click any link to send it to IDM manually.':'Internet Download Manager not detected. Naut will use its built-in downloader automatically.'
+ $('#sessionNote').textContent=s.incognito?'Incognito uses a separate temporary profile. Downloads stay on this PC.':(s.savedProfile?'Using your saved profile.':'Temporary site data is removed on normal exit. Bookmarks, settings and downloads stay on this PC.')+(p.remember_sites!==!!s.savedProfile?' Open a new window to use the changed setting.':'')
+ b.dataset.theme=p.theme
+ applyCustom(s)
+ wallpaperSettings(s)
+ b.classList.toggle('motion',p.motion)
+ b.classList.toggle('compact',p.compact)
+ b.classList.toggle('max',s.maximized)
+ $('#home').classList.toggle('solid',p.wallpaper==='Solid')
+ $('canvas').style.filter=filters[p.wallpaper]||'none'
+ $('#quick').hidden=!p.shortcuts;$('#clock').hidden=!p.clock;if(p.clock&&(!state?.prefs.clock||state?.active!==s.active))clockFace()
+ $('#query').placeholder=$('#url').placeholder='Search '+p.engine+' or enter an address'
+ $('#maximize').innerHTML=icon(s.maximized?'restore':'max')
+ $('#maximize').title=s.maximized?'Restore':'Maximize'
+ all('.choice').forEach(el=>el.classList.toggle('chosen',p.theme===el.dataset.theme))
+ for(const c of all('[data-pref]')){
+  const k=c.dataset.pref
+  const v=k==='mute'?s.muted:k==='stream'?s.stream:k==='ublock'?s.ubo:p[k]
+  if(c.classList.contains('switch')){
+   c.classList.toggle('checked',v);c.setAttribute('aria-checked',String(v))
+  }else if(v!==undefined&&c.value!==String(v))c.value=v
+  if(k==='unload_idle'||k==='music_memory')c.disabled=!p.saver
+  if(k==='remember_sites'||k==='recover_tabs'||k==='startup_restore'||k==='background'||k==='auto_clear_downloads_days'||k==='auto_clear_history_days')c.disabled=!!s.incognito
+  if(k==='idm_min_mb')c.disabled=!s.idmAvailable||!!s.incognito
+  if(k==='winrar_extract')c.disabled=!s.winrarAvailable||!!s.incognito
+  if(k==='winrar_delete')c.disabled=!s.winrarAvailable||!!s.incognito||!p.winrar_extract
+  if(k==='wallpaper_motion')c.disabled=!p.motion
+  if(k==='preview')c.disabled=s.muted||!p.volume
+ }
+ const wrNote=$('[data-pref=winrar_extract]')?.closest('.row')?.querySelector('p')
+ if(wrNote)wrNote.textContent=s.incognito?'Auto-extraction is off in Incognito.':s.winrarAvailable?'Using '+(s.extractorName||'WinRAR')+'. Silently extracts .rar, .zip and .7z downloads (non-IDM) into a dedicated subfolder in the background.':'Neither WinRAR nor 7-Zip was detected on this PC. Install one to enable background extraction.'
+ if(!state||state.extensions!==s.extensions)refreshExtensions(s)
+ if(state?.prefs.compact!==p.compact)landscape()
+}
+function clockFace(){
+ const d=new Date()
+ $('#clock').innerHTML=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'<small>'+d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long'})+'</small>'
+}
+const quickToggles=[
+  ['ublock','shield','uBlock Origin','Browsing'],
+  ['saver','speed','Memory saver'],
+  ['dark_sites','globe','Dark mode for sites'],
+  ['match_site','palette','Match website colour'],
+  ['wallpaper_saver','landscape','Low-power wallpaper'],
+  ['auto_pip','player','Pop out on tab switch','Media'],
+  ['minimise_pip','screen','Pop out on minimise'],
+  ['background','sound','Keep playing on close'],
+  ['sounds','sound','Interface sounds']
+ ]
+const quickSections=[['puzzle','puzzle','Extensions'],['palette','landscape','Wallpapers'],['shield','shield','Privacy'],['globe','history','Sessions']]
+function buildQuickEditor(page){
+ const heading=document.createElement('h2')
+ heading.className='sectionHeading'
+ heading.textContent='Quick settings menu'
+ const group=document.createElement('div')
+ group.className='group'
+ group.id='quickEditor'
+ group.innerHTML='<div class="row"><div><h3>Quick settings</h3><p>Choose what appears in the toolbar menu. All settings stays available.</p></div><button class="outline">Show all</button></div>'
+ group.querySelector('button').onclick=()=>change('quick_hidden',[])
+ const grid=document.createElement('div')
+ grid.className='quickGrid'
+ for(const [key,,title] of [['pageZoom','','Page zoom'],...quickToggles,['history','','History'],...quickSections]){
+  const item=document.createElement('button')
+  item.dataset.quickKey=key
+  item.setAttribute('role','checkbox')
+  item.textContent=title
+  item.onclick=()=>{
+   const hidden=new Set(state.prefs.quick_hidden||[])
+   if(!hidden.delete(key))hidden.add(key)
+   change('quick_hidden',[...hidden])
+  }
+  grid.append(item)
+ }
+ group.append(grid)
+ const bg=page.querySelector('[data-pref=background]').closest('.group')
+ bg.after(heading,group)
+}
+function initQuickSettings(){
+ const anchor=$('#toolbar [data-op="privacy"]')
+ function toggle(e){
+  e.preventDefault()
+  const open=menuAnchor===anchor
+  closeMenu()
+  closeQuickMenu()
+  if(!open&&state)showPopup(anchor,{quickSettings:true},0,true)
+ }
+ anchor.oncontextmenu=toggle
+ anchor.onkeydown=e=>{if(e.key==='ArrowDown')toggle(e)}
+ anchor.onclick=e=>{e.stopPropagation();toggle(e)}
+}
+function fillQuickSettings(menu){
+ const hidden=new Set(state.prefs.quick_hidden||[])
+ menu.id='quickSettings'
+ menu.setAttribute('aria-label','Quick settings')
+ const label=document.createElement('div')
+ label.className='quickHeading'
+ label.textContent='Quick settings'
+ menu.append(label)
+ const zoom=document.createElement('div')
+ zoom.className='quickZoom'
+ zoom.setAttribute('role','group')
+ zoom.setAttribute('aria-label','Page zoom')
+ zoom.textContent='Page zoom'
+ function zoomButton(op,name,content){
+  const b=document.createElement('button')
+  b.title=name
+  b.setAttribute('aria-label',name)
+  b.setAttribute('role','menuitem')
+  b.innerHTML=content
+  b.onclick=()=>send(op)
+  zoom.append(b)
+  return b
+ }
+ const less=zoomButton('zoomout','Zoom out',icon('min'))
+ const reset=zoomButton('zoomreset','Reset page zoom','')
+ const more=zoomButton('zoomin','Zoom in',icon('plus'))
+ if(state.pageZoom!=null&&!hidden.has('pageZoom'))menu.append(zoom)
+ const toggles=[]
+ let section=''
+ for(const [key,symbol,caption,heading] of quickToggles){
+  if(heading)section=heading
+  if(hidden.has(key))continue
+  if(section){
+   const title=document.createElement('div')
+   title.className='quickSection';title.textContent=section
+   menu.append(title)
+   section=""
+  }
+  const control=$('#pages [data-pref="'+key+'"]')
+  const b=document.createElement('button')
+  b.dataset.toggle=key
+  b.setAttribute('role','menuitemcheckbox')
+  b.innerHTML=icon(symbol)
+  b.append(caption)
+  b.title=control?.getAttribute('aria-label')||caption
+  const track=document.createElement('i')
+  track.setAttribute('aria-hidden','true')
+  b.append(track)
+  if(key==='ublock')b.title='Applies to all tabs. Reload open pages after switching.'
+  b.onclick=()=>{
+   const on=b.getAttribute('aria-checked')!=='true'
+   send('quickToggle',key)
+   if(key!=='sounds'||on)note(on?'on':'off',key==='sounds')
+  }
+  menu.append(b)
+  toggles.push(b)
+ }
+ const historyItem=document.createElement('button')
+ historyItem.className='historyItem'
+ historyItem.setAttribute('role','menuitem')
+ historyItem.innerHTML=icon('history')+'History<kbd>Ctrl + H</kbd>'
+ historyItem.onclick=()=>{closeMenu();send('history')}
+ if(!hidden.has('history'))menu.append(historyItem)
+ const links=document.createElement('div')
+ links.className='quickLinks'
+ for(const [group,symbol,title] of quickSections){
+  if(hidden.has(group))continue
+  const item=document.createElement('button')
+  item.setAttribute('role','menuitem')
+  item.innerHTML=icon(symbol)+title
+  item.onclick=()=>{closeMenu();send('settingsSection',group)}
+  links.append(item)
+ }
+ if(links.childElementCount)menu.append(links)
+ const allSettings=document.createElement('button')
+ allSettings.className='allSettings'
+ allSettings.setAttribute('role','menuitem')
+ allSettings.innerHTML=icon('gear')+'All settings<kbd>Ctrl + ,</kbd>'
+ allSettings.onclick=()=>{closeMenu();send('privacy')}
+ menu.append(allSettings)
+ menu.refresh=s=>{
+  for(const b of toggles){
+   const key=b.dataset.toggle
+   if(key==='background')b.disabled=!!s.incognito
+   b.setAttribute('aria-checked',String(key==='ublock'?s.ubo:s.prefs[key]))
+  }
+  if(s.pageZoom!=null){
+   reset.textContent=s.pageZoom+'%'
+   reset.setAttribute('aria-label','Page zoom '+s.pageZoom+'%, reset to default')
+   less.disabled=s.pageZoom<=50
+   more.disabled=s.pageZoom>=300
+  }
+ }
+ menu.refresh(state)
+}
+function initShell(){
+ initQuickSettings()
+ buildSettings();buildQuick();clockFace();setInterval(()=>{if(!$('#clock').hidden&&!$('#home').hidden&&!document.body.classList.contains('minimised'))clockFace()},30000)
+ for(let i=0;i<32;i++){
+  let star=document.createElement(i<30?'i':'b')
+  star.style.left=(Math.random()*96)+'%';star.style.top=(Math.random()*46)+'%'
+  star.style.animationDelay=-(i<30?Math.random()*5:i===30?6:12)+'s'
+  $('.sky').append(star)
+ }
+ for(const d of ['n','s','e','w','nw','ne','sw','se']){
+  let el=document.createElement('div');el.className='edge';el.dataset.edge=d
+  el.onmousedown=e=>{if(!e.button){e.preventDefault();send('resize',d)}};document.body.append(el)
+ }
+ let down=null
+ $('#strip').onmousedown=e=>{
+  if(e.button||e.target.closest('button,.tab'))return
+  if(e.detail===2){send('max');return}
+  down=[e.screenX,e.screenY]
+ }
+ document.addEventListener('mousemove',e=>{
+  if(!down||!(e.buttons&1))return
+  if(Math.hypot(e.screenX-down[0],e.screenY-down[1])>3){down=null;send('drag')}
+ })
+ document.addEventListener('mouseup',()=>down=null)
+}
