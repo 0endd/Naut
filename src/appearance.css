@@ -76,7 +76,7 @@ select:focus-visible{outline:1px solid var(--accent)}input[type=range]{accent-co
 .motion button:active{transform:scale(.94)}.motion .choice:hover{transform:translateY(-2px)}
 
 
-.motion .sky i{animation:drift 5s ease-in-out infinite}.motion .sky b{animation:meteor 13s infinite}
+.motion:not(.memory-saver) .sky i{animation:drift 5s ease-in-out infinite}.motion:not(.memory-saver) .sky b{animation:meteor 13s infinite}
 .motion #settings,.motion #pages section,.motion .mark,.motion #warning{animation:reveal .24s ease-out}
 .motion aside{animation:slide .22s ease-out}.motion #stream.changed svg{animation:pop .3s}
 .motion #line{animation:glide 2.9s cubic-bezier(.05,.62,.12,1) forwards}
@@ -158,7 +158,7 @@ body:not(.motion) *{animation:none!important;transition:none!important}
 .tile .siteIcon img{width:auto;height:auto;max-width:100%;max-height:100%;border-radius:3px}
 .motion .shortcut:active{transform:none}
 .motion .shortcut:active .tile{transform:translateY(1px)}
-#quickEditor{padding:15px 0;border-bottom:1px solid var(--line)}
+#siteLinkEditor{padding:15px 0;border-bottom:1px solid var(--line)}
 #quickList,.linkTools,#quickForm{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #quickList{margin-bottom:14px}
 #quickList button,.linkTools button:not(.outline,.switch){padding:8px 10px;font-size:13px;overflow-wrap:anywhere;color:var(--sub)}
@@ -222,12 +222,14 @@ body.streamRing #streamOutline{opacity:.7}
 #masterReset.boosted{color:var(--accent);border-color:var(--accent)}
 .tab.asleep>span{opacity:.65}.tab.asleep>:first-child{filter:grayscale(1);opacity:.65}
 
-.slot.privateTab:not(.collapsed){min-width:161px}
-.privateTab .tab{background:color-mix(in srgb,var(--accent) 7%,transparent)}
-.privateTab .tab.active{box-shadow:inset 0 2px var(--accent)}
-.privateTab .tab>.incognito{color:var(--accent);width:15px;height:15px}
-.privateTab .tab>span{direction:ltr;text-align:left}
-.privateTab .tab>span>b{font-size:11px;color:var(--accent);font-weight:600;margin-right:7px}
+.slot.privateTab:not(.collapsed){min-width:96px}
+.privateTab .tab{--private:color-mix(in srgb,#a778ff 72%,var(--text));background:color-mix(in srgb,#9060ee 10%,var(--strip));gap:8px;padding-left:8px}
+.privateTab .tab:hover{background:color-mix(in srgb,#9060ee 19%,var(--strip))}
+.privateTab .tab.active{background:linear-gradient(105deg,color-mix(in srgb,#9060ee 27%,var(--bar)),color-mix(in srgb,#9060ee 11%,var(--bar)));color:var(--text);box-shadow:inset 0 1px 0 #bb98ff42}
+.privateTab .tab>.incognito{color:var(--private);width:23px;height:21px;background:color-mix(in srgb,#a778ff 16%,transparent);padding:3px;border-radius:7px;stroke-width:2}
+.privateTab .tab.active>.incognito{color:white;background:#7445cf}
+.privateTab .tab>span>b{font:600 12.5px 'Segoe UI',sans-serif}
+.compact .privateTab .tab>.incognito{height:19px;width:21px}
 .settingsSearch{display:flex;align-items:center;gap:7px;background:var(--field);border:1px solid var(--line);border-radius:9px;padding:9px 10px;margin:0 0 12px}
 .settingsSearch:focus-within{border-color:var(--accent)}
 .settingsSearch span{display:flex}

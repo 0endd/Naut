@@ -1,0 +1,98 @@
+/* Docked tools */
+:root {
+  --surface: #1b1b1d;
+  --toolbar: #252527;
+  --line: #3b3b3e;
+  --text: #e2e2e5;
+  --muted: #b1b1b4;
+  --hover: #343438;
+  --selected: #214e80;
+  --accent: #00a1ff;
+  --tag: #75c7ff;
+  --attribute: #b7b7ff;
+  --value: #f6a7e0;
+  --mono: Consolas, "Cascadia Mono", monospace;
+}
+body { font-size: 11.5px; }
+#splitter { flex-basis: 4px; border-top-color: #45454a; background: #101011; }
+.tool-bar { gap: 0; background: #101011; padding-inline: 4px; }
+.main-tabs { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; gap: 0; }
+.main-tabs button, .style-tabs button { white-space: nowrap; min-height: 25px; padding: 0 8px; gap: 5px; }
+.main-tabs button[aria-selected=true]::after, .style-tabs button[aria-selected=true]::after { inset: 0 0 auto; border-radius: 0; }
+.main-tabs button[aria-selected=true], .style-tabs button[aria-selected=true] { color: #fff; background: #1b1b1d; }
+#pick { border-right: 1px solid var(--line); margin-right: 3px; }
+#pick[aria-pressed=true], #apply-sheet { color: #72c6ff; }
+#tools-list { inset: 31px 10px auto auto; width: 160px; margin: 0; padding: 3px; color: var(--text); border: 1px solid #535355; background: var(--toolbar); }
+#tools-list button { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px; }
+#inspector { grid-template-columns: minmax(0, 2fr) minmax(220px, 1.12fr) minmax(205px, 1fr); grid-template-rows: minmax(0,1fr) 22px; }
+.sub-bar, .style-tabs { background: var(--toolbar); min-height: 26px; padding: 0 6px; gap: 4px; }
+.sub-bar input { flex: 1; }
+.style-tabs { background: #101011; padding: 0; gap: 0; overflow-x: auto; }
+.style-tabs button { padding: 0 5px; }
+.scroll, #output { scrollbar-color: #67676a transparent; }
+#tree,#results,.rule,#output { font: 12px/1.38 var(--mono); padding-block: 2px; }
+.node { min-height: 17px; }
+.twisty { height: 16px; }
+.comment { color: #86de67; }
+.node[aria-selected=true],.search-result[aria-selected=true] { box-shadow: none; }
+.node[aria-selected=true] span { color: #fff; }
+.rule { padding: 5px 8px; }
+.selector { color: #ededed; font-weight: 400; }
+.declaration { display: block; padding: 0 0 0 13px; }
+.property { margin-right: 5px; color: #91caff; }
+.property-value { color: #e3e3e7; }
+.origin { float: right; font-style: italic; }
+#crumbs { background: var(--toolbar); }
+#crumbs button[aria-current=true] { color: #79c3ff; }
+.layout-info summary, .side-info h3 { font: 11.5px "Segoe UI",sans-serif; margin: 0; background: #28282b; border-block: 1px solid #38383b; cursor: pointer; padding: 3px 6px; }
+.layout-info .declaration { font: 11.5px/1.5 var(--mono); overflow-wrap: anywhere; }
+.layout-info .declaration:last-child { margin-bottom: 5px; }
+.layout-info .notice { margin-block: 5px; font-style: italic; }
+.layout-card,.layout-card .border,.layout-card .padding,.layout-card .content { color: white; border: 1px dotted #b1b1b4; line-height: 1.2; padding: 3px 8px; margin-top: 2px; }
+.layout-card { background: #4b4237; margin: 6px; }
+.layout-card .border { background: #39393e; }
+.layout-card .padding { background: #3c4932; }
+.layout-card .content { background: #315979; }
+.tools-panel { display: flex; flex-direction: column; }
+.tools-panel .sub-bar { white-space: nowrap; overflow-x: auto; }
+.tools-panel .sub-bar span { overflow: hidden; text-overflow: ellipsis; }
+.source-body { display: flex; flex: 1; min-height: 0; }
+.files, .side-info { flex: 0 0 clamp(158px,21vw,350px); border-right: 1px solid var(--line); }
+.side-info { flex-basis: clamp(150px,18vw,290px); border-left: 1px solid var(--line); }
+.side-info h3 { cursor: default; }
+.files button, .side-info button { background: transparent; border: 0; text-align: left; display: block; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; width: 100%; padding: 4px 8px; }
+.files button:hover, .side-info button:hover { background: var(--hover); }
+.files button[aria-current=true], #source-lines .paused { background: var(--selected); color: #fff; }
+#debug.stopped, #pause { color: #ffce7e; }
+button:disabled, #apply-sheet:disabled { cursor: default; color: #828286; }
+#css-source { flex: 1; min-width: 0; resize: none; border: none; background: var(--surface); color: #bde3ff; padding: 8px; font: 12px/1.5 var(--mono); tab-size: 2; }
+#source-lines { font: 12px/1.5 var(--mono); white-space: pre; }
+#source-lines .line { min-width: max-content; }
+#source-lines .line:hover { background: var(--hover); }
+.line button { position: sticky; left: 0; width: 58px; margin-right: 8px; text-align: right; background: var(--toolbar); color: var(--muted); border: 0; font: inherit; padding: 0 6px; }
+.line button:hover,.line button[aria-pressed=true] { background: #1265ab; color: white; }
+select { background: var(--toolbar); border: 1px solid var(--line); font: inherit; }
+#output > div { padding: 2px 6px; border-bottom: 1px solid #343436; }
+#output [data-level=error] { background: #411d23; color: #ffabb5; }
+#output [data-level=warning] { color: #ffd46b; }
+#net-record.recording::before { background: #f57285; }
+.net-row[data-result=ok] { --result: #8cde79; }
+.net-row[data-result=redirect] { --result: #ffc978; }
+.data-view { font: 12px/1.5 var(--mono); }
+.data-view table { width: 100%; border-collapse: collapse; text-align: left; table-layout: fixed; }
+.data-view th { position: sticky; top: 0; font: 11.5px "Segoe UI",sans-serif; color: #ccc; background: #28282a; }
+.data-view td, .data-view th { padding: 3px 10px; border-right: 1px solid var(--line); overflow-wrap: anywhere; }
+.data-view tr:nth-child(even) { background: #ffffff04; }
+.data-view tr:hover { background: var(--hover); }
+.data-view td:first-child { color: var(--tag); }
+.data-view canvas { display: block; width: 100%; height: 75px; border-bottom: 1px solid var(--line); }
+.tools-panel .sub-bar strong { margin-left: auto; color: #b9ddff; font-weight: 400; }
+@media (max-width: 900px) {
+  #inspector { grid-template-columns: minmax(0,1.4fr) minmax(183px,1fr) minmax(182px,1fr); }
+  .main-tabs button { padding-inline: 6px; }
+}
+@media (max-width: 610px) {
+  #inspector { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr 20px; }
+  .document { grid-column: 1/-1; }
+  .side-info { flex-basis: 110px; }
+}

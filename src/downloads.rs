@@ -1,7 +1,7 @@
 //! Per-window downloads. Keep file paths in Rust and send only display names to the toolbar.
 use super::{Msg, Proxy, Result, send};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     path::PathBuf,
     rc::Rc,
@@ -16,6 +16,68 @@ use webview2_com::{
 };
 use windows::core::{Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
+
+#[derive(Clone)]
+pub struct Protection(Rc<Cell<bool>>);
+
+impl Protection {
+    pub fn new(enabled: bool) -> Self {
+        Self(Rc::new(Cell::new(enabled)))
+    }
+
+    pub fn set(&self, enabled: bool) {
+        self.0.set(enabled);
+    }
+
+    fn enabled(&self) -> bool {
+        self.0.get()
+    }
+}
+
+fn risky_download(name: &str, mime: &str) -> bool {
+    let name = name.trim_end_matches([' ', '.']);
+    if name.is_empty()
+        || name.contains(':')
+        || name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return true;
+    }
+    let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext).to_ascii_lowercase();
+    matches!(ext.as_str(),
+        "exe" | "com" | "scr" | "pif" | "cpl" | "dll" | "ocx" | "sys" | "efi" | "drv" |
+        "msi" | "msp" | "mst" | "msu" | "appinstaller" | "application" | "diagcab" | "chm" | "xll" | "appx" | "appxbundle" | "msix" | "msixbundle" |
+        "bat" | "cmd" | "ps1" | "psm1" | "psd1" | "vbs" | "vbe" | "vb" | "js" | "jse" |
+        "ws" | "wsf" | "wsh" | "hta" | "sct" | "jar" | "reg" | "inf" | "gadget" |
+        "lnk" | "url" | "scf" | "search-ms" | "library-ms" | "appref-ms" | "settingcontent-ms" |
+        "iso" | "img" | "vhd" | "vhdx" | "docm" | "dotm" | "xlsm" | "xlam" | "xlsb" |
+        "pptm" | "potm" | "ppam" | "ppsm"
+    ) || matches!(mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "application/x-msdownload" | "application/x-msdos-program" | "application/x-ms-installer" |
+        "application/vnd.microsoft.portable-executable" | "application/x-msi" |
+        "application/x-sh" | "application/x-bat" | "application/java-archive"
+    )
+}
+
+
+#[test]
+fn dangerous_name_and_mime_are_checked_independently() {
+    for name in ["program.EXE ", "report.pdf.cmd", "link.lnk", "slides.pptm", "image.jpg:payload", "name\u{202e}txt"] {
+        assert!(risky_download(name, "application/octet-stream"), "{name}");
+    }
+    assert!(risky_download("report.txt", "application/x-msdownload; charset=utf-8"));
+    assert!(!risky_download("report.pdf", "application/pdf"));
+    assert!(!risky_download("photos.zip", "application/zip"));
+}
+
+pub fn enable_reputation_checks(page: &WebView) {
+    unsafe {
+        if let Ok(settings) = page.webview().Settings()
+            && let Ok(reputation) = settings.cast::<ICoreWebView2Settings8>()
+        {
+            let _ = reputation.SetIsReputationCheckingRequired(true);
+        }
+    }
+}
 
 enum ExtractState {
     Idle,
@@ -118,6 +180,7 @@ impl Downloads {
         private: bool,
         idm: Option<crate::extensions::idm::Handoff>,
         winrar: Option<crate::winrar::AutoExtract>,
+        protection: Protection,
     ) -> Result<()> {
         let weak = Rc::downgrade(&self.items);
         let mut token = 0;
@@ -130,19 +193,12 @@ impl Downloads {
                             let op = args.DownloadOperation()?;
                             let mut total = 0i64;
                             let _ = op.TotalBytesToReceive(&mut total);
-                            if let Some(idm) = &idm {
-                                let mut raw = PWSTR::null();
-                                let uri = if op.Uri(&mut raw).is_ok() {
-                                    webview2_com::take_pwstr(raw)
-                                } else {
-                                    String::new()
-                                };
-                                if idm.try_intercept(&uri, total) {
-                                    args.SetCancel(true)?;
-                                    args.SetHandled(true)?;
-                                    return Ok(());
-                                }
-                            }
+                            let mut raw = PWSTR::null();
+                            let uri = if op.Uri(&mut raw).is_ok() {
+                                webview2_com::take_pwstr(raw)
+                            } else {
+                                String::new()
+                            };
                             let mut raw_path = PWSTR::null();
                             let file_path = if args.ResultFilePath(&mut raw_path).is_ok() {
                                 webview2_com::take_pwstr(raw_path)
@@ -156,6 +212,24 @@ impl Downloads {
                                 .unwrap_or_default()
                                 .to_string_lossy()
                                 .into_owned();
+                            if protection.enabled() {
+                                let mut raw = PWSTR::null();
+                                let mime = if op.MimeType(&mut raw).is_ok() {
+                                    webview2_com::take_pwstr(raw)
+                                } else {
+                                    String::new()
+                                };
+                                if risky_download(&name, &mime) {
+                                    args.SetCancel(true)?;
+                                    args.SetHandled(true)?;
+                                    let _ = proxy.send_event(Msg::DownloadBlocked);
+                                    return Ok(());
+                                }
+                            } else if idm.as_ref().is_some_and(|idm| idm.try_intercept(&uri, total)) {
+                                args.SetCancel(true)?;
+                                args.SetHandled(true)?;
+                                return Ok(());
+                            }
                             let extract = Arc::new(Mutex::new(ExtractState::Idle));
                             let recorded_at = Arc::new(AtomicU64::new(now_secs()));
                             {
@@ -163,6 +237,7 @@ impl Downloads {
                                 let extract_state = extract.clone();
                                 let stamped = recorded_at.clone();
                                 let notify = proxy.clone();
+                                let protection = protection.clone();
                                 let triggered = Arc::new(AtomicBool::new(false));
                                 let mut state_token = 0;
                                 let _ = op.add_StateChanged(
@@ -181,7 +256,7 @@ impl Downloads {
                                             {
                                                 return Ok(());
                                             }
-                                            let Some(winrar) = &winrar else {
+                                            let Some(winrar) = winrar.as_ref().filter(|_| !protection.enabled()) else {
                                                 return Ok(());
                                             };
                                             let mut raw = PWSTR::null();
@@ -308,7 +383,7 @@ pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path)
     let downloads = Downloads::default();
     let path = root.join("naut-test.txt");
     test_destination(web, &path)?;
-    downloads.observe(web, proxy, 1, false, None, None)?;
+    downloads.observe(web, proxy, 1, false, None, None, Protection::new(true))?;
     web.evaluate_script(r#"(()=>{const a=document.createElement('a');a.download='naut-test.txt';a.href=URL.createObjectURL(new Blob(['sample'],{type:'text/plain'}));document.body.append(a);a.click()})()"#)?;
     for _ in 0..100 {
         let (tx, rx) = std::sync::mpsc::channel();

@@ -104,7 +104,7 @@ function editLink(index){
 }
 function buildQuick(){
  const block=document.createElement('div')
- block.id='quickEditor'
+ block.id='siteLinkEditor'
  block.innerHTML='<div id="quickList"></div><div class="linkTools"><button class="outline" id="quickAdd">Add shortcut</button><button id="quickReset">Restore defaults</button></div><form id="quickForm" hidden><input id="quickName" aria-label="Shortcut name" placeholder="Name" maxlength="32" required><input id="quickUrl" aria-label="Shortcut address" placeholder="example.org" maxlength="2048" required><div class="linkTools"><button type="button" id="quickRemove">Remove</button><button type="button" id="quickCancel">Cancel</button><button class="outline primary">Save</button></div></form>'
  $('[data-pref=shortcuts]').closest('.row').after(block)
  $('#quickUrl').oninput=e=>e.target.setCustomValidity('')

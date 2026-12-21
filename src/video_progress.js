@@ -1,5 +1,5 @@
 // Track and restore playback position for long-form videos across top frames and iframes.
-(()=>{
+;(()=>{
  const MARK=Symbol.for('naut.vpInstalled')
  if(window[MARK])return
  window[MARK]=true
@@ -10,8 +10,8 @@
  let childProg=null
  let pendingSeek=null
  let seekToken=0
- let lastSent=0
- let lastSentT=-1
+ let lastActivity=-Infinity
+ let lastReport=-Infinity
  let readyNotified=false
 
  function ytUrlId(){
@@ -68,6 +68,9 @@
   if(!out.length)collectShadowVideos(doc,out)
  }
  function readLocal(){
+  // Never store a scrolling YouTube preview as playback progress for the feed.
+  if((location.hostname==='www.youtube.com'||location.hostname==='m.youtube.com')&&
+    (location.pathname==='/'||['feed','results','shorts'].includes(location.pathname.split('/')[1])))return null
   if(isYouTubeAd())return null
   const wantYt=ytUrlId()
   let ytPlayer=null
@@ -116,14 +119,19 @@
    }
   }catch{}
  }
+ function signalActivity(){
+  const now=performance.now()
+  if(now-lastActivity<8000)return
+  lastActivity=now
+  if(isTop)window.ipc?.postMessage('naut-video-active')
+  else window.top.postMessage({__nautVp:'active'},'*')
+ }
  function reportToTop(force){
-  if(isTop)return
+  const now=performance.now()
+  if(!force&&now-lastReport<2500)return
+  lastReport=now
   const info=readLocal()
   if(!info)return
-  const now=Date.now()
-  if(!force&&now-lastSent<2500&&Math.abs(info.t-lastSentT)<2)return
-  lastSent=now
-  lastSentT=info.t
   try{
    window.top.postMessage({__nautVp:'prog',t:info.t,d:info.d,ended:info.ended},'*')
   }catch{}
@@ -199,9 +207,17 @@
  document.addEventListener('canplay',e=>{
   if(e.target instanceof HTMLVideoElement)tryApplySeek()
  },{capture:true,passive:true})
+ function trackPlayback(e){
+  const video=e.target
+  if(!(video instanceof HTMLVideoElement)||video.paused||video.ended||video.muted&&video.loop)return
+  signalActivity()
+  if(!isTop)reportToTop(false)
+ }
  document.addEventListener('playing',e=>{
   if(e.target instanceof HTMLVideoElement)tryApplySeek()
+  trackPlayback(e)
  },{capture:true,passive:true})
+ document.addEventListener('timeupdate',trackPlayback,{capture:true,passive:true})
  document.addEventListener('seeking',e=>{
   if(!(e.target instanceof HTMLVideoElement))return
   if(pendingSeek&&pendingSeek.appliedAt>0&&Date.now()-pendingSeek.appliedAt>1200){
@@ -212,9 +228,6 @@
  },{capture:true,passive:true})
 
  if(!isTop){
-  document.addEventListener('timeupdate',e=>{
-   if(e.target instanceof HTMLVideoElement)reportToTop(false)
-  },{capture:true,passive:true})
   for(const ev of ['pause','seeked','ended']){
    document.addEventListener(ev,e=>{
     if(e.target instanceof HTMLVideoElement)reportToTop(true)
@@ -242,7 +255,9 @@
 
  window.addEventListener('message',e=>{
   const d=e.data
-  if(!d||typeof d!=='object')return
+  if(e.source===window||!d||typeof d!=='object')return
+  if(d.__nautVp==='active'){signalActivity();return}
+  if(!['prog','ready','resumed'].includes(d.__nautVp))return
   const key=pageKey()
   if(key!==childKey){childKey=key;childUrl=location.href;childProg=null}
   if(d.__nautVp==='prog'&&typeof d.t==='number'&&Number.isFinite(d.t)&&d.t>=0&&typeof d.d==='number'&&Number.isFinite(d.d)&&d.d>=MIN_DURATION){

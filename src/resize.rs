@@ -173,12 +173,30 @@ pub fn apply_round_region(
         }
     }
 }
+#[derive(Clone, Copy)]
+pub enum PanelPlacement {
+    Right(i32),
+    Bottom { preferred: i32, border: i32 },
+}
+
+pub fn bottom_panel_height(window_height: i32, top: i32, border: i32, preferred: i32) -> i32 {
+    preferred.min(((window_height - top - border) / 2).max(1))
+}
+
+pub fn panel_rect(width: i32, height: i32, margins: [i32; 4], placement: PanelPlacement) -> [i32; 4] {
+    let [left, top, right, bottom] = margins;
+    match placement {
+        PanelPlacement::Right(w) => [(width - right).max(0), top, w.max(1), (height - top - bottom).max(1)],
+        PanelPlacement::Bottom { border, .. } => [left, (height - bottom).max(0), (width - left - right).max(1), (bottom - border).max(1)],
+    }
+}
+
 #[derive(Clone)]
 struct Layout {
     frame: HWND,
     ui: Host,
     page: Option<Host>,
-    extension: Option<(Host, i32)>,
+    extension: Option<(Host, PanelPlacement)>,
     dock: Option<DockTrack>,
     margins: [i32; 4],
 }
@@ -189,7 +207,7 @@ pub fn track(
     page: Option<&WebView>,
     dock: Option<DockTrack>,
     margins: [i32; 4],
-    extension: Option<(&WebView, i32)>,
+    extension: Option<(&WebView, PanelPlacement)>,
 ) {
     let layout = Layout {
         frame,
@@ -265,14 +283,18 @@ unsafe extern "system" fn on_size(
         {
             LAST.with(|v| v.set((width as u32, height as u32)));
             layout.ui.fit(frame, width, height, 0, 0);
-            let [left, top, right, bottom] = layout.margins;
+            let [left, top, right, mut bottom] = layout.margins;
+            if let Some((_, PanelPlacement::Bottom { preferred, border })) = &layout.extension {
+                bottom = *border + bottom_panel_height(height, top, *border, *preferred);
+            }
             let pw = (width - left - right).max(1);
             let ph = (height - top - bottom).max(1);
             if let Some(page) = &layout.page {
                 page.fit(frame, pw, ph, left, top);
             }
-            if let Some((view, w)) = layout.extension {
-                view.fit(frame, w, ph, left + pw, top);
+            if let Some((view, placement)) = layout.extension {
+                let [x, y, w, h] = panel_rect(width, height, [left, top, right, bottom], placement);
+                view.fit(frame, w, h, x, y);
             }
             if let Some(dock) = layout.dock {
                 let r = dock_rect(

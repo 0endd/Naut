@@ -1,0 +1,101 @@
+/* Keep the header height in step with the native WebView bounds. */
+body.touch{--header:84px;--tab-row:37px}
+body.withTitle{--header:100px}
+body.withTitle.touch{--header:112px}
+body.withTitle.compact{--header:90px}
+.withTitle #toolbar{height:calc(var(--header) - var(--tab-row) - 29px)}
+.withTitle #warning{top:calc(var(--tab-row) + 29px);height:calc(var(--header) - var(--tab-row) - 31px)}
+#titleRow{height:28px;justify-content:space-between;padding-left:12px;font-size:12px;background:var(--strip);color:var(--sub)}
+#titleRow span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#titleRow .caption{height:100%}
+.withTitle #tabs{max-width:calc(100% - 105px)}
+.touch header .icon,.touch #stream{width:38px;height:36px}
+.touch #bar{height:35px}
+#toolNav,#toolButtons{min-width:0;overflow-x:auto;scrollbar-width:none;max-width:none;flex-shrink:0}
+:is(#toolNav,#toolButtons).spaced{flex:1 0 auto}
+.flexibleSpace{flex:1 0 16px;height:22px;pointer-events:none}
+.customizeTools #toolbar :is(#toolNav,#toolButtons){min-width:40px;min-height:26px;flex-shrink:1;outline:1px dashed color-mix(in srgb,var(--accent) 55%,transparent);border-radius:4px}
+.customizeTools #toolbar [data-tool]{cursor:grab}
+.customizeTools .flexibleSpace{pointer-events:auto;border:1px dashed var(--sub);border-radius:3px;min-width:30px}
+#toolbar .toolDrop,#toolbarPalette.toolDrop,#overflowCard.toolDrop{outline:2px solid var(--accent)}
+#toolbar .insertBefore{box-shadow:inset 3px 0 var(--accent)}
+#toolbar .insertAfter{box-shadow:inset -3px 0 var(--accent)}
+#toolOverflow .insertBefore,.quickColumns .insertBefore{box-shadow:inset 0 2px var(--accent)}
+#toolOverflow .insertAfter,.quickColumns .insertAfter{box-shadow:inset 0 -2px var(--accent)}
+#toolMore[aria-expanded=true],.customizeTools #toolMore{color:var(--accent);background:var(--hover)}
+#toolbarPalette{display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));align-content:start;gap:8px;padding:14px 0}
+#toolbarInline #toolbarPalette{grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:4px}
+#toolbarContents{display:flex;flex-direction:column;flex:1}
+#toolbarContents .customTile,#toolOverflow .customTile{font-size:13px;background:none;border:0;border-radius:5px;padding:8px;gap:9px;overflow-wrap:anywhere}
+#toolbarPalette .customTile{flex-direction:column;min-height:76px;justify-content:flex-start}
+#toolbarInline .customTile{min-height:62px;font-size:12px;gap:6px}
+#toolbarContents .customTile:hover,#toolOverflow .customTile:hover,#toolLinks button:hover{background:var(--hover);color:var(--accent)}
+#toolbarPalette svg{height:21px;width:21px}
+#toolLinks,#toolbarLinksList{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+#toolLinks{border-top:1px solid var(--line);padding:9px 0}
+#toolLinks button{padding:6px 8px;font-size:13px;color:var(--sub);overflow-wrap:anywhere}
+#toolLinks svg{width:15px;height:15px}
+#toolbarLinkForm{padding:10px 0 15px;align-items:flex-end}
+#toolbarLinkForm input{background:var(--field);color:var(--text);width:100%}
+#toolbarLinkForm input:focus{outline:1px solid var(--accent)}
+#toolbarLinkForm p{width:100%}
+#settings.editing>:is(nav,#pages){visibility:hidden}
+#toolbarEditor{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(235px,25vw,315px);grid-template-rows:minmax(0,1fr) auto;background:var(--bar);padding:18px 20px 0;gap:20px;z-index:3}
+#toolShelf,#toolOverflow{overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column}
+#toolShelf h2{flex:none;font-size:16px;font-weight:600;margin:3px 0 12px}
+#toolShelf #toolbarPalette{flex:1;min-height:168px;padding:5px 0 18px;grid-template-columns:repeat(auto-fill,112px)}
+#toolShelf #toolLinks{border:0}
+#overflowCard{position:relative;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;background:var(--surface);box-shadow:0 3px 14px #0002;padding:16px}
+#overflowCard:before{content:'';position:absolute;right:27px;top:-8px;width:14px;height:14px;background:var(--surface);border:solid var(--line);border-width:1px 0 0 1px;transform:rotate(45deg)}
+#overflowCard h3{font-size:14px;font-weight:600}
+#overflowCard p{margin:7px 0 12px;line-height:1.45;color:var(--sub)}
+#toolOverflow{flex:1;border-top:1px solid var(--line);padding-top:7px}
+#toolOverflow .customTile{justify-content:flex-start;text-align:left}
+#overflowCard>svg{width:50%;height:36%;color:var(--accent);opacity:.55;position:absolute;left:25%;top:39%;pointer-events:none}
+#toolOverflow:not(:empty)+svg{display:none}
+#toolFooter,.toolFinish,#toolFooter label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#toolFooter{grid-column:1/-1;padding:10px 16px;margin:0 -20px;border-top:1px solid var(--line);background:var(--surface);font-size:13px;gap:16px}
+#toolFooter :is(button,select){padding:7px 11px;border:0;border-radius:5px;font-weight:500}
+#toolFooter :is(button:not(.primary),select){background:var(--hover)}
+#toolFooter button:hover{filter:brightness(1.2);box-shadow:0 0 0 1px var(--line)}
+#toolFooter #manageThemes{background:none;color:var(--accent)}
+#toolFooter input{accent-color:var(--accent);width:15px;height:15px}
+.toolFinish{margin-left:auto}
+#toolDone{min-width:78px}
+#settings nav{width:clamp(202px,21vw,260px);padding:18px 12px;scrollbar-width:thin}
+#settings nav h2{padding:0 9px 16px;font-size:19px}
+#settings nav button{padding:7px 11px;gap:12px;font-size:13.5px}
+#settings nav button svg{height:17px;width:17px}
+#settings .navGroup{margin:8px 0 3px;padding:8px 10px 3px;opacity:1;letter-spacing:.05em;font-size:10.5px}
+#pages{padding:25px clamp(18px,4vw,70px) 60px}
+#pages h1{font-size:25px;letter-spacing:-.5px;margin-bottom:20px}
+#pages .sectionHeading{margin:20px 0 8px 2px;font-size:13px;color:var(--sub);letter-spacing:0;text-transform:none}
+#pages .group{border-radius:12px;margin-bottom:14px}
+#pages .group>.row{padding-block:14px}
+#pages .group>.row>div:first-child{min-width:0}
+#pages .group p{line-height:1.5}
+#pages :is(select,.outline){font-size:13px}
+#pages .group [data-shortcut]{padding-block:10px}
+#pages .group [data-shortcut] kbd{color:var(--sub);font:12px 'Segoe UI',sans-serif}
+.quickIntro{gap:16px;justify-content:space-between;margin-bottom:20px}
+.quickIntro p{line-height:1.5;margin:0}
+.quickColumns{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:stretch}
+.customZone{border:1px solid var(--line);border-radius:12px;background:var(--surface);display:flex;flex-direction:column}
+.quickColumns h3{padding:14px 16px;border-bottom:1px solid var(--line);margin:0}
+.quickColumns .customZone>div{display:flex;flex-direction:column;min-height:140px;flex:1;padding:6px}
+.quickColumns .customZone>div:empty:before{content:"Drop items here";text-align:center;padding:32px 4px;margin:8px;color:var(--sub);border:1px dashed var(--line);border-radius:8px}
+.quickColumns .customTile{background:none;justify-content:flex-start;text-align:left;gap:9px;border:none;font-size:13px;padding:9px 8px}
+.quickColumns .customTile:hover{background:var(--hover)}
+.quickColumns svg{height:16px;width:16px;color:var(--sub)}
+.quickColumns svg.grip{stroke-width:3;width:13px;opacity:.65}
+.quickColumns i{margin-left:auto;display:flex;color:var(--accent)}
+#quickSettings{width:294px;padding:7px}
+#quickSettings .quickHeading{display:flex;justify-content:space-between;align-items:center;padding:2px 4px 7px 10px;border-bottom:1px solid var(--line);margin-bottom:5px}
+#quickSettings .quickHeading button{width:28px;min-height:26px;padding:5px;justify-content:center}
+#quickSettings .quickSection{font-size:10.5px;padding:7px 10px 4px;opacity:.93}
+#quickSettings button{min-height:31px;padding:6px 10px;border-radius:6px}
+#quickSettings .quickLinks{padding:3px 0}
+#quickSettings .customizeAction{border-top:1px solid var(--line);margin-top:5px;border-radius:0;padding-top:9px}
+#quickSettings .allSettings{font-weight:600}
+@media(max-width:810px){.quickColumns{grid-template-columns:1fr}.quickColumns .customZone>div{max-height:35vh;overflow:auto}#toolbarEditor{gap:10px;padding-inline:12px}#toolFooter{margin-inline:-12px;gap:6px}#toolFooter label{gap:5px}#toolFooter select{max-width:120px}}
+@media(max-height:720px){#settings nav button{padding-block:6px}#settings .navGroup{padding-top:6px;margin-top:5px}#quickSettings button,#quickSettings [data-toggle]{min-height:27px;padding-block:4px}}

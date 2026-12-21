@@ -3,12 +3,13 @@ const DL_RING_CIRC=2*Math.PI*11.5
 downloadsBtn.insertAdjacentHTML('beforeend','<svg class="dlRing" viewBox="0 0 28 28" aria-hidden="true"><circle class="ringTrack" cx="14" cy="14" r="11.5"/><circle class="ringFill" cx="14" cy="14" r="11.5"/></svg>')
 downloadsBtn.onclick=toggleDownloads
 function toggleDownloads(){
- const open=menuAnchor===downloadsBtn
+ const anchor=downloadsBtn.hidden?($('#toolMore').hidden?$('#toolbar [data-op="privacy"]'):$('#toolMore')):downloadsBtn
+ const open=!!$('#downloadsMenu')
  closeMenu()
  closeQuickMenu()
  if(open||!state)return
  downloadsBtn.classList.remove('unread')
- showPopup(downloadsBtn,{downloads:true},0,true)
+ showPopup(anchor,{downloads:true},0,true)
 }
 let dlRingPoll
 function updateDownloadRing(rows){
@@ -46,10 +47,9 @@ function downloadSize(n){
  const i=Math.min(3,Math.floor(Math.log(n)/Math.log(1024)))
  return (n/1024**i).toFixed(1)+' '+['B','KB','MB','GB'][i]
 }
+function idmSize(mb){return mb>=1024?(mb/1024)+' GB':mb+' MB'}
 function idmLimitLabel(mb){
- if(mb===0)return 'Use IDM for all downloads'
- if(mb===1024)return 'Use IDM over 1 GB'
- return 'Use IDM over '+(mb||500)+' MB'
+ return mb===0?'Use IDM for all downloads':'Use IDM over '+idmSize(mb??500)
 }
 function fillDownloads(menu,place){
  menu.id='downloadsMenu'
@@ -67,8 +67,8 @@ function fillDownloads(menu,place){
   const blocked=s.incognito||s.tabs[s.active].private
   const mb=s.prefs.idm_min_mb??500
   idm.querySelector('.idmLabel').textContent=idmLimitLabel(mb)
-  idm.disabled=!!blocked||!s.idmAvailable
-  idm.title=blocked?'IDM is off in Incognito':!s.idmAvailable?'IDM not installed — using Naut downloads.':mb===0?'Send all web downloads to IDM.':'Send downloads over '+(mb===1024?'1 GB':mb+' MB')+' to IDM. Smaller files use Naut.'
+  idm.disabled=!!blocked||!s.idmAvailable||s.prefs.protect_downloads
+  idm.title=blocked?'IDM is off in Incognito':s.prefs.protect_downloads?'Download protection keeps transfers in Naut.':!s.idmAvailable?'IDM not installed — using Naut downloads.':mb===0?'Send all web downloads to IDM.':'Send downloads over '+idmSize(mb)+' to IDM. Smaller files use Naut.'
   idm.setAttribute('aria-checked',String(!blocked&&!!s.idmEnabled))
  }
  menu.refresh(state)

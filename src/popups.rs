@@ -248,7 +248,7 @@ pub fn verify_post(
         .build_as_child(parent)?;
     downloads::test_destination(&child, &target)?;
     let list = downloads::Downloads::default();
-    list.observe(&child, proxy, 2, false, None, None)?;
+    list.observe(&child, proxy, 2, false, None, None, crate::downloads::Protection::new(true))?;
     unsafe {
         request.args.SetNewWindow(&child.webview())?;
     }

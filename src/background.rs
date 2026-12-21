@@ -1,25 +1,54 @@
 use super::*;
 use std::rc::Rc;
-use tao::event_loop::EventLoop;
+use tao::event_loop::{EventLoop, EventLoopWindowTarget};
 
 impl Browser {
+    fn prepare_player_for_hide(&mut self, target: &EventLoopWindowTarget<Msg>) -> Result<()> {
+        if let Some(player) = &self.player {
+            let source = player.source;
+            let serial = player.serial;
+            if self.tabs.iter().any(|tab| tab.id == source && !tab.private) {
+                if player.is_docked() {
+                    self.detach_player(target, serial)?;
+                }
+            } else {
+                self.end_player();
+            }
+        }
+        Ok(())
+    }
+
     // A private window closes normally. A mixed window keeps only its regular tabs.
-    pub fn close_window(&mut self) -> Result<bool> {
+    pub fn close_window(&mut self, target: &EventLoopWindowTarget<Msg>) -> Result<bool> {
         if self.tray.is_some() {
             return Ok(false);
         }
         if !self.prefs.background || self.incognito || self.tabs.iter().all(|t| t.private) {
             return Ok(true);
         }
-        let tray = tray::Tray::new(self.hwnd(), self.path.parent().unwrap(), self.proxy.clone())
-            .map_err(|_| "Windows could not create a tray icon. Press Ctrl+Shift+Q to quit.")?;
+        let tray = match tray::Tray::new(self.hwnd(), self.path.parent().unwrap(), self.proxy.clone()) {
+            Ok(tray) => tray,
+            Err(_) => {
+                if !self.player.as_ref().is_some_and(|player| {
+                    self.tabs.iter().any(|tab| tab.id == player.source && !tab.private)
+                }) {
+                    return Err("Windows could not create a tray icon. Press Ctrl+Shift+Q to quit.".into());
+                }
+                self.prepare_player_for_hide(target)?;
+                self.window.set_minimized(true);
+                self.warning = "The system tray is unavailable. Naut was minimized and the player stayed open.".into();
+                self.render();
+                return Ok(false);
+            }
+        };
         self.exit_page_fullscreen(true);
         self.min_probe = None;
         self.cancel_probe();
         for i in 0..self.tabs.len() {
             self.capture_video_progress_tab(i);
         }
-        self.end_player();
+        self.prepare_player_for_hide(target)?;
+        let player_source = self.player.as_ref().map(|player| player.source);
         self.menu_region(&[]);
         let active_id = self.tabs[self.active].id;
         self.tabs.retain(|t| !t.private);
@@ -30,7 +59,8 @@ impl Browser {
             .unwrap_or(0);
         self.prepared = None;
         self.prepare_at = None;
-        self.extension_panel = None;
+        self.resident_trim_at = None;
+        self.clear_extension_panel();
         self.tray = Some(tray);
         self.window.set_visible(false);
         self.panel.clear();
@@ -40,7 +70,6 @@ impl Browser {
             .evaluate_script("window.closeMenu?.();window.setMinimised?.(true)");
         let _ = self.ui.set_visible(false);
         self.set_ui_low(true);
-        purge_memory(&self.ui);
         sleep_silent(&self.ui);
         let _ = self.blocker.anchor().set_memory_usage_level(wry::MemoryUsageLevel::Low);
         let _ = sleep_silent(self.blocker.anchor());
@@ -50,22 +79,26 @@ impl Browser {
         for tab in &mut self.tabs {
             if tab.url.is_empty() {
                 tab.page = None;
+                tab.warm_until = None;
+                tab.reduced = false;
             }
             tab.sleep_at = None;
+            if player_source == Some(tab.id) {
+                continue;
+            }
             if let Some(page) = &tab.page {
                 let _ = page.set_visible(false);
                 let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
                 tab.reduced = true;
                 // Do not force GC or suspend a player during the transition.
-                if !tab.playing && silent(page) {
-                    purge_memory(page);
-                    gc(page);
+                if tab.video_active(now) {
+                    tab.sleep_at = tab.video_active_until;
+                } else if !tab.playing && silent(page) {
                     tab.sleep_at = Some(now + Duration::from_secs(2));
                 }
             }
         }
-        listening::trim_environment(&self.ui);
-        listening::trim_self();
+        self.trim_on_hide(now);
         self.park_at = Some(now + Duration::from_secs(4));
         Ok(false)
     }
@@ -111,6 +144,9 @@ impl Browser {
             return false;
         }
         self.park_at = None;
+        if self.player.is_some() {
+            return false;
+        }
         if self.pending.counts() != [0, 0, 0] {
             return false;
         }

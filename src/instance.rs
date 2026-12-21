@@ -120,6 +120,29 @@ pub fn handoff(dir: &Path, url: Option<&str>) -> bool {
     search.found
 }
 
+pub fn is_only_receiver(current: HWND, dir: &Path) -> bool {
+    struct Search {
+        key: HSTRING,
+        current: HWND,
+        another: bool,
+    }
+    unsafe extern "system" fn find(hwnd: HWND, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        if hwnd != search.current && unsafe { GetPropW(hwnd, &search.key) }.0 as usize == ID {
+            search.another = true;
+        }
+        (!search.another).into()
+    }
+    let mut search = Search { key: key(dir), current, another: false };
+    unsafe {
+        if GetPropW(current, &search.key).0 as usize != ID {
+            return false;
+        }
+        EnumWindows(Some(find), LPARAM((&mut search as *mut Search) as isize)).is_ok()
+            && !search.another
+    }
+}
+
 pub struct Receiver {
     hwnd: HWND,
     property: HSTRING,
@@ -254,7 +277,18 @@ mod tests {
             .with_any_thread(true)
             .build();
         let window = WindowBuilder::new().with_visible(false).build(&events)?;
-        let receiver = Receiver::new(HWND(window.hwnd() as _), profile.path(), events.create_proxy())?;
+        let hwnd = HWND(window.hwnd() as _);
+        let receiver = Receiver::new(hwnd, profile.path(), events.create_proxy())?;
+        assert!(is_only_receiver(hwnd, profile.path()));
+        {
+            let other = WindowBuilder::new().with_visible(false).build(&events)?;
+            let other_hwnd = HWND(other.hwnd() as _);
+            let property = key(profile.path());
+            unsafe { SetPropW(other_hwnd, &property, Some(HANDLE(ID as _)))?; }
+            assert!(!is_only_receiver(hwnd, profile.path()));
+            unsafe { let _ = RemovePropW(other_hwnd, &property); }
+        }
+        assert!(is_only_receiver(hwnd, profile.path()));
 
         assert!(!handoff(&profile.path().join("other"), Some("https://example.org/")));
         assert!(handoff(profile.path(), Some("https://example.org/login")));

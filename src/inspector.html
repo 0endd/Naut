@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Naut Developer Tools</title>
+<style>/* INSPECTOR_STYLE */</style>
+<style>/* TOOLS_STYLE */</style>
+</head>
+<body>
+<div id="splitter" role="separator" tabindex="0" aria-label="Resize Developer Tools" aria-orientation="horizontal"></div>
+<header class="tool-bar">
+  <button id="pick" class="icon-button" title="Pick an element on the page" aria-label="Pick an element" aria-pressed="false"><svg viewBox="0 0 16 16"><path d="M5 12H2V2h11v4M7 7l7 3-3 1 2 3-2 1-2-3-2 2z"/></svg></button>
+  <div class="main-tabs" role="tablist" aria-label="Developer tools">
+    <button type="button" id="elements" role="tab" aria-controls="inspector" aria-selected="true"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4 2 8l3.5 4m5-8L14 8l-3.5 4M9 3l-2 10"/></svg>Inspector</button>
+    <button type="button" id="console" role="tab" aria-controls="terminal" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><path d="m4 5 2.5 3L4 11m4-1h4"/></svg>Console</button>
+    <button type="button" id="debug" role="tab" aria-controls="debug-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h6l6 6-6 6H2z M6 5l3 3-3 3z"/></svg>Debugger</button>
+    <button type="button" id="network" role="tab" aria-controls="network-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h12l-3-3M14 11H2l3 3"/></svg>Network</button>
+    <button type="button" id="styles" role="tab" aria-controls="styles-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 12 11 2l3 3-9 9H2z M9 4l3 3"/></svg>Style Editor</button>
+    <button type="button" id="performance" role="tab" aria-controls="performance-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13a7 7 0 1 1 12 0 M8 10l4-5 M4 9h1 M8 4v1"/></svg>Performance</button>
+    <button type="button" id="memory" role="tab" aria-controls="memory-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3h10v10H3z M6 6h4v4H6z M5 1v2m3-2v2m3-2v2M5 13v2m3-2v2m3-2v2M1 5h2m-2 3h2m-2 3h2m10-6h2m-2 3h2m-2 3h2"/></svg>Memory</button>
+    <button type="button" id="storage" role="tab" aria-controls="storage-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4a6 2 0 1 0 12 0a6 2 0 1 0-12 0 M2 4v8a6 2 0 0 0 12 0V4M2 8a6 2 0 0 0 12 0"/></svg>Storage</button>
+    <button type="button" id="access" role="tab" aria-controls="access-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 2.5a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0 M2 5l6 1 6-1M8 6v4l-3 5m3-5 3 5"/></svg>Accessibility</button>
+    <button type="button" id="application" role="tab" aria-controls="application-panel" aria-selected="false" tabindex="-1"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h4v4H2zM10 2h4v4h-4zM2 10h4v4H2zM10 10h4v4h-4z"/></svg>Application</button>
+  </div>
+  <div class="window-actions">
+    <button id="tools-menu" class="icon-button" aria-label="All developer tools" title="All developer tools" popovertarget="tools-list">•••</button>
+    <nav id="tools-list" popover aria-label="All developer tools"></nav>
+    <button type="button" id="refresh" class="icon-button" title="Refresh document" aria-label="Refresh document"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.5 7a5.5 5.5 0 1 0-1.1 4.3M13.5 3.5V7H10"/></svg></button>
+    <button type="button" id="close" class="icon-button" title="Close Developer Tools" aria-label="Close Developer Tools"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button>
+  </div>
+</header>
+<main id="inspector" role="tabpanel" aria-labelledby="elements">
+  <section class="document" aria-label="HTML">
+    <form id="search" class="sub-bar" role="search">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+      <input id="query" type="search" placeholder="Find in HTML" aria-label="Find in HTML" maxlength="250" autocomplete="off" spellcheck="false">
+      <button id="clear-search" class="small-button" type="button" hidden>Clear</button>
+    </form>
+    <div id="tree" role="tree" aria-label="Document tree" class="scroll"></div>
+    <div id="results" class="scroll" hidden></div>
+  </section>
+  <section class="details" aria-label="Matched CSS">
+    <label class="sub-bar filter">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12L9 8v4l-2 1V8z"/></svg>
+      <input id="filter" type="search" placeholder="Filter styles" aria-label="Filter CSS declarations" autocomplete="off" spellcheck="false">
+    </label>
+    <div id="rules-content" class="scroll"></div>
+  </section>
+  <section class="details" aria-label="Selected element">
+    <div class="style-tabs" role="tablist" aria-label="Element details">
+      <button type="button" id="layout-tab" aria-selected="true" role="tab" aria-controls="style-content" data-style="layout">Layout</button>
+      <button type="button" id="computed-tab" aria-selected="false" role="tab" aria-controls="style-content" data-style="computed" tabindex="-1">Computed</button>
+      <button type="button" id="changes-tab" aria-selected="false" role="tab" aria-controls="style-content" data-style="changes" tabindex="-1">Changes</button>
+    </div>
+    <div id="style-content" class="scroll" role="tabpanel" aria-labelledby="layout-tab"></div>
+  </section>
+  <footer id="crumbs" aria-label="Selected element path"></footer>
+</main>
+<main id="terminal" role="tabpanel" aria-labelledby="console" hidden>
+  <div class="sub-bar"><button id="clear-console" type="button" class="small-button">Clear</button><input type="search" id="log-filter" placeholder="Filter console output" aria-label="Filter console output"><select id="log-level" aria-label="Console level"><option value="">All levels</option><option value="error">Errors</option><option value="warning">Warnings</option></select></div>
+  <pre id="output" role="log"></pre>
+  <form id="evaluate"><label for="expression" aria-label="JavaScript expression">›</label><input id="expression" placeholder="Evaluate JavaScript" maxlength="4096" required autocomplete="off" spellcheck="false"><button type="submit" class="small-button">Run</button></form>
+</main>
+<main id="network-panel" role="tabpanel" aria-labelledby="network" hidden>
+  <div class="sub-bar net-controls">
+    <button id="net-record" class="small-button" disabled>Starting…</button>
+    <button id="net-clear" class="small-button">Clear</button>
+    <label class="net-search">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12L9 8v4l-2 1V8z"/></svg>
+      <input id="net-filter" type="search" aria-label="Filter requests" placeholder="Filter requests" autocomplete="off" spellcheck="false">
+    </label>
+    <div id="net-types" role="group" aria-label="Request type"></div>
+  </div>
+  <div class="net-content">
+    <div class="scroll" id="net-list">
+      <div class="net-grid net-heading" aria-hidden="true"><span>Status</span><span>Method</span><span>Domain</span><span>File</span><span>Type</span><span>Transferred</span><span>Time</span><span>Waterfall</span></div>
+      <div id="net-rows"></div>
+      <p id="net-empty" class="notice"></p>
+    </div>
+    <section id="net-detail" aria-label="Request details" hidden>
+      <div class="sub-bar"><strong>Request details</strong><button id="net-dismiss" class="icon-button" aria-label="Close request details"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8"/></svg></button></div>
+      <div id="net-info" class="scroll"></div>
+    </section>
+  </div>
+  <footer id="net-footer"><span id="net-total"></span><span>Query values hidden</span></footer>
+</main>
+<main id="debug-panel" class="tools-panel" role="tabpanel" aria-labelledby="debug" hidden>
+  <div class="sub-bar">
+    <button class="small-button" id="pause">Pause</button>
+    <button class="small-button" data-step="step_over" disabled>Step over</button>
+    <button class="small-button" data-step="step_into" disabled>Step in</button>
+    <button class="small-button" data-step="step_out" disabled>Step out</button>
+    <input id="script-filter" type="search" placeholder="Filter sources" aria-label="Filter scripts">
+    <span id="debug-note" role="status"></span>
+  </div>
+  <div class="source-body">
+    <div class="scroll files" id="scripts"></div>
+    <div class="scroll" id="source-lines"></div>
+    <div class="scroll side-info"><h3>Call stack</h3><div id="stack"></div><h3>Breakpoints</h3><div id="points"></div></div>
+  </div>
+</main>
+<main id="styles-panel" class="tools-panel" role="tabpanel" aria-labelledby="styles" hidden>
+  <div class="sub-bar">
+    <input id="sheet-filter" type="search" placeholder="Filter style sheets" aria-label="Filter stylesheets">
+    <span id="sheet-note" role="status">Edits last until reload</span>
+    <button id="undo-sheet" class="small-button" disabled>Revert</button>
+    <button id="apply-sheet" class="small-button" disabled>Apply CSS</button>
+  </div>
+  <div class="source-body"><div class="scroll files" id="sheets"></div><textarea id="css-source" aria-label="CSS source" spellcheck="false" disabled></textarea></div>
+</main>
+<main id="performance-panel" class="tools-panel" role="tabpanel" aria-labelledby="performance" hidden><div class="sub-bar"></div><div class="scroll data-view"></div></main>
+<main id="memory-panel" class="tools-panel" role="tabpanel" aria-labelledby="memory" hidden><div class="sub-bar"></div><div class="scroll data-view"></div></main>
+<main id="storage-panel" class="tools-panel" role="tabpanel" aria-labelledby="storage" hidden><div class="sub-bar"></div><div class="scroll data-view"></div></main>
+<main id="access-panel" class="tools-panel" role="tabpanel" aria-labelledby="access" hidden><div class="sub-bar"></div><div class="scroll data-view"></div></main>
+<main id="application-panel" class="tools-panel" role="tabpanel" aria-labelledby="application" hidden><div class="sub-bar"></div><div class="scroll data-view"></div></main>
+<script>/* INSPECTOR_SCRIPT */</script>
+<script>/* NETWORK_SCRIPT */</script>
+<script>/* TOOLS_SCRIPT */</script>
+</body>
+</html>

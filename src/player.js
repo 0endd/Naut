@@ -673,7 +673,8 @@
   w.clearTimeout(sizing)
   sizing=w.setTimeout(()=>{
    if(cleaned||w.closed||!track||track.readyState!=='live'||!media.videoWidth)return
-   const scale=Math.min(1,Math.max(w.innerWidth*w.devicePixelRatio/media.videoWidth,w.innerHeight*w.devicePixelRatio/media.videoHeight))
+   const budget=PLAYER_MAX_HEIGHT||Infinity
+   const scale=Math.min(1,budget/media.videoHeight,Math.max(w.innerWidth*w.devicePixelRatio/media.videoWidth,w.innerHeight*w.devicePixelRatio/media.videoHeight))
    if(scale<=0||w.innerWidth<80||w.innerHeight<45)return
    const width=2*Math.ceil(media.videoWidth*scale/2),height=2*Math.ceil(media.videoHeight*scale/2)
    const key=width+'x'+height

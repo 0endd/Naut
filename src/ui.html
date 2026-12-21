@@ -15,6 +15,12 @@ header{border-bottom:1px solid var(--line)}
 .tab:hover{background:#ffffff0a}.tab.active{background:#211f2e;color:white}.tab svg{width:16px;height:16px}.tab span{flex:1;min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}.x{width:23px;height:23px;border-radius:6px}.x svg{width:14px;height:14px}
 .mediaBtn{width:22px;height:22px;border-radius:6px;color:var(--sub);margin-right:-2px}.mediaBtn svg{width:12px;height:12px}.mediaBtn svg.play,.mediaBtn svg.pause{fill:currentColor;stroke:none}.mediaBtn.playing{color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent)}.mediaBtn:hover{background:var(--hover);color:var(--text)}.mediaBtn.playing:hover{background:color-mix(in srgb,var(--accent) 24%,transparent);color:var(--accent)}
 #toolbar{height:calc(var(--header) - var(--tab-row) - 1px);gap:2px;padding:0 8px}
+#toolNav,#toolButtons{gap:2px}#toolButtons{min-width:0;max-width:55%;overflow-x:auto;scrollbar-width:none}
+.customizeTools :is(#toolNav,#toolButtons){min-width:36px;min-height:30px;outline:1px dashed var(--accent);border-radius:7px}
+.userTool.icon{width:auto;min-width:30px;padding:0 5px;gap:4px}.userTool span{max-width:70px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
+.customTile{min-height:36px;padding:6px 10px;background:var(--field);border:1px solid var(--line);cursor:grab}.customTile:hover{background:var(--hover)}
+.customPalette{display:flex;gap:6px;flex-wrap:wrap;padding:10px;min-height:45px;border:1px dashed var(--line);margin:0 12px 12px;border-radius:8px}.customZone h3{margin:12px 14px 8px}.customPalette svg{width:16px;height:16px}
+.customLinkForm{gap:8px;flex-wrap:wrap}.customLinkForm label{display:grid;gap:5px;flex:1;min-width:135px}.customLinkForm input{border:1px solid var(--line);border-radius:6px;padding:7px}.customLinkForm p:empty{display:none}
 header .icon{width:30px;height:28px;border-radius:7px}
 header .icon svg{width:17px;height:17px}
 #bar .icon{width:26px;height:25px}
@@ -60,9 +66,11 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 /*APPEARANCE*/
 /*BOOKMARK_STYLE*/
 /*OVERVIEW_STYLE*/
+/*CUSTOMIZE_STYLE*/
 </style></head>
 <body>
 <header>
+<div id="titleRow" class="row" hidden><span>Naut</span></div>
 <div id="strip" class="row"><div id="tabs"></div><button class="icon" data-icon="plus" data-op="new" title="New tab (Ctrl+T)"></button>
 <div id="drag"></div><div class="caption row">
 <button data-icon="min" data-op="min" title="Minimize"></button>
@@ -70,20 +78,28 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <button data-icon="x" data-op="exit" title="Close window"></button>
 </div></div>
 <div id="toolbar" class="row">
+<div id="toolNav" class="row" aria-label="Navigation tools">
 <button class="icon" data-op="back" data-icon="back" title="Back (Alt+Left)"></button>
 <button class="icon" data-op="forward" data-icon="forward" title="Forward (Alt+Right)"></button>
 <button class="icon" id="reload"></button>
-<div class="row" role="toolbar" aria-label="Bookmarks toolbar" hidden id="bookmarkBar"></div>
+</div><div class="row" role="toolbar" aria-label="Bookmarks toolbar" hidden id="bookmarkBar"></div>
 <form id="bar"><button type="button" id="scheme" title="Site permissions" aria-label="Site permissions" aria-haspopup="dialog" aria-expanded="false"></button><input id="url" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Address">
 <span hidden id="storeRisk">Can access site data</span><button type="button" hidden id="storeAdd">Add to Naut</button>
 <button class="icon" type="button" data-icon="star" data-op="bookmark" title="Bookmark this page (Ctrl+D)"></button></form>
 <button hidden class="icon" id="closeExtension" data-icon="x" title="Close extension panel" aria-label="Close extension panel"></button>
+<div id="toolButtons" class="row" aria-label="Toolbar tools">
 <button class="icon" id="extensionsBtn" data-icon="puzzle" title="Extensions" aria-label="Extensions" aria-haspopup="menu" aria-expanded="false"></button>
 <button class="icon" id="downloadsBtn" data-icon="download" aria-label="Downloads" aria-haspopup="menu" aria-expanded="false" title="Downloads (Ctrl+J)"></button>
 <button class="icon" id="privateBtn" data-op="incognito" data-icon="incognito" aria-label="New Incognito tab" title="New Incognito tab (Ctrl+Shift+N)"></button>
 <button id="stream" data-op="stream" title="Toggle Windows capture exclusion (Ctrl+Shift+S)"></button>
 <button class="icon" data-op="player" data-icon="player" title="Pop out audio or video"></button>
-<button class="icon" data-op="privacy" data-icon="menu" aria-label="Settings" aria-haspopup="menu" aria-expanded="false" title="Quick settings (Ctrl+, for all settings)"></button>
+<button hidden class="icon" id="toolHistory" data-op="history" data-icon="history" aria-label="History" title="History"></button>
+<button hidden class="icon" id="toolVolume" data-icon="sound" title="Volume settings" aria-label="Volume settings"></button>
+<button hidden class="icon" id="toolBoost" data-icon="speed" title="Volume boost" aria-label="Volume boost" aria-pressed="false"></button>
+<button hidden class="icon" id="toolMute" data-op="mute" data-icon="sound" title="Mute browser" aria-label="Mute browser"></button>
+<button hidden class="icon" id="toolZoom" data-op="zoomin" data-icon="plus" title="Zoom in" aria-label="Zoom in"></button>
+<button hidden class="icon" id="toolLibrary" data-op="bookmarks" data-icon="star" aria-label="Bookmarks library" title="Bookmarks library"></button>
+</div><button class="icon" hidden id="toolMore" data-icon="more" title="Overflow Menu" aria-label="Overflow Menu" aria-haspopup="menu" aria-expanded="false"></button><button class="icon" data-op="privacy" data-icon="menu" aria-label="Settings" aria-haspopup="menu" aria-expanded="false" title="Quick settings (Ctrl+, for all settings)"></button>
 </div></header>
 <main id="home">
 <img id="picture" alt="" hidden><img id="desktopImage" alt="" hidden><video id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas></canvas><div class="sky"></div><div id="clock" hidden></div>
@@ -190,6 +206,7 @@ function update(s){
  if(changed)++suggestionId
  if(changed||prev?.url!==tab.url){deviceDialog?.cancel();protocolDialog?.cancel()}
  if(menuAnchor===$('#scheme')&&prev?.url!==tab.url)closeMenu()
+ if(s.prefs.toolbar_title)$('#titleRow span').textContent=(tab.private?'Incognito':tab.title||'New tab')+' — Naut'
  $('#scheme').disabled=!/^https?:/.test(tab.url)
  if(changed||(prev?.url!==tab.url&&document.activeElement!==$('#url')))$('#url').value=tab.url
  if(changed||prev?.url!==tab.url)$('#query').value=''
@@ -198,13 +215,14 @@ function update(s){
  $('#privateBtn').title=tab.private?'Incognito tab · Open another (Ctrl+Shift+N)':'New Incognito tab (Ctrl+Shift+N)'
  $('#home').hidden=!blank||settings
  $('#settings').hidden=!settings
+ syncToolbarEditor()
  $('#line').hidden=!tab.loading
  if(changed||s.panel!==state?.panel||s.bar!==state?.bar||s.prefs.compact!==state?.prefs.compact)closeMenu()
  $('#bookmarkBar').hidden=!s.bar
  if(s.bar!==state?.bar)fitBookmarks()
  if(s.panel!=='bookmarks'&&editing)leaveEditor()
  if(!state||s.revision!==state.revision)send('catalog')
- if(!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.prefs!==state.prefs)appearance(s)
+ if(!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.sound!==state.sound||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.prefs!==state.prefs)appearance(s)
  const box=$('#tabs')
  const orderChanged=!state||state.tabs.length!==s.tabs.length||s.tabs.some((t,i)=>t.id!==state.tabs[i]?.id)
  const replaceLast=s.tabs.length===1&&state?.tabs.length===1&&changed
@@ -239,6 +257,7 @@ function update(s){
   }
   slot.index=i
   const old=slot.previousTab,el=slot.firstChild
+  el.classList.toggle('active',s.active===i)
   if(old&&old.url!==t.url){
    slot.wheelPixels=0
    slot.pendingVolume=false
@@ -248,7 +267,6 @@ function update(s){
    delete slot.level
    slot.querySelector('.level')?.classList.remove('show')
   }
-  el.classList.toggle('active',s.active===i)
   if(old?.unloaded!==t.unloaded){
    el.classList.toggle('asleep',!!t.unloaded)
    if(t.unloaded)el.title='Sleeping Â· Reopens when selected'
@@ -267,6 +285,7 @@ function update(s){
    if(t.private){
     const label=document.createElement('b')
     label.textContent='Incognito'
+    label.hidden=!!(t.title||t.url)
     title.prepend(label)
     el.firstChild.outerHTML=icon('incognito')
     el.setAttribute('aria-label','Incognito '+(t.title||t.url||'tab'))
@@ -295,9 +314,9 @@ function update(s){
   if(retiring?.length)retiring.forEach(el=>el.revealAfterClose=tab.id)
   else slots.get(tab.id).scrollIntoView({inline:'nearest',block:'nearest'})
  }
- $('[data-op="back"]').disabled=!s.back;$('[data-op="forward"]').disabled=!s.forward
+ $('[data-op="back"]').disabled=!toolbarEditing&&!s.back;$('[data-op="forward"]').disabled=!toolbarEditing&&!s.forward
  if(!prev||prev.loading!==tab.loading||prev.url!==tab.url){
- let reload=$('#reload');reload.disabled=blank;reload.dataset.op=tab.loading?'stop':'reload'
+ let reload=$('#reload');reload.disabled=!toolbarEditing&&blank;reload.dataset.op=tab.loading?'stop':'reload'
  reload.title=tab.loading?'Stop':'Reload (Ctrl+R)';reload.innerHTML=icon(reload.dataset.op)
  $('#scheme').innerHTML=icon(settings?'gear':blank?'search':tab.url.startsWith('https:')?'lock':'warn')
  }
@@ -316,7 +335,7 @@ function update(s){
  $('aside').hidden=s.panel!=='bookmarks'
  $('#toolbar [data-op="privacy"]').classList.toggle('on',settings)
  const player=$('#toolbar [data-op="player"]')
- player.disabled=blank&&!s.floating
+ player.disabled=!toolbarEditing&&blank&&!s.floating
  player.title=s.floating?'Close mini player':'Pop out audio or video'
  player.setAttribute('aria-label',player.title)
  player.setAttribute('aria-pressed',String(!!s.floating))
@@ -334,6 +353,7 @@ function update(s){
  $('#closeExtension').hidden=!s.extensionPanel
  extensionsBtn.classList.toggle('activePanel',!!s.extensionPanel)
  state=s
+ syncClock()
  deviceDialog?.place()
  protocolDialog?.place()
  syncWallpaper(s)
@@ -343,6 +363,7 @@ function update(s){
  let paintedSize, releaseLandscape
 window.setMinimised=on=>{
  document.body.classList.toggle('minimised',!!on)
+ syncClock()
  syncWallpaper(state)
  refreshDesktop()
  if(on){
@@ -351,7 +372,6 @@ window.setMinimised=on=>{
   canvas.width=canvas.height=1
   paintedSize=undefined
  }else{
-  if(!$('#clock').hidden&&!$('#home').hidden)clockFace()
   manageLandscape()
  }
 }
@@ -378,8 +398,10 @@ function manageLandscape(){
 }
 function landscape(){
  if(document.body.classList.contains('minimised')||innerWidth<2||innerHeight<2||$('#home').matches('[hidden],.solid,.photo,.checking-desktop'))return
- const cap=state?.prefs.saver?1800000:3200000
- const canvas=$('canvas'),W=innerWidth,H=Math.max(1,innerHeight-$('header').offsetHeight),dpr=Math.min(devicePixelRatio,Math.sqrt(cap/(W*H)))
+ const saver=state?.prefs.saver
+ const cap=saver?1050000:3200000
+ const size=value=>saver?Math.max(64,Math.round(value/64)*64):value
+ const canvas=$('canvas'),W=size(innerWidth),H=size(Math.max(1,innerHeight-$('header').offsetHeight)),dpr=Math.min(devicePixelRatio,Math.sqrt(cap/(W*H)))
  let key=[W,H,dpr].join('/')
  if(key===paintedSize)return
  paintedSize=key
@@ -447,8 +469,10 @@ function landscape(){
 /*QUICK*/
 /*WALLPAPERS*/
 /*OVERVIEW*/
+/*TOOLBAR*/
+/*KEY_EDITOR*/
 /*PREFERENCES*/
-initShell();libraryControls();initFolders();initWallpapers()
+initShell();initToolbar();libraryControls();initFolders();initWallpapers()
 let redraw
 window.addEventListener('resize',()=>{clearTimeout(redraw);redraw=setTimeout(landscape,90)})
 send('ready')

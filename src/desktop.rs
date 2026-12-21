@@ -320,6 +320,12 @@ pub fn respond(
 fn media(data: &Path, shared: &Shared, req: &Request<Vec<u8>>) -> Option<Response<Vec<u8>>> {
     let range = req.headers().get("Range").and_then(|h| h.to_str().ok());
     match req.uri().path() {
+        "/interface-sound" => Response::builder()
+            .header("Content-Type", "audio/wav")
+            .header("Cache-Control", "no-store")
+            .header("X-Content-Type-Options", "nosniff")
+            .body(crate::ui_sound::read(&data.join(crate::ui_sound::FILE)).ok()?)
+            .ok(),
         "/video" => movie(&data.join(VIDEO), range),
         "/desktop-video" => movie(&shared.lock().ok()?.video.clone()?, range),
         "/desktop" | "/desktop-preview" => {

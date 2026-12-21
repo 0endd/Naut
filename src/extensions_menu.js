@@ -38,7 +38,7 @@ $('#closeExtension').onclick=()=>{if(state.extensionPanel)send('extAction',state
 extensionsBtn.onclick=()=>{
  const open=menuAnchor===extensionsBtn
  closeMenu()
- if(!open&&state)showPopup(extensionsBtn,{extensions:true},0,true)
+ if(!open&&state)showPopup(extensionsBtn.hidden?$('#toolMore'):extensionsBtn,{extensions:true},0,true)
 }
 function fillExtensions(box){
  box.id='extensionsMenu'

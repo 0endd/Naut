@@ -15,13 +15,58 @@ use wry::{WebView, WebViewExtWindows};
 pub struct Blocker {
     extension: Option<ICoreWebView2BrowserExtension>,
     directory: PathBuf,
+    temporary: bool,
     // Keep the profile alive when the last web tab closes.
     anchor: WebView,
 }
-pub fn unpack(directory: &Path) -> zip::result::ZipResult<()> {
+pub fn unpack(directory: &Path, temporary: bool) -> zip::result::ZipResult<()> {
     let archive = include_bytes!("../vendor/uBlock0_1.77.4.chromium.zip");
-    zip::ZipArchive::new(Cursor::new(&archive[..]))?.extract(directory)
+    zip::ZipArchive::new(Cursor::new(&archive[..]))?.extract(directory)?;
+    if temporary {
+        // These next-launch caches are discarded with the temporary profile.
+        // Never change filter compilation, source lists or installed saved profiles.
+        let storage = directory.join("uBlock0.chromium/js/storage.js");
+        let source = std::fs::read_to_string(&storage)?;
+        let snapshot = "const create = async function() {\n        vAPI.alarms.clear('createSelfie');\n        createTimer.off();";
+        if source.matches(snapshot).count() == 1 {
+            let patched = source.replace(snapshot, &format!("{snapshot}\n        // Naut temporary profile, 2026-12-21.\n        return;"));
+            std::fs::write(storage, patched)?;
+        }
+        // The reader accepts plain strings. Avoid allocating another copy of
+        // large filter lists and a compression workspace in the serializer.
+        let cache = directory.join("uBlock0.chromium/js/cachestorage.js");
+        let source = std::fs::read_to_string(&cache)?;
+        let writer = "const compress = async (bin, key, data) => {";
+        let reader = "if ( s14e.isSerialized(data) === false ) { return; }";
+        if source.matches(writer).count() == 1 && source.contains(reader) {
+            let plain = r#"
+        // Naut temporary profile, 2026-12-21. Store large text as-is.
+        if ( typeof data === 'string' && data.length >= 1048576 && !s14e.isSerialized(data) ) {
+            bin[key] = data;
+            return;
+        }"#;
+            std::fs::write(cache, source.replace(writer, &format!("{writer}{plain}")))?;
+        }
+    }
+    Ok(())
 }
+
+#[test]
+fn only_ephemeral_profiles_skip_expensive_cache_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for temporary in [true, false] {
+        let root = dir.path().join(if temporary { "temp" } else { "saved" });
+        unpack(&root, temporary)?;
+        let storage = std::fs::read_to_string(root.join("uBlock0.chromium/js/storage.js"))?;
+        assert_eq!(storage.contains("// Naut temporary profile"), temporary);
+        let cache = std::fs::read_to_string(root.join("uBlock0.chromium/js/cachestorage.js"))?;
+        assert_eq!(cache.contains("Store large text as-is"), temporary);
+        assert!(storage.contains("this.compileFilters(rawDetails.content"));
+        assert!(storage.contains("return { assetKey, content: compiledContent };"));
+    }
+    Ok(())
+}
+
 impl Blocker {
     pub fn anchor(&self) -> &WebView {
         &self.anchor
@@ -29,6 +74,7 @@ impl Blocker {
     pub fn new(anchor: WebView, root: &Path) -> Self {
         Self {
             extension: None,
+            temporary: false,
             directory: root.join("extension"),
             anchor,
         }
@@ -41,6 +87,7 @@ impl Blocker {
         unsafe { ext.IsEnabled(&mut value).is_ok() && value.as_bool() }
     }
     pub fn start(&mut self, enable: bool, saved: bool) -> Result<()> {
+        self.temporary = !saved;
         // Reuse a previously installed copy, including when starting with it disabled.
         if saved {
             let (tx, rx) = mpsc::channel();
@@ -87,7 +134,7 @@ impl Blocker {
                 .join("uBlock0.chromium/manifest.json")
                 .is_file()
             {
-                unpack(&self.directory)?;
+                unpack(&self.directory, self.temporary)?;
             }
             let dir = self.directory.join("uBlock0.chromium");
             let (tx, rx) = mpsc::channel();

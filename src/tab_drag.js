@@ -51,8 +51,14 @@ function previewTabDrag(){
  const {nodes,from,rects,slot,x,box}=drag
  const edge=x<box.left+24?-1:x>box.right-24?1:0
  const before=stripTabs.scrollLeft
- if(edge)stripTabs.scrollLeft+=edge*10
- const dx=x-drag.start+stripTabs.scrollLeft-drag.scroll
+ // Transforms can expand scrollWidth. Use only the real tab layout captured before dragging.
+ if(edge)stripTabs.scrollLeft=Math.max(0,Math.min(drag.maxScroll,before+edge*10))
+ const original=rects[from]
+ const pointer=Math.max(box.left,Math.min(box.right,x))
+ const movement=pointer-drag.start+stripTabs.scrollLeft-drag.scroll
+ const min=rects[0].left-original.left
+ const max=rects.at(-1).right-original.right
+ const dx=Math.max(min,Math.min(max,movement))
  const position=rects[from].left+rects[from].width/2+dx
  let to=from
  for(let i=0;i<nodes.length;i++){
@@ -60,6 +66,8 @@ function previewTabDrag(){
   if(i<from&&position<middle){to=i;break}
   if(i>from&&position>middle)to=i
  }
+ if(x>=box.right&&stripTabs.scrollLeft>=drag.maxScroll-1)to=nodes.length-1
+ else if(x<=box.left&&stripTabs.scrollLeft<=1)to=0
  slot.style.transform='translateX('+dx+'px)'
  if(drag.to!==to){
   drag.to=to
@@ -81,6 +89,8 @@ function moveTabDrag(e){
   drag.rects=drag.nodes.map(el=>el.getBoundingClientRect())
   drag.box=stripTabs.getBoundingClientRect()
   drag.gap=parseFloat(getComputedStyle(stripTabs).columnGap)||0
+  drag.scroll=stripTabs.scrollLeft
+  drag.maxScroll=Math.max(0,stripTabs.scrollWidth-stripTabs.clientWidth)
   stripTabs.classList.add('moving')
   drag.slot.classList.add('dragging')
   closeMenu()
@@ -113,7 +123,11 @@ function endTabDrag(commit){
 }
 stripTabs.addEventListener('pointerdown',beginTabDrag)
 stripTabs.addEventListener('pointermove',moveTabDrag)
-stripTabs.addEventListener('pointerup',e=>{if(e.pointerId===draggingTab?.pointer)endTabDrag(true)})
+stripTabs.addEventListener('pointerup',e=>{
+ if(e.pointerId!==draggingTab?.pointer)return
+ draggingTab.x=e.clientX
+ endTabDrag(true)
+})
 stripTabs.addEventListener('pointercancel',()=>endTabDrag(false))
 stripTabs.addEventListener('lostpointercapture',()=>endTabDrag(false))
 stripTabs.addEventListener('click',e=>{if(suppressTabClick)e.stopImmediatePropagation()},true)

@@ -18,14 +18,26 @@ pub struct Settings {
     pub remember_sites: bool,
     pub match_site: bool,
     pub compact: bool,
+    pub touch_density: bool,
+    pub toolbar_title: bool,
+    pub toolbar_overflow: Vec<String>,
+    pub save_previews: bool,
     pub saver: bool,
     pub music_memory: bool,
+    pub video_low_memory: bool,
+    pub popout_quality: u16,
     pub unload_idle: bool,
     pub warm: bool,
+    pub prepare_input: bool,
     pub bar: bool,
     pub motion: bool,
     pub shortcuts: bool,
     pub quick_hidden: Vec<String>,
+    pub quick_order: Vec<String>,
+    pub key_bindings: crate::bindings::Map,
+    pub toolbar_order: Vec<String>,
+    pub toolbar_hidden: Vec<String>,
+    pub toolbar_links: Vec<QuickLink>,
     pub quick_links: Option<Vec<QuickLink>>,
     pub clock: bool,
     pub sounds: bool,
@@ -33,6 +45,7 @@ pub struct Settings {
     pub volume: u8,
     pub master_volume: u16,
     pub zoom: u16,
+    pub protect_downloads: bool,
     pub idm: bool,
     pub idm_min_mb: u32,
     pub winrar_extract: bool,
@@ -83,14 +96,26 @@ impl Default for Settings {
             remember_sites: false,
             match_site: false,
             compact: false,
+            touch_density: false,
+            toolbar_title: false,
+            toolbar_overflow: Vec::new(),
+            save_previews: true,
             saver: true,
             music_memory: true,
+            video_low_memory: true,
+            popout_quality: 720,
             unload_idle: true,
-            warm: true,
+            warm: false,
+            prepare_input: true,
             bar: true,
             motion: true,
             shortcuts: true,
             quick_hidden: Vec::new(),
+            quick_order: Vec::new(),
+            key_bindings: Default::default(),
+            toolbar_order: Vec::new(),
+            toolbar_hidden: vec!["history".into(), "library".into(), "volume".into(), "boost".into(), "mute".into(), "zoom".into()],
+            toolbar_links: Vec::new(),
             quick_links: None,
             clock: false,
             sounds: true,
@@ -98,6 +123,7 @@ impl Default for Settings {
             volume: 24,
             master_volume: 100,
             zoom: 100,
+            protect_downloads: true,
             idm: true,
             idm_min_mb: 500,
             winrar_extract: true,
@@ -144,6 +170,12 @@ impl Settings {
             .filter_map(|q| crate::icons::origin(&q.url))
             .collect()
     }
+    pub fn use_idm(&self) -> bool {
+        self.idm && !self.protect_downloads
+    }
+    pub fn auto_extract(&self) -> bool {
+        self.winrar_extract && !self.protect_downloads
+    }
     pub fn prewarm(&self) -> bool {
         self.warm
     }
@@ -153,8 +185,33 @@ impl Settings {
                 && s.starts_with('#')
                 && s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
         };
+        let valid_keys = |keys: &[String], valid: &[&str]| {
+            let mut seen = std::collections::HashSet::new();
+            keys.len() <= valid.len()
+                && keys.iter().all(|key| valid.contains(&key.as_str()) && seen.insert(key))
+        };
+        const TOOLS: &[&str] = &["back", "forward", "reload", "extensions", "downloads", "incognito", "stream", "player", "history", "library", "volume", "boost", "mute", "zoom",
+            "address", "reopen", "duplicate", "fullscreen", "zoomout", "zoomreset", "new",
+            "space:0", "space:1", "space:2", "space:3", "space:4", "space:5", "space:6", "space:7",
+            "link:0", "link:1", "link:2", "link:3", "link:4", "link:5"];
+        const QUICK: &[&str] = &["pageZoom", "ublock", "saver", "dark_sites", "match_site", "wallpaper_saver", "auto_pip", "minimise_pip", "background", "sounds", "history", "puzzle", "palette", "shield", "globe"];
         self.quick_hidden.len() <= 32
             && self.quick_hidden.iter().all(|s| s.len() <= 40)
+            && valid_keys(&self.quick_order, QUICK)
+            && crate::bindings::valid(&self.key_bindings)
+            && valid_keys(&self.toolbar_order, TOOLS)
+            && valid_keys(&self.toolbar_hidden, TOOLS)
+            && valid_keys(&self.toolbar_overflow, TOOLS)
+            && self.toolbar_overflow.iter().all(|id| id != "address" && !id.starts_with("space:"))
+            && self.toolbar_links.len() <= 6
+            && self.toolbar_links.iter().all(|link| {
+                !link.name.trim().is_empty()
+                    && link.name.chars().count() <= 32
+                    && !link.name.chars().any(char::is_control)
+                    && link.url.len() <= 2048
+                    && !link.url.chars().any(char::is_control)
+                    && crate::privacy::is_web(&link.url)
+            })
             && self.quick_links.as_ref().is_none_or(|links| {
                 links.len() <= 10
                     && links.iter().all(|link| {
@@ -201,9 +258,10 @@ impl Settings {
             )
             && self.volume <= 100
             && self.master_volume <= 200
-            && matches!(self.tone.as_str(), "Chime" | "Bubble" | "Arcade")
+            && matches!(self.tone.as_str(), "Chime" | "Bubble" | "Arcade" | "Custom")
+            && matches!(self.popout_quality, 0 | 480 | 720 | 1080)
             && matches!(self.zoom, 75 | 80 | 90 | 100 | 110 | 125 | 150 | 175 | 200)
-            && matches!(self.idm_min_mb, 0 | 100 | 250 | 500 | 1024)
+            && matches!(self.idm_min_mb, 0 | 100 | 250 | 500 | 1024 | 1536 | 2048 | 2560 | 3072)
             && matches!(self.auto_clear_downloads_days, 0 | 1 | 2 | 7 | 30)
             && matches!(self.auto_clear_history_days, 0 | 1 | 2 | 7 | 30)
     }
@@ -212,12 +270,26 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
+    fn customizable_toolbar_round_trip() {
+        let mut s = Settings::default();
+        s.toolbar_order = ["new", "space:0", "address", "forward"].map(String::from).to_vec();
+        s.toolbar_overflow = vec!["downloads".into(), "zoomout".into()];
+        let json = serde_json::to_string(&s).unwrap();
+        let restored: Settings = serde_json::from_str(&json).unwrap();
+        assert!(restored.validate());
+        assert_eq!(restored.toolbar_overflow, s.toolbar_overflow);
+        for bad in ["address", "space:0", "downloads", "unknown"] {
+            s.toolbar_overflow.push(bad.into());
+            assert!(!s.validate());
+            s.toolbar_overflow.pop();
+        }
+    }
+    #[test]
     fn defaults_and_validation() {
         let mut s: Settings = serde_json::from_str("{}").unwrap();
-        assert!(s.prewarm());
-        s.warm = false;
         assert!(!s.prewarm());
         s.warm = true;
+        assert!(s.prewarm());
         assert!(
             s.validate()
                 && s.ublock

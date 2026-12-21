@@ -206,6 +206,7 @@ fn expression(prefs: &Settings, docked: bool) -> String {
         .replace("PLAYER_PALETTE", include_str!("palette.js"))
         .replace("PLAYER_THEME", &theme(prefs).to_string())
         .replace("PLAYER_SAVER", if prefs.saver { "true" } else { "false" })
+        .replace("PLAYER_MAX_HEIGHT", &prefs.popout_quality.to_string())
         .replace("PLAYER_MOTION", if prefs.motion { "true" } else { "false" })
         .replace("PLAYER_DOCKED", if docked { "true" } else { "false" })
         .replace("AUTO_VIDEO_FINDER", AUTO_VIDEO_FINDER)
@@ -361,11 +362,11 @@ impl Browser {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == p.source) {
                 if let Some(page) = &tab.page {
                     let _ = page.evaluate_script("window[Symbol.for('naut.endPlayer')]?.()");
-                    if tab.id != active_id && !keep_source_visible {
+                    if (tab.id != active_id || self.tray.is_some()) && !keep_source_visible {
                         let _ = page.set_visible(false);
                     }
                 }
-                if self.prefs.saver && tab.id != active_id && !keep_source_visible {
+                if (self.prefs.saver || self.tray.is_some()) && (tab.id != active_id || self.tray.is_some()) && !keep_source_visible {
                     tab.sleep_at = Some(Instant::now() + MEMORY_DELAY);
                 }
             }
@@ -491,6 +492,9 @@ impl Browser {
                 let source = p.source;
                 let floating = !p.is_docked();
                 self.end_player();
+                if floating && self.tray.is_some() {
+                    self.restore_window();
+                }
                 if let Some(i) = self.tabs.iter().position(|t| t.id == source) {
                     if floating {
                         self.window.set_minimized(false);

@@ -2,6 +2,13 @@
 (()=>{
  try{
   const sample=STATE
+  update(sample)
+  const backdrop=$('canvas')
+  const result={
+   viewport:[innerWidth,innerHeight],
+   backdropPixels:backdrop.width*backdrop.height,
+   skyAnimations:[...all('.sky>*')].filter(el=>getComputedStyle(el).animationName!=='none').length
+  }
   const measure=(times,work)=>{
    const runs=[]
    for(let pass=0;pass<6;pass++){
@@ -16,7 +23,6 @@
   const s={...sample,panel:'',prefs:{...sample.prefs,motion:false},tabs}
   update(s)
   catalog([Array.from({length:20},(_,i)=>['Folder '+i]),[],Array.from({length:20},(_,i)=>i),null])
-  const result={}
   result.title100=measure(100,i=>update({...s,tabs:tabs.map((t,k)=>k===5?{...t,title:'Updated '+i}:t)}))
   result.select60=measure(60,i=>update({...s,active:i%24}))
   result.fit100=measure(100,()=>fitBookmarks())

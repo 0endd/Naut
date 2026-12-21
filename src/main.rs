@@ -7,6 +7,9 @@ mod desktop;
 mod detection;
 mod devices;
 mod downloads;
+mod bindings;
+mod inspector;
+mod ui_sound;
 mod extensions;
 mod folders;
 mod history;
@@ -99,8 +102,13 @@ enum Msg {
     Audio(u64, bool),
     FullScreen(u64, bool),
     DownloadUpdated,
+    DownloadBlocked,
+    InspectorAction(u64, String, String),
+    InspectorReport(u64, &'static str, String),
+    InspectorNetwork(u64),
     Listening(u64, Instant),
     MediaResult(u64, String),
+    VideoActivity(u64),
     VideoProgress(String, f64, f64, bool),
     IdleCheck(u64, Instant, Option<[i32; 2]>),
     Changed(u64, bool), // true for same-document navigation
@@ -111,7 +119,7 @@ fn send(p: &Proxy, action: &str, arg: &str) {
     let _ = p.send_event(Msg::Command(action.into(), arg.into()));
 }
 
-fn shortcuts(view: &WebView, proxy: Proxy, id: u64) -> Result<()> {
+fn shortcuts(view: &WebView, proxy: Proxy, id: u64, bindings: bindings::Bindings) -> Result<()> {
     unsafe {
         let mut token = 0;
         view.controller().add_AcceleratorKeyPressed(
@@ -127,54 +135,14 @@ fn shortcuts(view: &WebView, proxy: Proxy, id: u64) -> Result<()> {
                 }
                 a.VirtualKey(&mut key)?;
                 let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
-                let op = match (
-                    down(VK_CONTROL),
-                    down(VK_SHIFT),
-                    down(VK_MENU),
-                    VIRTUAL_KEY(key as u16),
-                ) {
-                    (true, true, false, VK_Q) => "quit",
-                    (true, true, false, VK_N) => "incognito",
-                    (true, false, false, VK_J) => "downloads",
-                    (true, false, false, VK_H) => "history",
-                    (true, true, false, VK_S) => "stream",
-                    (true, true, false, VK_L) => "lockPlayer",
-                    (true, true, false, VK_M) => "mute",
-                    (true, false, false, VK_OEM_COMMA) => "privacy",
-                    (true, false, false, VK_T) => "new",
-                    (true, true, false, VK_T) => "reopen",
-                    (true, true, false, VK_K) => "duplicate",
-                    (true, false, false, VK_W) | (true, false, false, VK_F4) => "close",
-                    (true, false, false, VK_L)
-                    | (false, false, true, VK_D)
-                    | (false, false, false, VK_F6) => "address",
-                    (true, false, false, VK_R) | (false, false, false, VK_F5) => "reload",
-                    (true, true, false, VK_R) | (true, false, false, VK_F5) => "hardreload",
-                    (true, false, false, VK_D) => "bookmark",
-                    (true, false, false, VK_B) => "bookmarks",
-                    (true, true, false, VK_B) => "togglebar",
-                    (true, false, false, VK_TAB) | (true, false, false, VK_NEXT) => "next",
-                    (true, true, false, VK_TAB) | (true, false, false, VK_PRIOR) => "prev",
-                    (true, false, false, VK_1) => "tab1",
-                    (true, false, false, VK_2) => "tab2",
-                    (true, false, false, VK_3) => "tab3",
-                    (true, false, false, VK_4) => "tab4",
-                    (true, false, false, VK_5) => "tab5",
-                    (true, false, false, VK_6) => "tab6",
-                    (true, false, false, VK_7) => "tab7",
-                    (true, false, false, VK_8) => "tab8",
-                    (true, false, false, VK_9) => "tablast",
-                    (true, false, false, VK_OEM_PLUS) | (true, false, false, VK_ADD) => "zoomin",
-                    (true, false, false, VK_OEM_MINUS) | (true, false, false, VK_SUBTRACT) => {
-                        "zoomout"
-                    }
-                    (true, false, false, VK_0) | (true, false, false, VK_NUMPAD0) => "zoomreset",
-                    (false, false, false, VK_F11) => "fullscreen",
-                    (false, false, false, VK_F12) | (true, true, false, VK_I) => "devtools",
-                    (false, false, true, VK_P) => "player",
-                    (false, false, true, VK_LEFT) => "back",
-                    (false, false, true, VK_RIGHT) => "forward",
-                    _ => return Ok(()),
+                if id == 0 && bindings.recording.get() {
+                    return Ok(());
+                }
+                let modifiers = u8::from(down(VK_CONTROL))
+                    | (u8::from(down(VK_SHIFT)) << 1)
+                    | (u8::from(down(VK_MENU)) << 2);
+                let Some(op) = bindings.action(bindings::Chord { modifiers, key: key as u16 }) else {
+                    return Ok(());
                 };
                 a.SetHandled(true)?;
                 let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
@@ -220,6 +188,8 @@ struct Tab {
     loading: bool,
     playing: bool,
     has_media: bool,
+    #[serde(skip)]
+    video_active_until: Option<Instant>,
     colour: Option<String>,
     volume: u8,
     #[serde(skip)]
@@ -228,6 +198,8 @@ struct Tab {
     page: Option<WebView>,
     #[serde(skip)]
     sleep_at: Option<Instant>,
+    #[serde(skip)]
+    warm_until: Option<Instant>,
     #[serde(skip)]
     reduced: bool,
     unloaded: bool,
@@ -239,18 +211,25 @@ struct Tab {
     suspend_after: Option<Instant>,
 }
 impl Tab {
+    fn video_active(&self, now: Instant) -> bool {
+        self.video_active_until.is_some_and(|until| until > now)
+    }
+    fn should_sample_video(&self, now: Instant) -> bool {
+        !self.private
+            && self.page.is_some()
+            && !self.loading
+            && (self.video_active(now) || (self.playing && !self.music_site()))
+            && privacy::is_web(&self.url)
+    }
     fn music_site(&self) -> bool {
         self.url.starts_with("https://music.youtube.com/")
             || self.url.starts_with("https://open.spotify.com/")
     }
-    fn resume_foreground(&mut self, saver: bool) {
+    fn resume_foreground(&mut self) {
         if let Some(page) = &self.page {
             if self.reduced {
                 wake(page);
                 self.reduced = false;
-            }
-            if saver && self.playing && self.music_site() {
-                let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
             }
         }
     }
@@ -292,11 +271,13 @@ impl Tab {
             loading: false,
             playing: false,
             has_media: false,
+            video_active_until: None,
             colour: None,
             volume: 100,
             zoom: 100,
             page: None,
             sleep_at: None,
+            warm_until: None,
             reduced: false,
             unloaded: false,
             restore_scroll: None,
@@ -308,6 +289,7 @@ impl Tab {
 
 struct Browser {
     tabs: Vec<Tab>,
+    bindings: bindings::Bindings,
     closed: Vec<ClosedTab>,
     prepared: Option<Tab>,
     prepare_at: Option<Instant>,
@@ -337,6 +319,8 @@ struct Browser {
     saved_profile: bool,
     picture: u64,
     video: u64,
+    sound: u64,
+    video_cache_low: Option<u64>,
     desktop: std::sync::Arc<std::sync::Mutex<desktop::Desktop>>,
     desktop_request: u64,
     processing: bool,
@@ -345,12 +329,15 @@ struct Browser {
     devices: devices::Queue,
     blocker: ublock::Blocker,
     downloads: downloads::Downloads,
+    download_protection: downloads::Protection,
     winrar: winrar::AutoExtract,
     private: Option<profile::PrivateTabs>,
     cleanup_jobs: Vec<std::thread::JoinHandle<()>>,
     popups: popups::Popups,
     extensions: extensions::Manager,
     extension_panel: Option<(String, WebView)>,
+    inspector: Option<inspector::Session>,
+    inspector_height: u32,
     init_error: String,
     warning: String,
     library: Library,
@@ -382,7 +369,8 @@ struct Browser {
     pending_protocol: Option<(u64, u64, String)>,
     protocol_serial: u64,
     prune_at: Option<Instant>,
-    trim_at: Option<Instant>,
+    resident_trim_at: Option<Instant>,
+    last_resident_trim: Option<Instant>,
 }
 
 fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
@@ -393,28 +381,11 @@ fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
 }
 
 const MEMORY_DELAY: Duration = Duration::from_secs(3);
-fn gc(p: &WebView) {
-    unsafe {
-        let _ = p.webview().CallDevToolsProtocolMethod(
-            windows::core::w!("HeapProfiler.collectGarbage"),
-            windows::core::w!("{}"),
-            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| {
-                Ok(())
-            })),
-        );
-    }
-}
-fn purge_memory(p: &WebView) {
-    unsafe {
-        let _ = p.webview().CallDevToolsProtocolMethod(
-            windows::core::w!("Memory.simulatePressureNotification"),
-            windows::core::w!(r#"{"level":"moderate"}"#),
-            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| {
-                Ok(())
-            })),
-        );
-    }
-}
+const WARM_RENDERER_LIFETIME: Duration = Duration::from_secs(8);
+const RESIDENT_SETTLE_TIME: Duration = Duration::from_secs(20);
+const RESIDENT_TRIM_COOLDOWN: Duration = Duration::from_secs(60);
+const VIDEO_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+const VIDEO_ACTIVITY_LIFETIME: Duration = Duration::from_secs(24);
 fn wake(p: &WebView) {
     let _ = p.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
     unsafe {
@@ -448,11 +419,20 @@ fn sleep_silent(p: &WebView) -> bool {
     if !silent(p) {
         return false;
     }
-    gc(p);
+    if is_suspended(p) {
+        return true;
+    }
     unsafe {
         let Ok(idle) = p.webview().cast::<ICoreWebView2_3>() else {
             return false;
         };
+        // Compact the inactive page once, just before suspending it. Eligible
+        // pages that are discarded directly never go through this path.
+        let _ = p.webview().CallDevToolsProtocolMethod(
+            windows::core::w!("HeapProfiler.collectGarbage"),
+            windows::core::w!("{}"),
+            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        );
         idle.TrySuspend(&webview2_com::TrySuspendCompletedHandler::create(Box::new(
             |_, _| Ok(()),
         )))
@@ -506,8 +486,13 @@ impl Browser {
         }
     }
     fn schedule_video_poll(&mut self) {
-        if !self.incognito && self.prefs.resume_video && self.video_poll_at.is_none() {
-            self.video_poll_at = Some(Instant::now() + Duration::from_secs(10));
+        let now = Instant::now();
+        if !self.incognito
+            && self.prefs.resume_video
+            && self.video_poll_at.is_none()
+            && self.tabs.iter().any(|tab| tab.should_sample_video(now))
+        {
+            self.video_poll_at = Some(now + VIDEO_SAMPLE_INTERVAL);
         }
     }
     pub fn capture_video_progress_tab(&self, index: usize) {
@@ -664,12 +649,20 @@ impl Browser {
             set_border_colour(HWND(window.hwnd() as _), colour);
         }
     }
-    fn extension_width(&self) -> i32 {
-        if self.extension_panel.is_none() {
-            return 0;
+    fn panel_placement(&self) -> Option<resize::PanelPlacement> {
+        if self.is_page_fullscreen() {
+            return None;
         }
-        ((410. * self.window.scale_factor()).round() as i32)
-            .min((self.window.inner_size().width / 2) as i32)
+        let (name, _) = self.extension_panel.as_ref()?;
+        let scale = self.window.scale_factor();
+        Some(if name == inspector::PANEL {
+            resize::PanelPlacement::Bottom {
+                preferred: (self.inspector_height as f64 * scale).round() as i32,
+                border: self.border_px(),
+            }
+        } else {
+            resize::PanelPlacement::Right(((410. * scale).round() as i32).min((self.window.inner_size().width / 2) as i32))
+        })
     }
     fn toggle_extension(&mut self, id: &str) -> Result<()> {
         if self
@@ -677,7 +670,7 @@ impl Browser {
             .as_ref()
             .is_some_and(|(open, _)| open == id)
         {
-            self.extension_panel = None;
+            self.clear_extension_panel();
             self.layout();
             return Ok(());
         }
@@ -690,6 +683,7 @@ impl Browser {
             .ok_or("This extension does not provide a panel.")?;
         let view = extensions::panel(&self.window, self.blocker.anchor(), &url)
             .map_err(|e| format!("Installed, but the panel could not open. {e}"))?;
+        self.clear_extension_panel();
         self.extension_panel = Some((id.into(), view));
         self.panel.clear();
         self.layout();
@@ -702,9 +696,12 @@ impl Browser {
         let scale = self.window.scale_factor();
         let height = if self.prefs.compact {
             COMPACT_HEIGHT
+        } else if self.prefs.touch_density {
+            84.
         } else {
             HEADER_HEIGHT
         };
+        let height = height + if self.prefs.toolbar_title { 28. } else { 0. };
         let top = (height * scale).round() as i32;
         let side = if self.panel == "bookmarks" {
             (340. * scale).round() as i32
@@ -712,7 +709,15 @@ impl Browser {
             0
         };
         let b = self.border_px();
-        [b, top, side + b + self.extension_width(), b]
+        let (right, bottom) = match self.panel_placement() {
+            Some(resize::PanelPlacement::Right(width)) => (width, 0),
+            Some(resize::PanelPlacement::Bottom { preferred, .. }) => (
+                0,
+                resize::bottom_panel_height(self.window.inner_size().height as i32, top, b, preferred),
+            ),
+            None => (0, 0),
+        };
+        [b, top, side + b + right, b + bottom]
     }
     fn bounds(&self) -> Rect {
         let dim = self.window.inner_size();
@@ -828,7 +833,7 @@ impl Browser {
         let panel = self
             .extension_panel
             .as_ref()
-            .map(|(_, v)| (v, self.extension_width()));
+            .and_then(|(_, view)| self.panel_placement().map(|placement| (view, placement)));
         resize::track(
             self.hwnd(),
             &self.ui,
@@ -867,12 +872,6 @@ impl Browser {
             wry::MemoryUsageLevel::Normal
         };
         let _ = self.ui.set_memory_usage_level(level);
-        if low && self.tray.is_none() {
-            purge_memory(&self.ui);
-            if self.window.is_minimized() {
-                gc(&self.ui);
-            }
-        }
     }
     fn sync_ui_memory(&self) {
         let low = self.prefs.saver
@@ -896,11 +895,19 @@ impl Browser {
                 self.prepared = None;
                 self.prepare_at = None;
                 self.set_ui_low(true);
-                purge_memory(&self.ui);
-                gc(&self.ui);
+                self.resident_trim_at = None;
+                let now = Instant::now();
                 let popout_id = self.player.as_ref().map(|p| p.source);
                 for tab in &mut self.tabs {
+                    if tab.warm_until.take().is_some() {
+                        tab.page = None;
+                        tab.reduced = false;
+                    }
                     if popout_id == Some(tab.id) || tab.loading {
+                        continue;
+                    }
+                    if tab.video_active(now) {
+                        tab.sleep_at = tab.video_active_until;
                         continue;
                     }
                     if let Some(p) = &tab.page {
@@ -912,21 +919,20 @@ impl Browser {
                         } else if !tab.playing && silent(p) {
                             let _ = p.set_memory_usage_level(wry::MemoryUsageLevel::Low);
                             let _ = p.set_visible(false);
-                            purge_memory(p);
                             let _ = sleep_silent(p);
                             tab.reduced = true;
                         }
                     }
                 }
                 let _ = sleep_silent(self.blocker.anchor());
-                listening::trim_environment(&self.ui);
-                listening::trim_self();
+                self.trim_on_hide(now);
             }
         } else {
             if let Some(page) = self.page() {
                 let _ = page.set_visible(true);
             }
-            self.tabs[self.active].resume_foreground(self.prefs.saver);
+            self.tabs[self.active].resume_foreground();
+            self.update_video_cache(Instant::now());
             if !self.tabs[self.active].private && privacy::is_web(&self.tabs[self.active].url) {
                 self.schedule_video_poll();
             }
@@ -1015,15 +1021,13 @@ impl Browser {
             let _ = page.set_visible(!hide_music);
         }
         if let Some((_, view)) = &self.extension_panel {
-            let [_, top, right, bottom] = self.margins();
-            let bounds = rect(
-                dim.width.saturating_sub(right as u32),
-                top as u32,
-                self.extension_width().max(1) as u32,
-                dim.height.saturating_sub((top + bottom) as u32).max(1),
-            );
-            let _ = view.set_bounds(bounds);
-            let _ = view.set_visible(!self.is_page_fullscreen() && self.menu_holes.borrow().is_empty());
+            if let Some(placement) = self.panel_placement() {
+                let [x, y, w, h] = resize::panel_rect(dim.width as i32, dim.height as i32, self.margins(), placement);
+                let _ = view.set_bounds(rect(x as u32, y as u32, w as u32, h as u32));
+                let _ = view.set_visible(self.menu_holes.borrow().is_empty());
+            } else {
+                let _ = view.set_visible(false);
+            }
         }
         self.position_docked(&self.menu_holes.borrow());
         self.update_resize_track();
@@ -1054,11 +1058,12 @@ impl Browser {
         {
             self.exit_page_fullscreen(true);
         }
-        self.extension_panel = None;
+        self.clear_extension_panel();
         self.menu_region(&[]);
         if i >= self.tabs.len() {
             return;
         }
+        if i != self.active { self.bindings.recording.set(false); }
         let target_id = self.tabs[i].id;
         if let Some((probed_id, _)) = self.probe.take()
             && probed_id != target_id
@@ -1074,6 +1079,7 @@ impl Browser {
         }
         if self.active != i {
             self.capture_video_progress_tab(self.active);
+            self.schedule_resident_trim(Instant::now());
         }
         if self.active != i
             && let Some(p) = self.page()
@@ -1126,16 +1132,55 @@ impl Browser {
                 self.warning = format!("Could not reload this tab. {error}");
             }
         }
-        self.tabs[i].resume_foreground(self.prefs.saver);
-        if !self.tabs[i].private && privacy::is_web(&self.tabs[i].url) {
-            self.schedule_video_poll();
-        }
+        self.tabs[i].resume_foreground();
+        self.update_video_cache(Instant::now());
+        self.schedule_prewarm(Duration::from_millis(700));
         self.panel.clear();
         self.layout();
         if self.prefs.match_site && !self.tabs[i].loading {
             self.sample_colour();
         }
         self.focus();
+    }
+    // Reuse a single blank WebView while the user types. Never resolve or
+    // navigate a partial address. Do not create a second renderer under pressure.
+    fn prepare_for_input(&mut self) {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let tab = &self.tabs[self.active];
+        if !self.prefs.prepare_input || tab.private || !tab.url.is_empty()
+            || tab.page.is_some() || self.prepared.is_some() || self.tray.is_some()
+            || self.window.is_minimized() || self.tabs.iter().any(|t| t.warm_until.is_some())
+        {
+            return;
+        }
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_err()
+            || memory.dwMemoryLoad >= 85 || memory.ullAvailPhys < 768 * 1024 * 1024
+        {
+            return;
+        }
+        if let Ok(page) = self.create_page(tab.id, false) {
+            self.prepare_at = None;
+            let tab = &mut self.tabs[self.active];
+            tab.page = Some(page);
+            tab.warm_until = Some(Instant::now() + WARM_RENDERER_LIFETIME);
+        }
+    }
+    fn schedule_prewarm(&mut self, delay: Duration) {
+        let tab = &self.tabs[self.active];
+        if self.prefs.prewarm()
+            && self.tray.is_none()
+            && self.prepared.is_none()
+            && !tab.private
+            && (!self.prefs.saver || (tab.url.is_empty() && tab.page.is_none()))
+        {
+            self.prepare_at = Some(Instant::now() + delay);
+        } else {
+            self.prepare_at = None;
+        }
     }
     fn new_tab(&mut self, private: bool) -> Tab {
         if !private {
@@ -1193,39 +1238,66 @@ impl Browser {
         }
         changed
     }
-    fn trim_memory(&mut self) {
-        if !self.prefs.saver || self.tray.is_some() || self.window.is_minimized() {
+    fn can_trim_profile(&self) -> bool {
+        // A saved profile may share processes with another Naut window.
+        !self.saved_profile || self.path.parent().is_some_and(|dir| {
+            instance::is_only_receiver(self.hwnd(), dir)
+        })
+    }
+    fn trim_on_hide(&mut self, now: Instant) {
+        // Allow background controllers to suspend before checking renderer ownership.
+        self.resident_trim_at = Some(now + Duration::from_secs(4));
+    }
+    fn update_video_cache(&mut self, now: Instant) {
+        let tab = &self.tabs[self.active];
+        // Web messaging is disabled for untrusted pages. Use WebView2's native
+        // audio state as well, even when the page cannot send a video hint.
+        let target = (self.prefs.saver
+            && self.tray.is_none() && !self.window.is_minimized()
+            && if tab.music_site() { self.prefs.music_memory && tab.playing }
+               else { self.prefs.video_low_memory && (tab.video_active(now) || tab.playing) }).then_some(tab.id);
+        if self.video_cache_low == target { return; }
+        if let Some(page) = &tab.page {
+            if target.is_some() {
+                let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
+            } else if self.video_cache_low == Some(tab.id) && !tab.reduced {
+                let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
+            }
+        }
+        self.video_cache_low = target;
+    }
+    fn schedule_resident_trim(&mut self, now: Instant) {
+        if self.prefs.saver && self.tray.is_none() && !self.window.is_minimized() {
+            let settled = now + RESIDENT_SETTLE_TIME;
+            self.resident_trim_at = Some(self.last_resident_trim.map_or(settled, |last| {
+                settled.max(last + RESIDENT_TRIM_COOLDOWN)
+            }));
+        }
+    }
+    fn can_reclaim_memory(&self) -> bool {
+        self.prefs.saver && self.can_trim_profile()
+            && self.extension_panel.is_none() && self.menu_holes.borrow().is_empty()
+            && self.panel.is_empty() && !self.processing
+            && !self.tabs.iter().any(|tab| tab.loading)
+            && !self.downloads.busy()
+            && !self.private.as_ref().is_some_and(|private| private.downloads.busy())
+    }
+    fn release_idle_resident_memory(&mut self, now: Instant) {
+        if self.resident_trim_at.is_none_or(|deadline| deadline > now) {
             return;
         }
-        let active = &self.tabs[self.active];
-        if !active.loading
-            && let Some(page) = self.page()
-        {
-            purge_memory(page);
+        self.resident_trim_at = None;
+        if self.can_reclaim_memory() {
+            // Active browser, GPU and playback pages refault immediately after
+            // a working-set trim. Only reclaim exclusively suspended renderers.
+            self.trim_suspended_renderers(now);
+            self.last_resident_trim = Some(now);
         }
-        if self.page().is_some()
-            && !active.is_settings()
-            && self.panel.is_empty()
-            && self.menu_holes.borrow().is_empty()
-        {
-            purge_memory(&self.ui);
-        }
-        if !active.is_settings() {
-            let _ = sleep_silent(self.blocker.anchor());
-        }
-        listening::trim_self();
     }
     fn check_background(&mut self) -> ControlFlow {
         let now = Instant::now();
         self.popups.expire(now);
         self.check_listening(now);
-        if self.trim_at.is_some_and(|t| t <= now) {
-            self.trim_memory();
-            self.trim_at = self
-                .prefs
-                .saver
-                .then(|| now + Duration::from_secs(60));
-        }
         if self.prune_at.is_some_and(|t| t <= now) {
             if self.prune_expired_lists(true) {
                 self.render();
@@ -1258,22 +1330,13 @@ impl Browser {
                 let mut any_live = false;
                 for i in 0..self.tabs.len() {
                     let tab = &self.tabs[i];
-                    if tab.private || tab.loading || !privacy::is_web(&tab.url) {
-                        continue;
-                    }
-                    let Some(page) = &tab.page else {
-                        continue;
-                    };
-                    if is_suspended(page) {
-                        continue;
-                    }
-                    if (!hidden && i == self.active) || tab.playing || tab.has_media {
+                    if tab.should_sample_video(now) {
                         any_live = true;
                         self.capture_video_progress_tab(i);
                     }
                 }
                 if any_live {
-                    self.video_poll_at = Some(now + Duration::from_secs(10));
+                    self.video_poll_at = Some(now + VIDEO_SAMPLE_INTERVAL);
                 }
             }
         }
@@ -1303,6 +1366,7 @@ impl Browser {
                             let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
                             let _ = sleep_silent(&page);
                             self.tabs[active].reduced = true;
+                            self.tabs[active].warm_until = Some(now + WARM_RENDERER_LIFETIME);
                         }
                         self.tabs[active].page = Some(page);
                     }
@@ -1316,10 +1380,19 @@ impl Browser {
             }
         }
         let active_id = self.tabs[self.active].id;
-        // Count allocated pages, not empty, already discarded or settings tabs.
-        let live = self.tabs.iter().filter(|t| t.page.is_some()).count();
+        let minimized = self.window.is_minimized();
         for tab in &mut self.tabs {
-            if (!hidden && tab.id == active_id)
+            if tab.warm_until.is_some_and(|until| until <= now) {
+                tab.warm_until = None;
+                tab.page = None;
+                tab.sleep_at = None;
+                tab.reduced = false;
+            }
+        }
+        // Count allocated site pages, excluding spare renderers and discarded tabs.
+        let live = self.tabs.iter().filter(|t| t.page.is_some() && !t.url.is_empty()).count();
+        for tab in &mut self.tabs {
+            if (!hidden && !minimized && tab.id == active_id)
                 || self.player.as_ref().is_some_and(|p| p.source == tab.id)
                 || self.probe.is_some_and(|(id, _)| id == tab.id)
             {
@@ -1329,16 +1402,20 @@ impl Browser {
             if let Some(deadline) = tab.sleep_at
                 && deadline <= now
             {
+                let video_until = tab.video_active_until.filter(|&until| until > now);
                 tab.sleep_at = tab.page.as_ref().and_then(|p| {
-                    if tab.playing || !silent(p) {
+                    if video_until.is_some() {
+                        video_until
+                    } else if tab.playing || !silent(p) {
                         // Audio state changes, rather than a polling timer, restart idle checks.
                         let _ = p.set_memory_usage_level(wry::MemoryUsageLevel::Low);
                         tab.reduced = true;
                         None
                     } else if !tab.reduced {
+                        if minimized {
+                            let _ = p.set_visible(false);
+                        }
                         let _ = p.set_memory_usage_level(wry::MemoryUsageLevel::Low);
-                        purge_memory(p);
-                        gc(p);
                         tab.reduced = true;
                         // Loading may finish before the probe. Recheck eligibility at that time.
                         let early = !hidden && self.prefs.saver && self.prefs.unload_idle
@@ -1350,7 +1427,7 @@ impl Browser {
                         };
                         tab.suspend_after=(delay<10).then(||now+Duration::from_secs(10));
                         Some(now+Duration::from_secs(delay))
-                    } else if (hidden || self.prefs.saver)
+                    } else if (hidden || self.prefs.saver && tab.id != active_id)
                         && self.prefs.unload_idle
                         && tab.direct_navigation
                         && !tab.loading
@@ -1375,24 +1452,35 @@ impl Browser {
                         Some(token)
                     } else if !hidden && tab.suspend_after.is_some_and(|d| d>now) {
                         tab.suspend_after.take()
-                    } else if hidden && tab.has_media || !tab.loading && { purge_memory(p); sleep_silent(p) } {
+                    } else if hidden && tab.has_media {
                         None
                     } else {
-                        Some(now + Duration::from_secs(60))
+                        if minimized && !tab.loading {
+                            let _ = p.set_visible(false);
+                        }
+                        if !tab.loading && sleep_silent(p) {
+                            None
+                        } else {
+                            Some(now + Duration::from_secs(60))
+                        }
                     }
                 });
             }
         }
+        self.release_idle_resident_memory(now);
+        self.update_video_cache(now);
+        let video_hint = self.video_cache_low.and(self.tabs[self.active].video_active_until).filter(|t| *t > now);
         let snap_tick = self.step_dock_snap();
         self.tabs
             .iter()
-            .filter_map(|t| t.sleep_at)
+            .flat_map(|t| [t.sleep_at, t.warm_until].into_iter().flatten())
             .chain(self.popups.deadline())
             .chain(self.prepare_at)
             .chain(self.listening.deadline())
             .chain(self.park_at)
             .chain(self.prune_at)
-            .chain(self.trim_at)
+            .chain(self.resident_trim_at)
+            .chain(video_hint)
             .chain(self.site_volume.deadline)
             .chain(self.video_progress.deadline)
             .chain(self.video_poll_at)
@@ -1475,19 +1563,38 @@ impl Browser {
         let denied_count = (!private && !self.incognito).then(|| self.counts.denied.clone());
         let nav = self.policy.clone();
         let denied = self.proxy.clone();
+        let media = self.proxy.clone();
+        let last_video_hint = std::cell::Cell::new(None::<Instant>);
+        let previews = if self.prefs.saver && self.prefs.save_previews {
+            include_str!("previews.js")
+        } else {
+            ""
+        };
         let view = WebViewBuilder::new()
             .with_environment(env)
             .with_profile_name("Sites")
             .with_bounds(self.bounds())
             .with_visible(false)
             .with_focused(false)
-            .with_devtools(self.prefs.devtools)
+            .with_devtools(false)
             .with_general_autofill_enabled(false)
-            .with_initialization_script(concat!(
+            .with_initialization_script(&[
                 include_str!("idle_tab.js"),
                 "\n",
-                include_str!("video_progress.js")
-            ))
+                include_str!("video_progress.js"),
+                previews,
+            ].concat())
+            .with_ipc_handler(move |request| {
+                // Site views can send a rate-limited playback hint only. They do not have
+                // access to the controls view's commands or to the video progress store.
+                if request.body() == "naut-video-active" {
+                    let now = Instant::now();
+                    if last_video_hint.get().is_none_or(|last| now - last >= Duration::from_secs(4)) {
+                        last_video_hint.set(Some(now));
+                        let _ = media.send_event(Msg::VideoActivity(id));
+                    }
+                }
+            })
             .with_navigation_handler(move |url| {
                 if private && nav.is_allowed_extension(&url) {
                     return false;
@@ -1519,6 +1626,7 @@ impl Browser {
             pending.push(id, request, &proxy);
         })?;
         privacy::configure(&view, self.prefs.signals)?;
+        downloads::enable_reputation_checks(&view);
         if !private && !self.incognito {
             let _ = self.counts.observe(&view);
         }
@@ -1526,7 +1634,7 @@ impl Browser {
             privacy::dark(&view, true)?
         }
         view.zoom(self.prefs.zoom as f64 / 100.)?;
-        shortcuts(&view, self.proxy.clone(), id)?;
+        shortcuts(&view, self.proxy.clone(), id, self.bindings.clone())?;
         self.popups
             .observe(&view, id, self.proxy.clone(), self.gate.clone())?;
         let idm = (!private && !self.incognito).then(|| self.extensions.idm.handoff());
@@ -1538,6 +1646,7 @@ impl Browser {
             private,
             idm,
             winrar,
+            self.download_protection.clone(),
         )?;
         self.install_link_menu(&view)?;
         if !private {
@@ -1675,6 +1784,7 @@ impl Browser {
 
         let colour = self.cached_colour(&url);
         let tab = &mut self.tabs[index];
+        tab.warm_until = None;
         if foreground {
             tab.reduced = false;
         }
@@ -1686,6 +1796,7 @@ impl Browser {
             tab.restore_scroll = None;
             tab.playing = false;
             tab.has_media = false;
+            tab.video_active_until = None;
         }
         tab.unloaded = false;
         tab.direct_navigation = true;
@@ -1870,6 +1981,10 @@ impl Browser {
                     && let Some(page) = &tab.page
                     && silent(page)
                 {
+                    if tab.video_active(Instant::now()) {
+                        tab.sleep_at = tab.video_active_until;
+                        return Ok(false);
+                    }
                     if self.tray.is_none()
                         && scroll.is_none()
                         && tab.suspend_after.is_some_and(|d| d > Instant::now())
@@ -1907,6 +2022,12 @@ impl Browser {
                     self.exit_page_fullscreen(false);
                 }
             }
+            Msg::InspectorAction(token, action, value) => self.inspector_action(token, &action, value)?,
+            Msg::InspectorReport(token, kind, value) => self.inspector_report(token, kind, value),
+            Msg::InspectorNetwork(token) => self.flush_inspector(token),
+            Msg::DownloadBlocked => {
+                self.warning = "Download blocked. This file type could run software or scripts.".into();
+            }
             Msg::DownloadUpdated => {
                 if let Some(list) = self.downloads_for(self.tabs[self.active].private) {
                     let _ = list.update(&self.ui, "");
@@ -1925,14 +2046,6 @@ impl Browser {
                         if !tab.private {
                             poll = true;
                         }
-                        if self.prefs.saver
-                            && tab.music_site()
-                            && let Some(page) = &tab.page
-                        {
-                            // This is only a cache hint. Do not mark a foreground
-                            // page as sleeping or shorten its normal idle deadline.
-                            let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
-                        }
                     } else if tab.page.is_none() {
                         tab.has_media = false;
                     } else {
@@ -1945,11 +2058,19 @@ impl Browser {
                         }
                     }
                 }
+                self.update_video_cache(Instant::now());
                 if poll {
                     self.schedule_video_poll();
                 }
                 if let Some(idx) = capture_idx {
                     self.capture_video_progress_tab(idx);
+                }
+            }
+            Msg::VideoActivity(id) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && t.page.is_some()) {
+                    tab.video_active_until = Some(Instant::now() + VIDEO_ACTIVITY_LIFETIME);
+                    self.update_video_cache(Instant::now());
+                    self.schedule_video_poll();
                 }
             }
             Msg::VideoProgress(url, time, duration, ended) => {
@@ -2018,8 +2139,8 @@ impl Browser {
                     if !self.tabs[self.active].loading {
                         self.sample_colour();
                     }
-                    if self.tray.is_none() && self.prefs.prewarm() && self.prepared.is_none() {
-                        self.prepare_at = Some(Instant::now() + Duration::from_millis(250));
+                    if !self.prefs.saver {
+                        self.schedule_prewarm(Duration::from_millis(250));
                     }
                 }
             }
@@ -2323,7 +2444,9 @@ impl Browser {
                         }
                         dashboard::inspect(self.blocker.anchor(), self.proxy.clone(), id, origin);
                     }
-                    "exit" => return self.close_window(),
+                    "exit" => unsafe {
+                        PostMessageW(Some(self.hwnd()), WM_CLOSE, Default::default(), Default::default())?;
+                    },
                     "quit" => return Ok(true),
                     "min" => self.window.set_minimized(true),
                     "max" => self.window.set_maximized(!self.window.is_maximized()),
@@ -2373,6 +2496,27 @@ impl Browser {
                         self.video = 0;
                         if self.prefs.wallpaper == "Video" {
                             self.prefs.wallpaper = Settings::default().wallpaper;
+                            self.save_settings()?;
+                        }
+                    }
+                    "chooseSound" if self.tabs[current].is_settings() => {
+                        if let Some(source) = rfd::FileDialog::new().set_parent(&self.window)
+                            .set_title("Choose a short interface sound")
+                            .add_filter("PCM WAV audio", &["wav"])
+                            .pick_file()
+                        {
+                            ui_sound::install(&source, &self.path.with_file_name(ui_sound::FILE))?;
+                            self.sound = self.sound.saturating_add(1).max(1);
+                            self.prefs.tone = "Custom".into();
+                            self.save_settings()?;
+                        }
+                    }
+                    "removeSound" if self.tabs[current].is_settings() => {
+                        let file = self.path.with_file_name(ui_sound::FILE);
+                        if file.try_exists()? { fs::remove_file(file)?; }
+                        self.sound = 0;
+                        if self.prefs.tone == "Custom" {
+                            self.prefs.tone = Settings::default().tone;
                             self.save_settings()?;
                         }
                     }
@@ -2596,7 +2740,8 @@ impl Browser {
                                     "idm"
                                         if !self.tabs[current].private
                                             && !self.incognito
-                                            && self.extensions.idm.available() =>
+                                            && self.extensions.idm.available()
+                                            && !self.prefs.protect_downloads =>
                                     {
                                         next.idm = !self.extensions.idm.enabled()
                                     }
@@ -2626,12 +2771,12 @@ impl Browser {
                         }
                         if !self.incognito
                             && self.extensions.idm.available()
-                            && self.prefs.idm != prefs.idm
+                            && self.prefs.use_idm() != prefs.use_idm()
                         {
                             self.extensions.idm.set(
                                 self.blocker.anchor(),
                                 self.path.parent().unwrap(),
-                                prefs.idm,
+                                prefs.use_idm(),
                             )?;
                             self.policy.set_extensions(self.extensions.runtime_ids());
                         }
@@ -2640,7 +2785,7 @@ impl Browser {
                         }
                         if !self.incognito {
                             self.winrar
-                                .apply(prefs.winrar_extract, prefs.winrar_delete);
+                                .apply(prefs.auto_extract(), prefs.winrar_delete);
                         }
                         if self.prefs.ublock != prefs.ublock
                             || (op == "reset" && !self.blocker.enabled())
@@ -2700,20 +2845,25 @@ impl Browser {
                         if !prefs.prewarm()
                             || prefs.zoom != self.prefs.zoom
                             || prefs.signals != self.prefs.signals
+                            || prefs.save_previews != self.prefs.save_previews
+                            || prefs.prepare_input != self.prefs.prepare_input
+                            || prefs.saver != self.prefs.saver
                         {
+                            self.prepare_at = None;
                             self.prepared = None;
                             for t in &mut self.tabs {
                                 if t.url.is_empty() {
                                     t.page = None;
+                                    t.warm_until = None;
+                                    t.reduced = false;
                                 }
                             }
                         }
-                        self.prepare_at = prefs
-                            .prewarm()
-                            .then(|| Instant::now() + Duration::from_millis(800));
                         self.policy.apply(&prefs);
                         let tint = prefs.match_site != self.prefs.match_site;
                         let resized = prefs.compact != self.prefs.compact
+                            || prefs.touch_density != self.prefs.touch_density
+                            || prefs.toolbar_title != self.prefs.toolbar_title
                             || prefs.stream_border != self.prefs.stream_border
                             || prefs.stream_border_mode != self.prefs.stream_border_mode
                             || prefs.stream_border_width != self.prefs.stream_border_width;
@@ -2725,16 +2875,8 @@ impl Browser {
                         if was_recovery != now_recovery && !self.incognito {
                             self.recovery.configure(now_recovery)?;
                         }
-                        if self.prefs.devtools != prefs.devtools {
-                            for tab in self.tabs.iter().chain(&self.prepared) {
-                                if let Some(view) = &tab.page {
-                                    unsafe {
-                                        if let Ok(settings) = view.webview().Settings() {
-                                            let _ = settings.SetAreDevToolsEnabled(prefs.devtools);
-                                        }
-                                    }
-                                }
-                            }
+                        if !prefs.devtools && self.prefs.devtools {
+                            self.close_inspector();
                         }
                         if self.prefs.dark_sites != prefs.dark_sites {
                             for tab in &self.tabs {
@@ -2766,14 +2908,20 @@ impl Browser {
                             || (prefs.auto_clear_history_days > 0
                                 && prefs.auto_clear_history_days
                                     != self.prefs.auto_clear_history_days);
+                        let saver_changed = self.prefs.saver != prefs.saver;
+                        self.download_protection.set(prefs.protect_downloads);
+                        self.bindings.apply(&prefs.key_bindings);
                         self.prefs = prefs;
+                        self.update_video_cache(Instant::now());
+                        self.schedule_prewarm(Duration::from_millis(800));
                         self.prune_at = (self.prefs.auto_clear_downloads_days > 0
                             || self.prefs.auto_clear_history_days > 0)
                             .then(|| Instant::now() + Duration::from_secs(900));
-                        self.trim_at = self
-                            .prefs
-                            .saver
-                            .then(|| Instant::now() + Duration::from_secs(12));
+                        if saver_changed {
+                            let now = Instant::now();
+                            self.resident_trim_at = None;
+                            self.schedule_resident_trim(now);
+                        }
                         if self.prefs.resume_video && !self.incognito {
                             self.schedule_video_poll();
                         } else {
@@ -2911,13 +3059,7 @@ impl Browser {
                             self.layout();
                         }
                     }
-                    "devtools" if self.prefs.devtools => {
-                        if let Some(p) = self.page() {
-                            unsafe {
-                                let _ = p.webview().OpenDevToolsWindow();
-                            }
-                        }
-                    }
+                    "devtools" if self.prefs.devtools => self.toggle_inspector()?,
                     "lockPlayer" => self.toggle_player_lock(),
                     "extInstall" if self.tabs[current].is_settings() => {
                         let dialog = rfd::FileDialog::new().set_parent(&self.window);
@@ -2943,10 +3085,13 @@ impl Browser {
                             ))?;
                         }
                     }
+                    "bindCapture" if self.tabs[current].is_settings() || arg == "0" => {
+                        self.bindings.recording.set(arg == "1");
+                    }
                     "settingsSection"
                         if matches!(
                             arg.as_str(),
-                            "puzzle" | "palette" | "shield" | "globe" | "download"
+                            "puzzle" | "palette" | "shield" | "globe" | "download" | "sound" | "menu" | "toolbar"
                         ) =>
                     {
                         self.open_settings();
@@ -2965,7 +3110,7 @@ impl Browser {
                                 .as_ref()
                                 .is_some_and(|(open, _)| open == &id)
                         {
-                            self.extension_panel = None;
+                            self.clear_extension_panel();
                             self.layout();
                         }
                         self.extensions
@@ -2978,7 +3123,7 @@ impl Browser {
                             .as_ref()
                             .is_some_and(|(open, _)| open == &arg)
                         {
-                            self.extension_panel = None;
+                            self.clear_extension_panel();
                             self.layout();
                         }
                         self.extensions.remove(&arg)?;
@@ -3199,7 +3344,7 @@ impl Browser {
                         }
                         self.muted = mute;
                     }
-                    "idmDownload" if !self.incognito && self.policy.allows(&arg) => {
+                    "idmDownload" if !self.incognito && self.prefs.use_idm() && self.policy.allows(&arg) => {
                         self.extensions.idm.download(&arg)?;
                     }
                     "downloads" => {
@@ -3252,7 +3397,7 @@ impl Browser {
                         }
                     }
                     "bookmarks" | "dismiss" => {
-                        self.extension_panel = None;
+                        self.clear_extension_panel();
                         self.panel = if op == "dismiss" || self.panel == op {
                             String::new()
                         } else {
@@ -3312,6 +3457,9 @@ impl Browser {
                     }
                     "suggest" => {
                         let (seq, id, q): (u64, String, String) = serde_json::from_str(&arg)?;
+                        if !q.is_empty() {
+                            self.prepare_for_input();
+                        }
                         if !self.incognito && !self.tabs[current].private {
                             let rows = self.recent.suggestions(&q, &self.library.marks);
                             self.ui.evaluate_script(&format!(
@@ -3399,6 +3547,7 @@ impl Browser {
                 }
                 let mut sample = false;
                 let mut resume_spa = false;
+                let mut settled = false;
                 let foreground = self.tabs[self.active].id == id && self.tray.is_none();
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     if tab.unloaded {
@@ -3409,6 +3558,9 @@ impl Browser {
                         self.recent.title_changed(tab);
                     } else {
                         if let Msg::Loading(_, value) = msg {
+                            if value {
+                                tab.video_active_until = None;
+                            }
                             if value && !tab.loading {
                                 tab.direct_navigation = false;
                                 tab.restore_scroll = None;
@@ -3426,6 +3578,7 @@ impl Browser {
                             }
                             if !value
                                 && self.tray.is_none()
+                                && !self.prefs.saver
                                 && self.prefs.prewarm()
                                 && self.prepared.is_none()
                                 && !tab.url.is_empty()
@@ -3436,7 +3589,7 @@ impl Browser {
                                 tab.sleep_at = Some(Instant::now() + Duration::from_secs(2));
                             }
                             if !value && foreground && self.prefs.saver && !tab.url.is_empty() {
-                                self.trim_at = Some(Instant::now() + Duration::from_secs(12));
+                                settled = true;
                             }
                             sample = !value;
                             // Install before the first interaction, then refresh on load completion.
@@ -3465,6 +3618,7 @@ impl Browser {
                                     tab.direct_navigation = false;
                                 }
                                 tab.has_media = tab.playing;
+                                tab.warm_until = None;
                                 tab.url = url;
                                 sample = !tab.loading;
                                 if matches!(msg, Msg::Changed(_, true)) && !tab.private {
@@ -3482,6 +3636,12 @@ impl Browser {
                 {
                     self.maybe_resume_video(idx);
                     self.schedule_video_poll();
+                }
+                if self.tabs[self.active].id == id && matches!(msg, Msg::Loading(_, false)) {
+                    self.refresh_inspector_document();
+                }
+                if settled {
+                    self.schedule_resident_trim(Instant::now());
                 }
                 if sample && self.tabs[self.active].id == id {
                     self.sample_colour();
@@ -3551,22 +3711,25 @@ fn frame_style(hwnd: HWND) {
 }
 fn browser_arguments(prefs: &Settings) -> String {
     let mut disabled = String::from(
-        "msWebOOUI,msPdfOOUI,msEdgeMouseGestureDefaultEnabled,msEdgeShoppingAssistant,msEdgeSidebarV2,msEdgeCollections,msEdgeWorkspaces,msEdgeDiscover,msEdgeSplitScreen,msEdgeSmartScreen,msEdgeDrop,msEdgeHubApps,msEdgeMiniMenu,msEdgeWebSelect,msEdgeImageEditor,msEdgeVisualSearch,msEdgeCopilot,msEdgePerformanceDetector,msEdgeReadingView,AutofillServerCommunication,InterestFeedContentSuggestions,LiveCaption,Spellcheck,ReadingList,SidePanel,GlobalMediaControls,TabSearch,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,Translate",
+        "msWebOOUI,msPdfOOUI,msEdgeMouseGestureDefaultEnabled,msEdgeShoppingAssistant,msEdgeSidebarV2,msEdgeCollections,msEdgeWorkspaces,msEdgeDiscover,msEdgeSplitScreen,msEdgeDrop,msEdgeHubApps,msEdgeMiniMenu,msEdgeWebSelect,msEdgeImageEditor,msEdgeVisualSearch,msEdgeCopilot,msEdgePerformanceDetector,msEdgeReadingView,AutofillServerCommunication,InterestFeedContentSuggestions,LiveCaption,Spellcheck,ReadingList,SidePanel,GlobalMediaControls,TabSearch,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,Translate",
     );
     let mut enabled = String::from(
         "ParallelDownloading,QuickIntensiveWakeUpThrottlingAfterLoading,UseDnsHttpsSvcbAlpn,PreconnectToSearch,PartitionAllocMemoryReclaimer",
     );
     if prefs.saver {
         // BFCache keeps multiple full previous DOMs and GPU tile textures resident in RAM.
-        disabled.push_str(",BackForwardCache");
+        disabled.push_str(",BackForwardCache,SpareRendererForSitePerProcess");
     } else {
         enabled.push_str(",BackForwardCache");
     }
     let mut browser_args = format!(
-        "--disable-features={disabled} --enable-features={enabled} --disable-domain-reliability --disable-breakpad --disable-crash-reporter --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-client-side-phishing-detection --disable-speech-api"
+        "--disable-features={disabled} --enable-features={enabled} --disable-domain-reliability --disable-breakpad --disable-crash-reporter --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-speech-api"
     );
     if prefs.saver {
-        browser_args.push_str(" --process-per-site --renderer-process-limit=4");
+        browser_args.push_str(" --process-per-site --renderer-process-limit=4 --js-flags=--heap-growing-percent=30 --gpu-program-cache-size-kb=4096");
+        if prefs.video_low_memory {
+            browser_args.push_str(" --mse-video-buffer-size=64 --mse-audio-buffer-size=8");
+        }
     }
     if prefs.cloudflare_dns {
         browser_args.push_str(
@@ -3682,6 +3845,8 @@ fn run() -> Result<()> {
     }
     let picture_path = data.join(wallpaper::NAME);
     let picture = u64::from(picture_path.is_file());
+    let sound = u64::from(data.join(ui_sound::FILE).is_file());
+    if sound == 0 && prefs.tone == "Custom" { prefs.tone = Settings::default().tone; }
     if picture == 0 && prefs.wallpaper == "Picture" {
         prefs.wallpaper = Settings::default().wallpaper;
     }
@@ -3693,7 +3858,8 @@ fn run() -> Result<()> {
             .is_file())
     .then(|| {
         let dir = session.path().join("extension");
-        std::thread::spawn(move || ublock::unpack(&dir))
+        let temporary = !prefs.remember_sites;
+        std::thread::spawn(move || ublock::unpack(&dir, temporary))
     });
     let mut events = EventLoopBuilder::<Msg>::with_user_event().build();
     let proxy = events.create_proxy();
@@ -3760,7 +3926,8 @@ fn run() -> Result<()> {
             .cast::<ICoreWebView2Controller4>()?
             .SetAllowExternalDrop(false)?;
     }
-    shortcuts(&ui, proxy.clone(), 0)?;
+    let bindings = bindings::Bindings::new(prefs.key_bindings.clone());
+    shortcuts(&ui, proxy.clone(), 0, bindings.clone())?;
     let anchor = WebViewBuilder::new()
         .with_environment(ui.environment())
         .with_profile_name("Sites")
@@ -3769,6 +3936,7 @@ fn run() -> Result<()> {
         .with_bounds(rect(0, 0, 1, 1))
         .build_as_child(&window)?;
     privacy::tracking(&anchor, prefs.strict)?;
+    downloads::enable_reputation_checks(&anchor);
     if let Some(job) = prepare {
         job.join()
             .map_err(|_| "Could not unpack uBlock Origin.")??;
@@ -3787,7 +3955,7 @@ fn run() -> Result<()> {
     if !incognito
         && let Err(e) = extensions
             .idm
-            .start(blocker.anchor(), &data, prefs.idm, prefs.idm_min_mb)
+            .start(blocker.anchor(), &data, prefs.use_idm(), prefs.idm_min_mb)
     {
         init_error = format!("IDM integration unavailable. {e}");
         prefs.idm = false;
@@ -3796,7 +3964,6 @@ fn run() -> Result<()> {
     let _ = blocker
         .anchor()
         .set_memory_usage_level(wry::MemoryUsageLevel::Low);
-    purge_memory(blocker.anchor());
     let _ = sleep_silent(blocker.anchor());
     let policy = privacy::Policy::default();
     policy.apply(&prefs);
@@ -3818,7 +3985,8 @@ fn run() -> Result<()> {
         prefs.recover_tabs = false;
         prefs.startup_restore = false;
     }
-    let winrar = winrar::AutoExtract::detect(!incognito && prefs.winrar_extract, prefs.winrar_delete);
+    let winrar = winrar::AutoExtract::detect(!incognito && prefs.auto_extract(), prefs.winrar_delete);
+    let download_protection = downloads::Protection::new(prefs.protect_downloads);
     if !incognito
         && (prefs.auto_clear_downloads_days > 0 || prefs.auto_clear_history_days > 0)
     {
@@ -3830,14 +3998,12 @@ fn run() -> Result<()> {
     }
     let prune_at = (prefs.auto_clear_downloads_days > 0 || prefs.auto_clear_history_days > 0)
         .then(|| Instant::now() + Duration::from_secs(900));
-    let trim_at = prefs
-        .saver
-        .then(|| Instant::now() + Duration::from_secs(12));
     let mut app = Browser {
         recovery,
         counts: Default::default(),
         min_probe: None,
         tabs: vec![first_tab],
+        bindings,
         closed: Vec::new(),
         prepared: None,
         prepare_at: None,
@@ -3862,6 +4028,8 @@ fn run() -> Result<()> {
         saved_profile: prefs.remember_sites,
         picture,
         video,
+        sound,
+        video_cache_low: None,
         desktop,
         desktop_request: 0,
         processing: false,
@@ -3870,12 +4038,15 @@ fn run() -> Result<()> {
         prefs,
         blocker,
         downloads: Default::default(),
+        download_protection,
         winrar,
         private: None,
         cleanup_jobs: Vec::new(),
         popups: Default::default(),
         extensions,
         extension_panel: None,
+        inspector: None,
+        inspector_height: 320,
         policy,
         devices: Default::default(),
         init_error,
@@ -3909,21 +4080,20 @@ fn run() -> Result<()> {
         pending_protocol: None,
         protocol_serial: 0,
         prune_at,
-        trim_at,
+        resident_trim_at: None,
+        last_resident_trim: None,
     };
     resize::install(hwnd, Some(app.proxy.clone()));
     app.sync_border();
     app.layout();
     app.window.set_visible(true);
-    app.prepare_at = app
-        .prefs
-        .prewarm()
-        .then(|| Instant::now() + Duration::from_millis(700));
+    app.schedule_prewarm(Duration::from_millis(700));
     let mut was_maximised = app.window.is_maximized();
     let mut was_minimised = app.window.is_minimized();
     let mut wallpaper_monitor = app.window.current_monitor();
     let mut dirty = false;
     let mut activity_dirty = false;
+    let mut background_dirty = true;
     let mut park = false;
     let mut next_wake = ControlFlow::Wait;
     events.run_return(|event, target, flow| {
@@ -3936,6 +4106,10 @@ fn run() -> Result<()> {
             dirty=true;
         }
         *flow=next_wake;
+        background_dirty |= matches!(&event,
+            Event::UserEvent(_) | Event::WindowEvent {
+                event: WindowEvent::CloseRequested | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }, ..
+            });
         match event {
             Event::WindowEvent {
                 window_id, event, ..
@@ -3991,7 +4165,7 @@ fn run() -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                match app.close_window(){
+                match app.close_window(target){
                     Ok(true)=>*flow=ControlFlow::Exit,
                     Err(e)=>{app.warning=e.to_string();dirty=true;}
                     _=>{}
@@ -4029,7 +4203,7 @@ fn run() -> Result<()> {
                 ..
             } => app.render(),
             Event::UserEvent(msg) => {
-                let quiet=matches!(&msg,Msg::Desktop(..)|Msg::Privacy(..)|Msg::Icon(..)|Msg::Shortcut(..)|Msg::DownloadUpdated|Msg::ExternalProtocol(..)|Msg::VideoProgress(..)|Msg::PipProbe(_,_,false)) ||
+                let quiet=matches!(&msg,Msg::Desktop(..)|Msg::Privacy(..)|Msg::Icon(..)|Msg::Shortcut(..)|Msg::DownloadUpdated|Msg::InspectorAction(..)|Msg::InspectorReport(..)|Msg::InspectorNetwork(..)|Msg::ExternalProtocol(..)|Msg::VideoProgress(..)|Msg::VideoActivity(..)|Msg::PipProbe(_,_,false)) ||
                     matches!(&msg,Msg::Player(_,op) if matches!(op.as_str(),"drag-start"|"drag-move"|"drag-end"|"size-move"|"size-end") || op.starts_with("size-start:")) ||
                     matches!(&msg,Msg::Command(op,_) if matches!(op.as_str(),"suggest"|"editEntry"|"desktopScan"|"privacyReport"|"volume"|"popupBounds"|"downloadList"|"downloadStarted"|"protocolDecision"|"catalog"|"rows"|"historyRows"|"folderLinks"|"drag"|"resize") && app.warning.is_empty());
                 // A track title or audio change does not change the session URLs.
@@ -4048,12 +4222,17 @@ fn run() -> Result<()> {
                     dirty=false;
                     activity_dirty=false;
                 }
-                next_wake=app.check_background();
-                if app.can_park() && !matches!(*flow,ControlFlow::ExitWithCode(_)){
-                    park=true;
-                    *flow=ControlFlow::Exit;
-                }else{
-                    *flow=next_wake;
+                if !matches!(*flow, ControlFlow::ExitWithCode(_))
+                    && (background_dirty || matches!(next_wake, ControlFlow::WaitUntil(at) if at <= Instant::now()))
+                {
+                    background_dirty = false;
+                    next_wake = app.check_background();
+                    if app.can_park() {
+                        park = true;
+                        *flow = ControlFlow::Exit;
+                    } else {
+                        *flow = next_wake;
+                    }
                 }
             }
             _ => {}
@@ -4123,11 +4302,17 @@ mod perf_tests {
         assert!(saver_args.contains("UseDnsHttpsSvcbAlpn"));
         assert!(saver_args.contains("PartitionAllocMemoryReclaimer"));
         assert!(saver_args.contains("--renderer-process-limit=4"));
-        assert!(saver_args.contains("--disable-client-side-phishing-detection"));
+        assert!(saver_args.contains("--mse-video-buffer-size=64"));
+        s.video_low_memory=false;
+        assert!(!browser_arguments(&s).contains("--mse-"));
+        s.video_low_memory=true;
+        assert!(!saver_args.contains("--disable-client-side-phishing-detection"));
+        assert!(!saver_args.contains("msEdgeSmartScreen"));
         assert!(!saver_args.contains("--optimize-for-size"));
         assert!(!saver_args.contains("--num-raster-threads=2"));
         s.saver = false;
         let full_args = browser_arguments(&s);
+        assert!(!full_args.contains("--mse-") && !full_args.contains("heap-growing-percent"));
         assert!(full_args.contains("--enable-features=") && full_args.contains("BackForwardCache"));
     }
 }
@@ -4140,6 +4325,7 @@ fn ui_html() -> String {
         .replace("SETTINGS_URL", SETTINGS_URL)
         .replace("/*LOGO*/", include_str!("naut.svg").trim())
         .replace("/*APPEARANCE*/", include_str!("appearance.css"))
+        .replace("/*CUSTOMIZE_STYLE*/", include_str!("customize.css"))
         .replace("HEADER_HEIGHT", &HEADER_HEIGHT.to_string())
         .replace("COMPACT_HEIGHT", &COMPACT_HEIGHT.to_string())
         .replace("/*MENU*/", include_str!("bookmark_menu.js"))
@@ -4167,5 +4353,8 @@ fn ui_html() -> String {
         .replace("/*WALLPAPERS*/", include_str!("wallpapers.js"))
         .replace("/*OVERVIEW*/", include_str!("overview.js"))
         .replace("/*OVERVIEW_STYLE*/", include_str!("overview.css"))
+        .replace("/*TOOLBAR*/", include_str!("toolbar.js"))
+        .replace("/*KEY_EDITOR*/", include_str!("key_editor.js"))
+        .replace("[]/*KEY_DEFINITIONS*/", &serde_json::to_string(bindings::DEFINITIONS).expect("valid shortcut definitions"))
         .replace("/*PREFERENCES*/", include_str!("preferences.js"))
 }

@@ -15,6 +15,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     image::RgbImage::from_pixel(110, 60, image::Rgb([50, 140, 200])).save(&picture)?;
     let ui = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_incognito(true)
+        .with_initialization_script(r#"window.addEventListener('error', e => window.ipc?.postMessage(JSON.stringify(['bootError', String(e.message)])));"#)
         .with_bounds(rect(0, 0, 1379, 810))
         .with_ipc_handler(move |req| {
             if let Ok((op, arg)) = serde_json::from_str::<(String, String)>(req.body()) {
@@ -44,18 +45,49 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(all('#quickSettings [role=menuitemcheckbox]').length!==9||all('#quickSettings .quickLinks button').length!==4||!$('#quickSettings').textContent.includes('Memory saver'))throw Error('quick settings switches')
    quickOpen()
    if($('#quickSettings')||settingsBtn.getAttribute('aria-expanded')!=='false')throw Error('right click to close')
-   $('#quickEditor [data-quick-key=saver]').click()
+   $('#quickEditor [data-quick-item=saver]').click()
    settingsBtn.click()
    if(!$('#quickSettings'))throw Error('left click quick settings')
    settingsBtn.click()
    if($('#quickSettings'))throw Error('left click to close')
    update({...s,prefs:{...s.prefs,quick_hidden:['saver','history','palette']}})
    settingsBtn.click()
-   if($('#quickSettings [data-toggle=saver]')||$('#quickSettings .historyItem')||all('#quickSettings .quickLinks button').length!==3||$('#quickEditor [data-quick-key=saver]').getAttribute('aria-checked')!=='false'||!$('#quickSettings .allSettings'))throw Error('hidden quick settings')
+   if($('#quickSettings [data-toggle=saver]')||$('#quickSettings .historyItem')||all('#quickSettings .quickLinks button').length!==3||$('#quickPalette [data-quick-item=saver]')===null||!$('#quickSettings .allSettings'))throw Error('hidden quick settings')
    settingsBtn.click()
+   update({...s,prefs:{...s.prefs,quick_order:['sounds','ublock']}})
+   settingsBtn.click()
+   if($('#quickSettings [data-quick-display]').dataset.quickDisplay!=='sounds')throw Error('sorted quick settings')
+   closeMenu()
+   update(s)
+   if(!$('#toolBoost').hidden||!$('#toolMute').hidden||!$('#toolVolume').hidden)throw Error('optional toolbar tools visible by default')
+   showGroup(groups.findIndex(group=>group[1]==='palette'))
+   if(document.body.classList.contains('customizeTools'))throw Error('customization outside Settings')
+   update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   if(!document.body.classList.contains('customizeTools')||$('#toolbarPalette [data-tool=boost]').hidden||!$('#toolButtons [data-tool=downloads]').draggable)throw Error('Appearance toolbar palette')
+   const dragTool=(item,target)=>{
+    const dataTransfer=new DataTransfer()
+    item.dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer}))
+    target.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer}))
+   }
+   dragTool($('#toolbarPalette [data-tool=boost]'),$('#toolButtons'))
+   const boostAdded={...s,prefs:{...s.prefs,toolbar_order:['boost'],toolbar_hidden:s.prefs.toolbar_hidden.filter(id=>id!=='boost')}}
+   update({...boostAdded,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   dragTool($('#toolButtons [data-tool=boost]'),$('#toolbarPalette'))
+   customizeToolbar(true)
+   const arranged={...s.prefs,toolbar_order:['reload','space:0','address','back'],toolbar_overflow:['downloads'],toolbar_title:true,touch_density:true}
+   update({...s,prefs:arranged,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   if($('#toolbarEditor').hidden||!$('#toolNav .flexibleSpace')||!$('#toolButtons [data-tool=back]')||!$('#toolOverflow [data-tool=downloads]')||!downloadsBtn.hidden)throw Error('toolbar lanes and overflow')
+   if($('header').offsetHeight!==112||!$('#titleRow .caption'))throw Error('touch header with caption')
+   $('#toolDone').click()
+   if(!$('#toolbarEditor').hidden||!$('#toolbarInline #toolbarPalette'))throw Error('return to Appearance')
+   update(s)
+   if(!$('#toolNav [data-tool=back]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})))throw Error('toolbar right-click intercepted')
+   if(document.body.classList.contains('customizeTools'))throw Error('customization stayed active after leaving Settings')
+   update({...s,prefs:{...s.prefs,toolbar_order:['downloads','extensions'],toolbar_hidden:[],toolbar_links:[{name:'Example',url:'https://example.org/'}]}})
+   if($('#toolButtons').firstElementChild!==downloadsBtn||$('.userTool').getAttribute('aria-label')!=='Example')throw Error('custom toolbar layout')
    update(s)
    $('#privateBtn').click()
-   update({...s,idmAvailable:true,idmEnabled:true})
+   update({...s,idmAvailable:true,idmEnabled:true,prefs:{...s.prefs,protect_downloads:false}})
    downloadStarted(7,'example.zip',2048)
    if(!downloadsBtn.classList.contains('unread')||$('#downloadToast'))throw Error('download indicator')
    updateDownloads([{id:7,status:'Downloading',name:'example.zip',bytes:1024,total:2048,resume:false}])
@@ -82,11 +114,11 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if($('#protocolPanel'))throw Error('protocol cancel')
    update(s)
    const pop=$('[data-op=player]')
-   if(!pop.disabled||$('#lockPlayer')||$('[data-op=bookmarks]')||all('[data-op=player]').length!==1)throw Error('player button layout')
+   if(!pop.disabled||$('#lockPlayer')||$('[data-op=bookmarks]:not([hidden])')||all('[data-op=player]').length!==1)throw Error('player button layout')
    update({...s,floating:true})
    if(pop.disabled||pop.getAttribute('aria-pressed')!=='true'||$('#lockPlayer'))throw Error('player return button')
    update(s)
-   if(!$('#storeSearch')||!$('[data-op=defaultBrowser]'))throw Error('integration controls')
+   if(!$('#storeSearch')||!$('[data-op=defaultBrowser]')||!$('[data-pref=idm_min_mb] option[value="3072"]')||!$('#chooseSound'))throw Error('integration controls')
    const sid='difoiogjjojoaoomphldepapgpbgkhkb'
    const listing={...s,tabs:[{...s.tabs[0],url:'https://chromewebstore.google.com/detail/sider/'+sid}]}
    update(listing)
@@ -143,7 +175,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    }
    checkLayout()
    const bar=$('#bookmarkBar')
-   if(bar.previousElementSibling.id!=='reload'||bar.nextElementSibling.id!=='bar')throw Error('inline position')
+   if(bar.previousElementSibling.id!=='toolNav'||!$('#toolNav #reload')||bar.nextElementSibling.id!=='bar')throw Error('inline position')
    $('#bookmarkBar button').click()
    folderLinks([0,['Work'],[{title:'Test link',url:'https://example.org/'}],[1]])
    if(!$('.bookmarkPopup')||!$('.bookmarkPopup').textContent.includes('Test link'))throw Error('folder menu')
@@ -196,7 +228,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    const first=slots.get(1)
    const x=first.getBoundingClientRect().left+15
    beginTabDrag({button:0,target:first.firstChild,pointerId:77,clientX:x})
-   moveTabDrag({pointerId:77,clientX:x+260})
+   moveTabDrag({pointerId:77,clientX:x+20000})
+   previewTabDrag()
+   if(first.getBoundingClientRect().right>slots.get(2).getBoundingClientRect().right+first.offsetWidth+8)throw Error('drag escaped the strip')
    endTabDrag(true)
    if(stripTabs.lastElementChild!==first)throw Error('drag reorder')
    syncTabOrder(t.tabs)
@@ -327,7 +361,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if($('#quickSettings'))throw Error('quick settings click outside')
    const preferences={...t,tabs:[s.tabs[0],{id:2,title:'Settings',url:settingsUrl}],loginOrigin:'https://example.invalid'}
    update(preferences)
-   if($('#settings').hidden||!$('#home').hidden||!$('.slot[data-id="2"] .gear')||$('#url').value!==settingsUrl||!pop.disabled)throw Error('dedicated Settings tab')
+   if($('#settings').hidden||!$('#home').hidden||!$('.slot[data-id="2"] .gear')||$('#url').value!==settingsUrl||!pop.draggable||!toolbarEditing)throw Error('dedicated Settings tab in toolbar edit mode')
+   showGroup(groups.findIndex(g=>g[1]==='globe'))
+   if(!pop.disabled||toolbarEditing)throw Error('disabled player outside toolbar edit mode')
    openHistory()
    if($('#historyPage').hidden||$('nav button.current').textContent!=='History'||document.activeElement!==$('#visitQuery'))throw Error('open history')
    const visit={title:'<Example>',url:'https://example.invalid/test',time:Math.floor(Date.now()/1000)}
@@ -459,7 +495,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(!$('#extensionsMenu .emptyMenu')||$('#extensionsMenu .extRow'))throw Error('incognito extensions menu')
    closeMenu()
    if($('.privateTab .tab b')?.textContent!=='Incognito'||!$('#idmToggle').disabled||!$('[data-pref=remember_sites]').disabled)throw Error('incognito controls')
-   update({...s,incognito:false,idmAvailable:true,idmEnabled:true,prefs:{...s.prefs,compact:true,theme:'Rose',motion:false}})
+   update({...s,incognito:false,idmAvailable:true,idmEnabled:true,prefs:{...s.prefs,protect_downloads:false,compact:true,theme:'Rose',motion:false}})
    if($('#privateBtn span')||$('#idmToggle').disabled||$('#idmToggle').getAttribute('aria-checked')!=='true')throw Error('IDM controls')
    if($('header').offsetHeight!==62)throw Error('compact header height')
    checkLayout()
@@ -502,6 +538,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
  }catch(err){send('done',String(err)+' '+err.stack)}
  "#.replace("STATE",&state.to_string()).replace("SAMPLE_CODE",include_str!("site_colour.js"));
     let mut editor_saved = false;
+    let (mut added_boost, mut removed_boost) = (false, false);
     let mut changed_links = None;
     let mut picked_export = None;
     let mut volume = String::new();
@@ -525,9 +562,19 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                 "ready" => {
                     let _ = ui.evaluate_script(&script);
                 }
+                "bootError" => { result = arg; *flow = ControlFlow::Exit; }
                 "settings" => {
                     editor_saved |= serde_json::from_str::<Settings>(&arg)
                         .is_ok_and(|p| p.quick_hidden == ["saver"] && p.saver);
+                    if let Ok(prefs) = serde_json::from_str::<Settings>(&arg)
+                        && prefs.toolbar_order.iter().any(|id| id == "boost")
+                    {
+                        if prefs.toolbar_hidden.iter().any(|id| id == "boost") {
+                            removed_boost = true;
+                        } else {
+                            added_boost = true;
+                        }
+                    }
                     changed_links = serde_json::from_str::<Settings>(&arg)
                         .ok()
                         .and_then(|p| p.quick_links)
@@ -567,6 +614,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     assert_eq!(edit_entries[0]["mark"]["url"], "https://example.org/");
     assert_eq!(edit_entries[1]["path"], json!(["Work"]));
     assert!(editor_saved);
+    assert!(added_boost && removed_boost);
     assert_eq!(device_commands,[r#"[31,"once"]"#,r#"[32,"block"]"#,r#"[34,"always"]"#,r#"[35,"always"]"#,r#"[36,"always"]"#,r#"[33,"block"]"#]);
     assert_eq!(changed_links.unwrap()[0].url, "https://example.org/");
     assert_eq!(
@@ -805,7 +853,7 @@ fn profile_controls() -> Result<()> {
     let mut ctx = WebContext::new(Some(temp.path().join("Runtime")));
     let ui = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_incognito(true)
-        .with_bounds(rect(0, 0, 1379, 810))
+        .with_bounds(rect(0, 0, 2400, 1350))
         .with_ipc_handler(move |req| {
             if let Ok((op, arg)) = serde_json::from_str::<(String, String)>(req.body()) {
                 send(&proxy, &op, &arg)
@@ -1273,6 +1321,15 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
             cur = 300;
             resume(120);
             if (cur !== 300) throw Error('should not override site own resume: ' + cur);
+            v.dispatchEvent(new Event('timeupdate'));
+            Object.defineProperty(v, 'paused', { get: () => false });
+            v.muted = true;
+            v.loop = true;
+            v.dispatchEvent(new Event('timeupdate'));
+            window.ipc.postMessage('idle');
+            v.loop = false;
+            v.dispatchEvent(new Event('playing'));
+            for (let i = 0; i < 20; i++) v.dispatchEvent(new Event('timeupdate'));
             window.ipc.postMessage('ok');
         } catch (e) {
             window.ipc.postMessage(String(e));
@@ -1280,10 +1337,21 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
     </script></body>"#;
     let _page = WebViewBuilder::new_with_web_context(&mut context)
         .with_visible(false)
-        .with_initialization_script(include_str!("video_progress.js"))
-        .with_ipc_handler(move |req| { let _ = tx.send(req.body().clone()); })
+        .with_initialization_script(concat!(
+            include_str!("idle_tab.js"), "\n", include_str!("video_progress.js"), include_str!("previews.js")
+        ))
+        .with_ipc_handler({
+            let messages = std::cell::RefCell::new(Vec::new());
+            move |req| {
+                let mut messages = messages.borrow_mut();
+                messages.push(req.body().clone());
+                if !matches!(req.body().as_str(), "idle" | "naut-video-active") {
+                    let _ = tx.send(std::mem::take(&mut *messages));
+                }
+            }
+        })
         .with_html(html)
         .build_as_child(&parent)?;
-    assert_eq!(webview2_com::wait_with_pump(rx)?, "ok");
+    assert_eq!(webview2_com::wait_with_pump(rx)?, ["idle", "naut-video-active", "ok"]);
     Ok(())
 }

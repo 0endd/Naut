@@ -5,23 +5,24 @@ const themes={
  Graphite:['#141517','#3c3d40','#ced1dc'],Daylight:['#dfe1ee','#fff','#8263de']
 }
 const filters={Alpine:'none',Aurora:'hue-rotate(-89deg) saturate(1.25)',Sunset:'hue-rotate(68deg) saturate(1.55)',Midnight:'hue-rotate(-34deg) brightness(.63)',Solid:'none'}
-const navDividers={shield:'Privacy & data',speed:'Power & media',puzzle:'Tools'}
+const navDividers={shield:'Privacy & data',speed:'Performance & media',puzzle:'Add-ons'}
 const groups=[
  ['General','globe',[
   ['Search & default browser',[['engine','Search engine','Used in both search fields.',['DuckDuckGo','Brave','Google','Bing','Startpage','Wikipedia']]]],
   ['Startup & sessions',[['startup_restore','Continue where you left off','Automatically reopen your last regular tabs when Naut starts.'],['recover_tabs','Session recovery','Offer to restore regular web tabs after a restart or crash. Addresses are encrypted on this PC. Turning this off clears saved sessions.']]],
-  ['Tabs & video',[['new_foreground','Switch to links opened in new tabs'],['close_last','Close window with last tab','Turn off to stay on a fresh new tab.'],['resume_video','Remember video playback position','Save where you left off in videos and automatically resume when you reopen the page or restart Naut.'],['auto_pip','Auto pop-out video','Keep a playing video floating inside the browser when you switch tabs, and return it when you switch back.'],['minimise_pip','Picture-in-picture when minimised','Keep playing video on top of other apps. Restore Naut to return it to the tab.']]],
-  ['Background',[['background','Keep Naut in the system tray','Music keeps playing while idle pages sleep. Incognito tabs close. Click the tray icon to reopen or press Ctrl + Shift + Q to quit Naut.']]],
-  ['Advanced',[['devtools','Developer Tools','Allow opening WebView2 DevTools with F12, Ctrl + Shift + I, or right-click Inspect on websites.'],['reset','Restore defaults','Keeps bookmarks and the current capture setting.']]]
+  ['Tabs',[['new_foreground','Switch to links opened in new tabs'],['close_last','Close window with last tab','Turn off to stay on a fresh new tab.']]],
+  ['Advanced',[['devtools','Developer Tools','Press F12 on a web page to inspect HTML and CSS, debug JavaScript, and monitor network requests, performance and memory.'],['reset','Restore defaults','Keeps bookmarks and the current capture setting.']]]
  ]],
  ['Appearance','palette',[
-  ['Browser & toolbar',[['dark_sites','Automatic dark mode for websites','Request a dark theme and adapt light pages. Some sites manage their own colours.'],['match_site','Match website colour','Blend the toolbar into the top of each site. New tabs and Settings keep your own theme.'],['compact','Compact toolbar','Make more room for the page.'],['motion','Animations','Use smooth transitions and twinkling stars. Windows reduced motion takes priority.']]],
+  ['Browser & toolbar',[['dark_sites','Automatic dark mode for websites','Request a dark theme and adapt light pages. Some sites manage their own colours.'],['match_site','Match website colour','Blend the toolbar into the top of each site. New tabs and Settings keep your own theme.'],['motion','Animations','Use smooth transitions and twinkling stars. Windows reduced motion takes priority.']]],
   ['New tab & zoom',[['bar','Bookmarks toolbar','Shown when you have bookmarks or folders. Ctrl + Shift + B toggles it.'],['shortcuts','Show site shortcuts'],['clock','Show clock and date'],['zoom','Default page zoom','Applies to all tabs.',[75,80,90,100,110,125,150,175,200]]]],
   ['',[['wallpaper','New tab background','',[...Object.keys(filters),'Desktop','Picture','Video']]]],
   ['',[['wallpaper_motion','Wallpaper motion','Play videos and gently move still images in Fill mode. Requires Animations in Appearance.'],['wallpaper_saver','Low-resource mode','Pause after 12 seconds and release video memory when leaving the new tab.']]]
  ]],
+ ['Quick settings','menu',[]],
  ['Downloads','download',[
-  ['Download manager (IDM)',[['idm_min_mb','IDM minimum file size','Send downloads larger than this size to IDM when installed.',[[0,'All downloads'],[100,'100 MB'],[250,'250 MB'],[500,'500 MB'],[1024,'1 GB']]]]],
+  ['Download safety',[['protect_downloads','Block risky downloads','Blocks common executable and script formats. Uses Naut for protected downloads and keeps archive extraction manual.']]],
+  ['Download manager (IDM)',[['idm_min_mb','IDM minimum file size','Send downloads larger than this size to IDM when installed.',[[0,'All downloads'],[100,'100 MB'],[250,'250 MB'],[500,'500 MB'],[1024,'1 GB'],[1536,'1.5 GB'],[2048,'2 GB'],[2560,'2.5 GB'],[3072,'3 GB']]]]],
   ['Auto-extraction',[['winrar_extract','Auto-extract downloads (WinRAR / 7-Zip)','Silently extract .rar, .zip and .7z downloads (non-IDM) into a dedicated subfolder in the background.'],['winrar_delete','Delete archive after extracting','Remove the original .rar, .zip or .7z file once extraction finishes.']]],
   ['List & folder',[['auto_clear_downloads_days','Auto-clear downloads list','Automatically remove finished items from the Downloads dropdown after this period. Files on disk are kept.',[[0,'Off'],[1,'Every day'],[2,'Every 2 days'],[7,'Every 7 days'],[30,'Every 30 days']]]]]
  ]],
@@ -36,28 +37,41 @@ const groups=[
  ]],
  ['Import','import',[]],
  ['Performance','speed',[
-  ['Memory management',[['saver','Memory saver','Reduces RAM during active browsing, trims background tabs after 3 seconds, suspends silent tabs after 10 seconds, and trims on minimize or tray close without slowing page loads.'],['music_memory','Music memory saver','After audio starts in YouTube Music or Spotify, let Windows reclaim RAM once while you listen. Other tabs may briefly respond more slowly when revisited.'],['unload_idle','Unload untouched tabs','Release untouched background pages after about 8–11 seconds. They reload when selected and restore scroll position. Edited pages and media stay open.']]],
-  ['Start page',[['warm','Prepare new tabs','Keep a blank renderer ready for faster navigation (suspended while idle when Memory saver is on).'],['info','Local start page','The landscape, icons and sounds are generated on this PC. Shortcut sites are contacted only when opened.']]]
+  ['Background tabs',[['saver','Memory saver','Let silent tabs sleep and keep the start page still.'] ]],
+  ['Video & music',[['save_previews','Pause offscreen previews','Pause small, muted looping clips and YouTube previews outside the viewport. Applies to new tabs.'],['video_low_memory','Lower video memory','Limit streaming buffers and reduce playback cache use. Restart Naut for buffer changes. The site controls video quality.'],['popout_quality','Pop-out resolution limit','Limit the pop-out video copy when Memory saver is on.',[[0,'Fit window'],[480,'480p'],[720,'720p'],[1080,'1080p']]],['music_memory','Music memory saver','When YouTube Music or Spotify plays audio, let Windows reclaim memory from sleeping tabs while the audio keeps playing.']]],
+  ['Inactive pages',[['unload_idle','Unload untouched tabs','Release untouched background pages after about 8–11 seconds. They reload when selected and restore scroll position. Edited pages and media stay open.']]],
+  ['Start page',[['prepare_input','Prepare while typing','Get a blank tab ready as you type. No website is contacted until you submit the address.'],['warm','Prepare new tabs','Prepare a blank renderer for faster navigation. Memory saver releases it after 8 seconds of inactivity.'],['info','Local start page','The landscape, icons and sounds are generated on this PC. Shortcut sites are contacted only when opened.']]]
  ]],
  ['Streaming','screen',[
   ['Capture protection',[['stream','Streamproof mode','Hide this window from Windows screen capture. The toolbar monitor icon is green when on and red when off. Ctrl + Shift + S toggles it.'],['stream_start','Start in Streamproof mode','Automatically turn capture protection on each time Naut launches.'],['info','Discord and OBS','For the most reliable setup, share only your game or another app. If you share a whole display, check the viewer feed first using a harmless page. Some capture methods, pop-up dialogs and menus may still be visible.']]],
   ['Window border',[['stream_border','Streamproof border','Show a simple outline around the window.'],['stream_border_mode','Show border when','Choose whether the outline appears while protected or as a warning when protection is off.',[['Protected','Streamproof is on'],['Unprotected','Streamproof is off (warning)']]],['stream_border_width','Border thickness','',[1,2,3]]]],
-  ['Window audio',[['mute','Mute this window','Silence pages and interface sounds. Ctrl + Shift + M toggles it.'],['mute_start','Start muted','Applies when a new window opens.']]]
+ ]],
+ ['Playback','player',[
+  ['Video',[['resume_video','Remember video playback position','Save where you left off in videos and automatically resume when you reopen the page or restart Naut.'],['auto_pip','Auto pop-out video','Keep a playing video floating inside the browser when you switch tabs, and return it when you switch back.'],['minimise_pip','Picture-in-picture when minimised','Keep playing video on top of other apps. Restore Naut to return it to the tab.']]],
+  ['Background',[['background','Keep Naut in the system tray','Music keeps playing while idle pages sleep. Incognito tabs close. Click the tray icon to reopen or press Ctrl + Shift + Q to quit Naut.']]],
  ]],
  ['Sounds','sound',[
-  ['Interface sounds',[['sounds','Interface sounds','Gentle notes for tabs, bookmarks and switches. Capture exclusion does not block audio.'],['tone','Sound style','',['Chime','Bubble','Arcade']],['volume','Sound volume'],['preview','Preview sound','Uses the current volume and mute setting.']]]
+  ['Window audio',[['mute','Mute this window','Silence pages and interface sounds. Ctrl + Shift + M toggles it.'],['mute_start','Start muted','Applies when a new window opens.']]],
+  ['Interface sounds',[['sounds','Interface sounds','Gentle notes for tabs, bookmarks and switches. Capture exclusion does not block audio.'],['tone','Sound style','',['Chime','Bubble','Arcade','Custom']],['volume','Sound volume'],['preview','Preview sound','Uses the current volume and mute setting.']]]
  ]],
  ['Extensions','puzzle',[]],
  ['Shortcuts','keyboard',[
-  ['Tabs & windows',[['keys','New tab','Ctrl + T'],['keys','Incognito tab','Ctrl + Shift + N'],['keys','Close tab','Ctrl + W'],['keys','Reopen closed tab','Ctrl + Shift + T'],['keys','Duplicate tab','Ctrl + Shift + K'],['keys','Jump to tab 1–8 / last','Ctrl + 1–8  /  Ctrl + 9'],['keys','Next or previous tab','Ctrl + Tab  /  Ctrl + Shift + Tab'],['keys','Cycle tabs','Ctrl + PgDn  /  Ctrl + PgUp'],['keys','Quit Naut completely','Ctrl + Shift + Q']]],
-  ['Navigation & page',[['keys','Select address bar','Ctrl + L  /  Alt + D'],['keys','Back or forward','Alt + ←  /  Alt + →'],['keys','Reload / Hard reload','Ctrl + R  /  Ctrl + Shift + R'],['keys','Zoom in / out / reset','Ctrl + +  /  Ctrl + -  /  Ctrl + 0'],['keys','Find in page','Ctrl + F'],['keys','Fullscreen','F11'],['keys','Developer Tools','F12  /  Ctrl + Shift + I']]],
-  ['Media & streaming',[['keys','Pop-out media player','Alt + P'],['keys','Lock / unlock pop-out','Ctrl + Shift + L'],['keys','Tab volume','Scroll over a tab'],['keys','Scroll the tab strip','Shift + wheel'],['keys','Streamproof mode','Ctrl + Shift + S'],['keys','Mute window','Ctrl + Shift + M']]],
-  ['Library & tools',[['keys','Bookmark page','Ctrl + D'],['keys','Bookmarks library','Ctrl + B'],['keys','Bookmarks toolbar','Ctrl + Shift + B'],['keys','Downloads','Ctrl + J'],['keys','History','Ctrl + H'],['keys','Settings','Ctrl + ,']]]
+  ['Mouse controls',[['keys','Tab volume','Scroll over a tab'],['keys','Scroll the tab strip','Shift + wheel']]]
  ]]
 ]
-let audioContext,audioSleep
+const settingsOrder=['globe','palette','menu','keyboard','shield','history','download','import','speed','player','sound','screen','puzzle']
+groups.sort((a,b)=>settingsOrder.indexOf(a[1])-settingsOrder.indexOf(b[1]))
+let audioContext,audioSleep,customAudio
 function note(kind,force=false){
  if(!state||state.muted||(!force&&!state.prefs.sounds)||!state.prefs.volume)return
+ if(state.prefs.tone==='Custom'&&state.sound){
+  const src='http://naut.localhost/interface-sound?v='+state.sound
+  if(!customAudio||customAudio.src!==src)customAudio=new Audio(src)
+  customAudio.volume=state.prefs.volume/100
+  customAudio.currentTime=0
+  customAudio.play().catch(()=>{})
+  return
+ }
  try{
  const ctx=audioContext??=new AudioContext()
  if(ctx.state==='suspended')ctx.resume().catch(()=>{})
@@ -81,17 +95,21 @@ function change(key,value){
  send('settings',JSON.stringify(prefs))
 }
 function openSection(symbol){
+ if(symbol==='toolbar'){showGroup(groups.findIndex(g=>g[1]==='palette'));customizeToolbar(true);return}
  showGroup(groups.findIndex(g=>g[1]===symbol))
  const target={palette:'[data-pref=wallpaper]',globe:'[data-pref=recover_tabs]'}[symbol]
  if(target)$(target)?.closest('.row')?.scrollIntoView({block:'center'})
 }
 function showGroup(i){
+ if($('#settings').classList.contains('editing'))customizeToolbar(false)
+ finishRecording()
  $('#settingQuery').value=''
  $('#settingResults').hidden=true
  hideAccount()
  all('#pages section').forEach((page,j)=>page.hidden=j!==i)
  all('nav button').forEach((b,j)=>b.classList.toggle('current',i===j))
  $('#pages').scrollTop=0
+ syncToolbarEditor()
  if(groups[i]?.[1]==='import')detectProfiles()
  if(groups[i]?.[1]==='history')loadHistory()
  if(groups[i]?.[1]==='palette')refreshDesktop()
@@ -131,6 +149,7 @@ function setupSettingsSearch(){
   pages.forEach(page=>page.hidden=true)
   syncPreview()
   results.hidden=false
+  syncToolbarEditor()
   results.innerHTML='<h1>Search results</h1>'
   const box=document.createElement('div')
   box.className='group'
@@ -187,13 +206,20 @@ function masterVolumeRow(page){
  slider.onchange=()=>adjust(+slider.value,true)
  row.querySelector('button').onclick=()=>adjust(100,true)
 }
+function customToneRow(page){
+ const row=document.createElement('div');row.className='row'
+ row.innerHTML='<div><h3>Custom interface sound</h3><p>Choose a PCM WAV clip up to five seconds. Naut uses it for interface sounds.</p></div><div class="wallActions"><button class="outline" id="chooseSound">Choose WAV</button><button class="outline" id="removeSound" hidden>Remove</button></div>'
+ page.querySelector('[data-pref=tone]').closest('.group').append(row)
+ $('#chooseSound').onclick=()=>send('chooseSound')
+ $('#removeSound').onclick=()=>send('removeSound')
+}
 function downloadsSettingsPage(page){
  const idmRow=document.createElement('div')
  idmRow.className='row'
  idmRow.id='idmGroup'
  idmRow.innerHTML='<div><h3>IDM Integration Module</h3><p id="idmInfo"></p></div><button id="idmToggle" type="button" role="switch" aria-label="IDM Integration Module" class="switch"></button>'
  page.querySelector('[data-pref=idm_min_mb]').closest('.group').prepend(idmRow)
- $('#idmToggle').onclick=()=>change('idm',!state.idmEnabled)
+ $('#idmToggle').onclick=()=>change('idm',!state.prefs.idm)
  const folderRow=document.createElement('div')
  folderRow.className='row'
  folderRow.innerHTML='<div><h3>Downloads folder</h3><p>Open the folder where Naut saves downloaded files.</p></div><button type="button" class="outline" data-op="downloadsFolder">Open folder</button>'
@@ -246,7 +272,7 @@ function buildSettings(){
        const [val,text]=Array.isArray(opt)?opt:[opt,opt+(key==='zoom'?'%':key==='stream_border_width'?' px':'')]
        control.add(new Option(text,val))
       }
-      control.onchange=()=>{change(key,['zoom','stream_border_width','idm_min_mb','auto_clear_downloads_days','auto_clear_history_days'].includes(key)?+control.value:control.value);note('tap')}
+      control.onchange=()=>{change(key,['zoom','stream_border_width','popout_quality','idm_min_mb','auto_clear_downloads_days','auto_clear_history_days'].includes(key)?+control.value:control.value);note('tap')}
      }else if(key==='volume'){
       control.type='range';control.min=0;control.max=100;control.onchange=()=>change(key,+control.value)
       control.oninput=()=>control.title=control.value+'%'
@@ -272,8 +298,8 @@ function buildSettings(){
   }
 
   $('#pages').append(page)
-  if(symbol==='sound')masterVolumeRow(page)
-  if(symbol==='palette')wallpaperControls(page)
+  if(symbol==='sound'){masterVolumeRow(page);customToneRow(page)}
+  if(symbol==='palette'){wallpaperControls(page);buildToolbarEditor(page)}
   if(symbol==='download')downloadsSettingsPage(page)
   if(symbol==='shield')dashboardControls(page)
   if(symbol==='globe'){
@@ -282,11 +308,13 @@ function buildSettings(){
    defRow.innerHTML='<div><h3>Default browser</h3><p>Choose Naut for HTTP and HTTPS links in Windows.</p></div><button type="button" class="outline" data-op="defaultBrowser">Open default apps</button>'
    page.querySelector('[data-pref=engine]').closest('.group').append(defRow)
    sessionControls(page)
-   buildQuickEditor(page)
+
   }
+  if(symbol==='menu')quickMenuEditor(page)
   if(symbol==='import')importPage(page)
   if(symbol==='history')historyPage(page)
   if(symbol==='puzzle')extensionsPage(page)
+  if(symbol==='keyboard')buildShortcutEditor(page)
  }
  showGroup(0)
  setupSettingsSearch()
@@ -381,9 +409,9 @@ function streamBorderColours(){
 }
 function appearance(s){
  const p=s.prefs,b=document.body
- const hiddenQuick=new Set(p.quick_hidden||[])
- for(const b of all('#quickEditor [data-quick-key]'))b.setAttribute('aria-checked',String(!hiddenQuick.has(b.dataset.quickKey)))
- $('#quickEditor .outline').disabled=!hiddenQuick.size
+ applyToolbar(p)
+ applyQuickEditor(p)
+ updateShortcutEditor(p)
  const showRing=p.stream_border&&((p.stream_border_mode==='Protected'&&s.stream)||(p.stream_border_mode==='Unprotected'&&!s.stream))
  b.classList.toggle('streamRing',!!showRing)
  b.style.setProperty('--stream-ring',p.stream_border_colour)
@@ -395,22 +423,26 @@ function appearance(s){
   if(el)el.disabled=!p.stream_border
  }
  for(const sw of all('.swatch'))sw.disabled=!p.stream_border
- $('#idmToggle').disabled=!s.idmAvailable||s.incognito
+ $('#idmToggle').disabled=!s.idmAvailable||s.incognito||p.protect_downloads
  $('#idmToggle').classList.toggle('checked',!!s.idmEnabled)
  $('#idmToggle').setAttribute('aria-checked',String(!!s.idmEnabled))
  const idmMb=p.idm_min_mb??500
- const idmLimitText=idmMb===0?'all web downloads':('downloads over '+(idmMb===1024?'1 GB':idmMb+' MB'))
- $('#idmInfo').textContent=s.incognito?'IDM is off in Incognito.':s.idmAvailable?'Automatically sends '+idmLimitText+' to IDM.'+(idmMb>0?' Smaller files use Naut.':'')+' Right-click any link to send it to IDM manually.':'Internet Download Manager not detected. Naut will use its built-in downloader automatically.'
+ const idmLimitText=idmMb===0?'all web downloads':('downloads over '+idmSize(idmMb))
+ $('#idmInfo').textContent=s.incognito?'IDM is off in Incognito.':p.protect_downloads?'Download protection keeps transfers in Naut. Your IDM threshold is saved.':s.idmAvailable?'Automatically sends '+idmLimitText+' to IDM.'+(idmMb>0?' Smaller files use Naut.':'')+' Right-click any link to send it to IDM manually.':'Internet Download Manager not detected. Naut will use its built-in downloader automatically.'
  $('#sessionNote').textContent=s.incognito?'Incognito uses a separate temporary profile. Downloads stay on this PC.':(s.savedProfile?'Using your saved profile.':'Temporary site data is removed on normal exit. Bookmarks, settings and downloads stay on this PC.')+(p.remember_sites!==!!s.savedProfile?' Open a new window to use the changed setting.':'')
  b.dataset.theme=p.theme
  applyCustom(s)
  wallpaperSettings(s)
+ $('#removeSound').hidden=!s.sound
+ $('#chooseSound').textContent=s.sound?'Change WAV':'Choose WAV'
+ if(s.muted||p.tone!=='Custom'||s.sound!==state?.sound)customAudio?.pause()
  b.classList.toggle('motion',p.motion)
+ b.classList.toggle('memory-saver',p.saver)
  b.classList.toggle('compact',p.compact)
  b.classList.toggle('max',s.maximized)
  $('#home').classList.toggle('solid',p.wallpaper==='Solid')
  $('canvas').style.filter=filters[p.wallpaper]||'none'
- $('#quick').hidden=!p.shortcuts;$('#clock').hidden=!p.clock;if(p.clock&&(!state?.prefs.clock||state?.active!==s.active))clockFace()
+ $('#quick').hidden=!p.shortcuts;$('#clock').hidden=!p.clock
  $('#query').placeholder=$('#url').placeholder='Search '+p.engine+' or enter an address'
  $('#maximize').innerHTML=icon(s.maximized?'restore':'max')
  $('#maximize').title=s.maximized?'Restore':'Maximize'
@@ -421,11 +453,12 @@ function appearance(s){
   if(c.classList.contains('switch')){
    c.classList.toggle('checked',v);c.setAttribute('aria-checked',String(v))
   }else if(v!==undefined&&c.value!==String(v))c.value=v
-  if(k==='unload_idle'||k==='music_memory')c.disabled=!p.saver
+  if(k==='save_previews'||k==='unload_idle'||k==='music_memory'||k==='video_low_memory'||k==='popout_quality')c.disabled=!p.saver
+  if(k==='tone')c.querySelector('option[value=Custom]').disabled=!s.sound
   if(k==='remember_sites'||k==='recover_tabs'||k==='startup_restore'||k==='background'||k==='auto_clear_downloads_days'||k==='auto_clear_history_days')c.disabled=!!s.incognito
-  if(k==='idm_min_mb')c.disabled=!s.idmAvailable||!!s.incognito
-  if(k==='winrar_extract')c.disabled=!s.winrarAvailable||!!s.incognito
-  if(k==='winrar_delete')c.disabled=!s.winrarAvailable||!!s.incognito||!p.winrar_extract
+  if(k==='idm_min_mb')c.disabled=!!s.incognito
+  if(k==='winrar_extract')c.disabled=!s.winrarAvailable||!!s.incognito||p.protect_downloads
+  if(k==='winrar_delete')c.disabled=!s.winrarAvailable||!!s.incognito||!p.winrar_extract||p.protect_downloads
   if(k==='wallpaper_motion')c.disabled=!p.motion
   if(k==='preview')c.disabled=s.muted||!p.volume
  }
@@ -434,6 +467,17 @@ function appearance(s){
  if(!state||state.extensions!==s.extensions)refreshExtensions(s)
  if(state?.prefs.compact!==p.compact)landscape()
 }
+let clockTimer
+function syncClock(){
+ const visible=!$('#clock').hidden&&!$('#home').hidden&&!document.hidden&&!document.body.classList.contains('minimised')
+ if(!visible){clearTimeout(clockTimer);clockTimer=undefined;return}
+ if(clockTimer!==undefined)return
+ const tick=()=>{
+  clockFace()
+  clockTimer=setTimeout(tick,60000-Date.now()%60000)
+ }
+ tick()
+}
 function clockFace(){
  const d=new Date()
  $('#clock').innerHTML=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'<small>'+d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long'})+'</small>'
@@ -441,7 +485,7 @@ function clockFace(){
 const quickToggles=[
   ['ublock','shield','uBlock Origin','Browsing'],
   ['saver','speed','Memory saver'],
-  ['dark_sites','globe','Dark mode for sites'],
+  ['dark_sites','globe','Dark mode for sites','Appearance'],
   ['match_site','palette','Match website colour'],
   ['wallpaper_saver','landscape','Low-power wallpaper'],
   ['auto_pip','player','Pop out on tab switch','Media'],
@@ -450,33 +494,6 @@ const quickToggles=[
   ['sounds','sound','Interface sounds']
  ]
 const quickSections=[['puzzle','puzzle','Extensions'],['palette','landscape','Wallpapers'],['shield','shield','Privacy'],['globe','history','Sessions']]
-function buildQuickEditor(page){
- const heading=document.createElement('h2')
- heading.className='sectionHeading'
- heading.textContent='Quick settings menu'
- const group=document.createElement('div')
- group.className='group'
- group.id='quickEditor'
- group.innerHTML='<div class="row"><div><h3>Quick settings</h3><p>Choose what appears in the toolbar menu. All settings stays available.</p></div><button class="outline">Show all</button></div>'
- group.querySelector('button').onclick=()=>change('quick_hidden',[])
- const grid=document.createElement('div')
- grid.className='quickGrid'
- for(const [key,,title] of [['pageZoom','','Page zoom'],...quickToggles,['history','','History'],...quickSections]){
-  const item=document.createElement('button')
-  item.dataset.quickKey=key
-  item.setAttribute('role','checkbox')
-  item.textContent=title
-  item.onclick=()=>{
-   const hidden=new Set(state.prefs.quick_hidden||[])
-   if(!hidden.delete(key))hidden.add(key)
-   change('quick_hidden',[...hidden])
-  }
-  grid.append(item)
- }
- group.append(grid)
- const bg=page.querySelector('[data-pref=background]').closest('.group')
- bg.after(heading,group)
-}
 function initQuickSettings(){
  const anchor=$('#toolbar [data-op="privacy"]')
  function toggle(e){
@@ -497,11 +514,20 @@ function fillQuickSettings(menu){
  const label=document.createElement('div')
  label.className='quickHeading'
  label.textContent='Quick settings'
+ function action(symbol,caption,section){
+  const b=document.createElement('button')
+  b.setAttribute('role','menuitem');b.setAttribute('aria-label',caption);b.title=caption
+  b.innerHTML=icon(symbol)
+  b.onclick=()=>{closeMenu();send('settingsSection',section)}
+  return b
+ }
+ label.append(action('pencil','Edit quick settings','menu'))
  menu.append(label)
  const zoom=document.createElement('div')
  zoom.className='quickZoom'
  zoom.setAttribute('role','group')
  zoom.setAttribute('aria-label','Page zoom')
+ zoom.dataset.quickDisplay='pageZoom'
  zoom.textContent='Page zoom'
  function zoomButton(op,name,content){
   const b=document.createElement('button')
@@ -531,6 +557,7 @@ function fillQuickSettings(menu){
   const control=$('#pages [data-pref="'+key+'"]')
   const b=document.createElement('button')
   b.dataset.toggle=key
+  b.dataset.quickDisplay=key
   b.setAttribute('role','menuitemcheckbox')
   b.innerHTML=icon(symbol)
   b.append(caption)
@@ -549,6 +576,7 @@ function fillQuickSettings(menu){
  }
  const historyItem=document.createElement('button')
  historyItem.className='historyItem'
+ historyItem.dataset.quickDisplay='history'
  historyItem.setAttribute('role','menuitem')
  historyItem.innerHTML=icon('history')+'History<kbd>Ctrl + H</kbd>'
  historyItem.onclick=()=>{closeMenu();send('history')}
@@ -560,16 +588,26 @@ function fillQuickSettings(menu){
   const item=document.createElement('button')
   item.setAttribute('role','menuitem')
   item.innerHTML=icon(symbol)+title
+  item.dataset.quickDisplay=group
   item.onclick=()=>{closeMenu();send('settingsSection',group)}
   links.append(item)
  }
  if(links.childElementCount)menu.append(links)
+ if(state.prefs.quick_order?.length){
+  const items=new Map([...menu.querySelectorAll('[data-quick-display]')].map(item=>[item.dataset.quickDisplay,item]))
+  for(const title of menu.querySelectorAll('.quickSection'))title.remove()
+  links.remove()
+  for(const key of completeOrder(state.prefs.quick_order,[...items.keys()]))menu.append(items.get(key))
+ }
  const allSettings=document.createElement('button')
  allSettings.className='allSettings'
  allSettings.setAttribute('role','menuitem')
  allSettings.innerHTML=icon('gear')+'All settings<kbd>Ctrl + ,</kbd>'
  allSettings.onclick=()=>{closeMenu();send('privacy')}
- menu.append(allSettings)
+ const customize=action('palette','Customize toolbar','toolbar')
+ customize.append('Customize toolbar')
+ customize.className='customizeAction'
+ menu.append(customize,allSettings)
  menu.refresh=s=>{
   for(const b of toggles){
    const key=b.dataset.toggle
@@ -587,7 +625,8 @@ function fillQuickSettings(menu){
 }
 function initShell(){
  initQuickSettings()
- buildSettings();buildQuick();clockFace();setInterval(()=>{if(!$('#clock').hidden&&!$('#home').hidden&&!document.body.classList.contains('minimised'))clockFace()},30000)
+ buildSettings();buildQuick()
+ document.addEventListener('visibilitychange',syncClock)
  for(let i=0;i<32;i++){
   let star=document.createElement(i<30?'i':'b')
   star.style.left=(Math.random()*96)+'%';star.style.top=(Math.random()*46)+'%'
@@ -599,7 +638,7 @@ function initShell(){
   el.onmousedown=e=>{if(!e.button){e.preventDefault();send('resize',d)}};document.body.append(el)
  }
  let down=null
- $('#strip').onmousedown=e=>{
+ $('#titleRow').onmousedown=$('#strip').onmousedown=e=>{
   if(e.button||e.target.closest('button,.tab'))return
   if(e.detail===2){send('max');return}
   down=[e.screenX,e.screenY]
