@@ -93,7 +93,95 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+// IDs remain unique after Clear, including across regular and private lists.
+static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
+
+fn transfer_result(result: windows::core::Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        // WebView2 may have finalized the file since the last progress event.
+        Err(e) if e.code().0 as u32 == 0x8007139f => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[test]
+fn late_download_controls_refresh_only_for_invalid_state() {
+    use windows::core::{Error, HRESULT};
+    let invalid = Error::from_hresult(HRESULT(0x8007139fu32 as i32));
+    assert!(!transfer_result(Err(invalid)).unwrap());
+    assert!(transfer_result(Ok(())).unwrap());
+    assert!(transfer_result(Err(Error::from_hresult(HRESULT(0x80070005u32 as i32)))).is_err());
+}
+
+// Popup downloads can lose the final state notification even after the
+// runtime commits the final file. Never infer completion from byte count alone.
+#[derive(Default)]
+struct DiskCheck {
+    next: Cell<Option<std::time::Instant>>,
+    candidate: Cell<Option<(u64, SystemTime)>>,
+    saved: Cell<bool>,
+}
+
+impl DiskCheck {
+    fn confirmed(&self, path: &std::path::Path, expected: u64, started: SystemTime) -> bool {
+        use std::os::windows::fs::OpenOptionsExt;
+        if expected == 0 || !path.is_absolute()
+            || path.to_string_lossy().starts_with(r"\\")
+            || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("crdownload"))
+        {
+            return false;
+        }
+        let stamp = (|| {
+            let meta = path.symlink_metadata().ok()?;
+            if !meta.is_file() || meta.len() != expected
+                || meta.created().ok()?.max(meta.modified().ok()?) < started {
+                return None;
+            }
+            // Deny sharing only during this read-only check. Active writers,
+            // scanners and pending renames must finish first.
+            let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).ok()?;
+            let meta = file.metadata().ok()?;
+            if meta.len() != expected { return None; }
+            Some((expected, meta.modified().ok()?))
+        })();
+        let stable = self.candidate.replace(stamp) == stamp && stamp.is_some();
+        self.saved.set(stable);
+        stable
+    }
+}
+
+#[test]
+fn disk_completion_requires_new_stable_released_final_file() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("example.zip");
+    let part = path.with_extension("crdownload");
+    let check = DiskCheck::default();
+    // Filesystem timestamps can be rounded to the previous clock tick.
+    let started = SystemTime::now() - std::time::Duration::from_secs(1);
+    std::fs::write(&part, b"abc")?;
+    assert!(!check.confirmed(&part, 3, started));
+    assert!(!check.confirmed(&part, 3, started));
+    std::fs::rename(&part, &path)?;
+    assert!(!check.confirmed(&path, 4, started));
+    let future = started + std::time::Duration::from_secs(60);
+    assert!(!check.confirmed(&path, 3, future));
+    assert!(!check.confirmed(&path, 3, future));
+    let writing = std::fs::OpenOptions::new().write(true).open(&path)?;
+    assert!(!check.confirmed(&path, 3, started));
+    assert!(!check.confirmed(&path, 3, started));
+    drop(writing);
+    assert!(!check.confirmed(&path, 3, started));
+    assert!(check.confirmed(&path, 3, started));
+    Ok(())
+}
+
 struct Entry {
+    started: SystemTime,
+    disk: DiskCheck,
+    source: u64,
+    last_progress: Cell<Option<(i64, std::time::Instant)>>,
+    pending: Cell<Option<(std::time::Instant, &'static str)>>,
     id: u64,
     op: ICoreWebView2DownloadOperation,
     extract: Arc<Mutex<ExtractState>>,
@@ -105,12 +193,27 @@ impl Entry {
         unsafe { self.op.ResultFilePath(&mut path)? }
         Ok(webview2_com::take_pwstr(path).into())
     }
+    fn saved_on_disk(&self) -> bool {
+        if self.disk.saved.get() { return true; }
+        let now = std::time::Instant::now();
+        if self.disk.next.get().is_some_and(|at| now < at) { return false; }
+        self.disk.next.set(Some(now + std::time::Duration::from_secs(1)));
+        let (mut total, mut received) = (0, 0);
+        unsafe {
+            if self.op.TotalBytesToReceive(&mut total).is_err() || total <= 0
+                || self.op.BytesReceived(&mut received).is_err() || received != total {
+                self.disk.candidate.set(None);
+                return false;
+            }
+        }
+        self.path().is_ok_and(|path| self.disk.confirmed(&path, total as u64, self.started))
+    }
     fn status(&self) -> &'static str {
         let mut state = COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED;
         let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
         unsafe {
             if self.op.State(&mut state).is_err() {
-                return "Stopped";
+                return if self.disk.saved.get() { "Saved on disk" } else { "Stopped" };
             }
             if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                 return match *self.extract.lock().unwrap() {
@@ -121,7 +224,7 @@ impl Entry {
                 };
             }
             if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                return "Downloading";
+                return if self.saved_on_disk() { "Saved on disk" } else { "Downloading" };
             }
             if self.op.InterruptReason(&mut reason).is_ok() {
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
@@ -134,6 +237,38 @@ impl Entry {
         }
         "Interrupted"
     }
+    fn pending_action(&self, status: &str) -> Option<&'static str> {
+        let (at, label) = self.pending.get()?;
+        if at.elapsed().as_secs() < 2 && matches!(status, "Downloading" | "Paused") {
+            return Some(label);
+        }
+        self.pending.set(None);
+        None
+    }
+    fn control(&self, cmd: &str) -> Result<()> {
+        let status = self.status();
+        if self.pending_action(status).is_some() {
+            return Ok(());
+        }
+        let mut resumable = windows::core::BOOL::default();
+        let resume = matches!(status, "Paused" | "Interrupted")
+            && unsafe { self.op.CanResume(&mut resumable) }.is_ok() && resumable.as_bool();
+        let (result, label) = unsafe {
+            match cmd {
+                "cancel" if status == "Downloading" || status == "Paused" || resume =>
+                    (self.op.Cancel(), "Cancelling"),
+                "pause" if status == "Downloading" => (self.op.Pause(), "Pausing"),
+                "resume" if resume => (self.op.Resume(), "Resuming"),
+                _ => return Ok(()),
+            }
+        };
+        let accepted = transfer_result(result)?;
+        if self.status() == status {
+            self.pending.set(Some((std::time::Instant::now(),
+                if accepted { label } else { "Updating status" })));
+        }
+        Ok(())
+    }
     fn summary(&self) -> serde_json::Value {
         let path = self.path().unwrap_or_default();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -145,16 +280,40 @@ impl Entry {
             let _ = self.op.BytesReceived(&mut bytes);
             let _ = self.op.CanResume(&mut resumable);
         }
-        serde_json::json!({"id":self.id,"name":name,"status":self.status(),"total":total,"bytes":bytes,"resume":resumable.as_bool()})
+        let status = self.status();
+        let review = if status != "Downloading" {
+            self.last_progress.set(None);
+            false
+        } else if let Some((last, time)) = self.last_progress.get().filter(|(n, _)| *n == bytes) {
+            time.elapsed().as_secs() >= if total > 0 && last >= total { 5 } else { 30 }
+        } else {
+            self.last_progress.set(Some((bytes, std::time::Instant::now())));
+            false
+        };
+        serde_json::json!({"id":self.id,"name":name,"status":status,"review":review,"pending":self.pending_action(status),"total":total,"bytes":bytes,"resume":resumable.as_bool()})
     }
 }
 
 #[derive(Default)]
 pub struct Downloads {
+    // The WebView owns the lifetime of popup-initiated transfer callbacks.
+    hosts: RefCell<Vec<(u64, WebView)>>,
     items: Rc<RefCell<VecDeque<Entry>>>,
 }
 
 impl Downloads {
+    pub fn transferring(&self, source: u64) -> bool {
+        self.items.borrow().iter().any(|e| e.source == source
+            && matches!(e.status(), "Downloading" | "Paused"))
+    }
+    pub fn hold_popup(&self, source: u64, view: WebView) {
+        if self.transferring(source) {
+            self.hosts.borrow_mut().push((source, view));
+        }
+    }
+    pub fn release_finished(&self) {
+        self.hosts.borrow_mut().retain(|(id, _)| self.transferring(*id));
+    }
     pub fn busy(&self) -> bool {
         self.items.borrow().iter().any(|d| {
             matches!(
@@ -190,6 +349,7 @@ impl Downloads {
                 .add_DownloadStarting(
                     &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                         if let (Some(args), Some(items)) = (args, weak.upgrade()) {
+                            let started = SystemTime::now();
                             let op = args.DownloadOperation()?;
                             let mut total = 0i64;
                             let _ = op.TotalBytesToReceive(&mut total);
@@ -251,6 +411,7 @@ impl Downloads {
                                                 return Ok(());
                                             }
                                             stamped.store(now_secs(), Ordering::Relaxed);
+                                            let _ = notify.send_event(Msg::DownloadUpdated);
                                             if state != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
                                                 || triggered.swap(true, Ordering::AcqRel)
                                             {
@@ -297,8 +458,13 @@ impl Downloads {
                                 );
                             }
                             let mut list = items.borrow_mut();
-                            let id = list.front().map_or(1, |x| x.id + 1);
+                            let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
                             list.push_front(Entry {
+                                source,
+                                started,
+                                disk: DiskCheck::default(),
+                                last_progress: Cell::new(None),
+                                pending: Cell::new(None),
                                 id,
                                 op,
                                 extract,
@@ -325,13 +491,22 @@ impl Downloads {
         Ok(())
     }
     pub fn update(&self, ui: &WebView, action: &str) -> Result<()> {
+        self.release_finished();
         if action == "clear" {
             self.items
                 .borrow_mut()
                 .retain(|e| matches!(e.status(), "Downloading" | "Paused" | "Extracting"));
         }
+        if let Some(id) = action.strip_prefix("forget:") {
+            let id: u64 = id.parse()?;
+            self.items.borrow_mut().retain(|e| {
+                e.id != id
+                    || matches!(e.status(), "Downloading" | "Paused" | "Extracting")
+                    || e.summary()["resume"] == true
+            });
+        }
         let items = self.items.borrow();
-        if let Some((cmd, s)) = action.split_once(':') {
+        if let Some((cmd, s)) = action.split_once(':').filter(|(cmd, _)| *cmd != "forget") {
             let id: u64 = s.parse()?;
             let e = items
                 .iter()
@@ -339,9 +514,23 @@ impl Downloads {
                 .ok_or("Download no longer available.")?;
             unsafe {
                 match cmd {
-                    "cancel" => e.op.Cancel()?,
-                    "pause" => e.op.Pause()?,
-                    "resume" => e.op.Resume()?,
+                    "copy" | "name" => {
+                        let text = if cmd == "copy" {
+                            let mut raw = PWSTR::null();
+                            e.op.Uri(&mut raw)?;
+                            let uri = webview2_com::take_pwstr(raw);
+                            if !crate::privacy::is_web(&uri) {
+                                return Err("No shareable web link for this download.".into());
+                            }
+                            uri
+                        } else {
+                            e.path()?.file_name().unwrap_or_default().to_string_lossy().into_owned()
+                        };
+                        if !crate::privacy::copy_to_clipboard(&text) {
+                            return Err("Could not copy to the clipboard.".into());
+                        }
+                    }
+                    "cancel" | "pause" | "resume" => e.control(cmd)?,
                     "show" => {
                         let extracted = match &*e.extract.lock().unwrap() {
                             ExtractState::Extracted(dir) => Some(dir.clone()),
@@ -352,7 +541,7 @@ impl Downloads {
                                 return Err("Extracted folder moved or deleted.".into());
                             }
                             std::process::Command::new("explorer.exe").arg(dir).spawn()?;
-                        } else if matches!(e.status(), "Complete" | "Extract failed") {
+                        } else if matches!(e.status(), "Complete" | "Saved on disk" | "Extract failed") {
                             let file = e.path()?;
                             if !file.is_absolute() || !file.is_file() {
                                 return Err("File moved or deleted.".into());
@@ -400,6 +589,10 @@ pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path)
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let id = downloads.items.borrow()[0].id;
+    for cmd in ["cancel", "pause", "resume"] {
+        downloads.update(ui, &format!("{cmd}:{id}"))?;
     }
     assert_eq!(std::fs::read_to_string(&path)?, "sample");
     ui.evaluate_script("toggleDownloads()")?;

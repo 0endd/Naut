@@ -93,7 +93,7 @@ impl Browser {
             idm_enabled: self.extensions.idm.enabled(),
             winrar_available: self.winrar.available(),
             extractor_name: self.winrar.backend_name(),
-            ubo: self.blocker.enabled(),
+            ubo: self.blocker_enabled(),
             maximized: self.window.is_maximized(),
             muted: self.muted,
             stream: privacy::protected(self.hwnd()),

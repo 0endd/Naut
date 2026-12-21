@@ -43,14 +43,14 @@
   }catch{return false}
  }
  function collectShadowVideos(root,out){
-  let all
-  try{all=root.querySelectorAll('*')}catch{return}
-  for(const el of all){
-   if(!el.shadowRoot)continue
-   try{
-    for(const v of el.shadowRoot.querySelectorAll('video'))out.push(v)
-   }catch{}
-   collectShadowVideos(el.shadowRoot,out)
+  // A feed can contain thousands of elements. Avoid a full node list for
+  // each shadow tree when checking progress on tab switches.
+  const walk=document.createTreeWalker(root,NodeFilter.SHOW_ELEMENT)
+  for(let el=walk.nextNode();el;el=walk.nextNode()){
+   const shadow=el.shadowRoot
+   if(!shadow)continue
+   for(const v of shadow.querySelectorAll('video'))out.push(v)
+   collectShadowVideos(shadow,out)
   }
  }
  function collectVideos(doc,out){
@@ -172,7 +172,8 @@
    return
   }
   p.appliedAt=Date.now()
-  p.video=info.video||null
+  // Store only the seek position and token. A site can replace the entire
+  // player during navigation and retries already find the current player.
   try{
    if(info.yt&&typeof info.yt.seekTo==='function')info.yt.seekTo(p.t,true)
    else if(info.video)info.video.currentTime=p.t
@@ -241,7 +242,7 @@
     reportToTop(true)
     broadcastToIframes({__nautVp:'ping'})
    }else if(d.__nautVp==='seek'&&typeof d.t==='number'&&Number.isFinite(d.t)&&d.t>=3&&typeof d.token==='number'){
-    pendingSeek={t:d.t,token:d.token,done:false,rechecked:false,appliedAt:0,video:null}
+    pendingSeek={t:d.t,token:d.token,done:false,rechecked:false,appliedAt:0}
     tryApplySeek()
     broadcastToIframes({__nautVp:'seek',t:d.t,token:d.token})
    }
@@ -285,7 +286,7 @@
   const key=pageKey()
   seekToken++
   const tok=seekToken
-  pendingSeek={t:target,key,token:tok,done:false,rechecked:false,appliedAt:0,video:null}
+  pendingSeek={t:target,key,token:tok,done:false,rechecked:false,appliedAt:0}
   tryApplySeek()
   broadcastToIframes({__nautVp:'seek',t:target,token:tok})
   setTimeout(()=>{

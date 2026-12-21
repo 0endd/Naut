@@ -32,7 +32,7 @@ function updateDownloadRing(rows){
   const pct=Math.max(0.03,Math.min(1,bytes/total))
   downloadsBtn.style.setProperty('--dl-offset',(DL_RING_CIRC*(1-pct)).toFixed(2))
  }
- if(!$('#downloadsMenu'))dlRingPoll=setTimeout(()=>send('downloadList'),400)
+ if(!$('#downloadsMenu'))dlRingPoll=setTimeout(()=>send('downloadList'),active.every(r=>r.review)?4000:1000)
 }
 function downloadStarted(id=0,name='',total=0){
  if(typeof id==='string'){total=typeof name==='number'?name:0;name=id;id=0}
@@ -81,15 +81,17 @@ function fillDownloads(menu,place){
  menu.append(folder)
  const list=menu.querySelector('.files')
  let timer,layout=''
+ list.onscroll=()=>{if(panels().length>1){trimMenus(1);updateHoles()}}
  menu.dispose=()=>clearTimeout(timer)
  menu.update=rows=>{
   clearTimeout(timer)
   clearBtn.hidden=!rows.some(r=>!['Downloading','Paused','Extracting'].includes(r.status))
-  const key=rows.map(r=>r.id+':'+r.status+':'+r.resume).join(',')
+  const key=rows.map(r=>r.id+':'+r.status+':'+r.resume+':'+r.pending+':'+!!r.review).join(',')
   const changed=key!==layout
   if(changed){
    layout=key
    const focused=document.activeElement?.dataset.action
+   if(menu.contains(panels()[1]?.anchor||null))trimMenus(1)
    list.replaceChildren()
    for(const r of rows){
     const row=document.createElement('div')
@@ -102,17 +104,46 @@ function fillDownloads(menu,place){
      b.setAttribute('role','menuitem')
      b.dataset.action=cmd+':'+r.id
      b.innerHTML=icon(symbol)
-     b.onclick=()=>send('downloadList',b.dataset.action)
+     b.onclick=()=>{
+      if(cmd!=='show')for(const sibling of row.querySelectorAll('button'))sibling.disabled=true
+      send('downloadList',b.dataset.action)
+     }
      row.append(b)
      return b
     }
-    if(r.status==='Complete'||r.status==='Extracted'||r.status==='Extract failed')add('show','folder',r.status==='Extracted'?'Open extracted folder':'Show in folder')
-    if(r.status==='Downloading')add('pause','pause','Pause')
-    if(r.resume&&r.status!=='Downloading')add('resume','play','Resume')
-    if(r.status==='Downloading'||r.status==='Paused'||(r.status==='Interrupted'&&r.resume)){
+    if(r.status==='Complete'||r.status==='Saved on disk'||r.status==='Extracted'||r.status==='Extract failed')add('show','folder',r.status==='Extracted'?'Open extracted folder':'Show in folder')
+    const review=()=>{closeMenu();send('reviewDownloads')}
+    if(!r.pending&&(r.review||r.status==='Interrupted')){
+     const check=document.createElement('button')
+     check.type='button'
+     check.className='reviewTransfer'
+     check.textContent='Review'
+     check.title='Open WebView2 downloads to check for warnings or required actions'
+     check.onclick=review
+     row.append(check)
+    }
+    if(!r.pending&&!r.review&&r.status==='Downloading')add('pause','pause','Pause')
+    if(!r.pending&&r.resume&&r.status!=='Downloading')add('resume','play','Resume')
+    if(!r.pending&&(r.status==='Downloading'||r.status==='Paused'||(r.status==='Interrupted'&&r.resume))){
      const cancel=add('cancel','x','Cancel')
      cancel.className='cancelBtn'
      cancel.innerHTML=icon('x')+'<span>Cancel</span>'
+    }
+    row.tabIndex=0
+    row.oncontextmenu=e=>{
+     e.preventDefault()
+     const box=smallMenu(row,0,row.getBoundingClientRect().top-5,212,'markMenu',menu)
+     const action=(label,cmd)=>box.action(label,()=>{
+      trimMenus(1);updateHoles()
+      send('downloadList',cmd+':'+r.id)
+     })
+     if(['Downloading','Paused','Interrupted'].includes(r.status))box.action('Review downloads',review)
+     action('Copy download link','copy')
+     action('Copy file name','name')
+     for(const btn of row.querySelectorAll('[data-action]'))action(btn.title,btn.dataset.action.split(':')[0])
+     if(!r.resume&&!['Downloading','Paused','Extracting'].includes(r.status))action('Remove from list','forget')
+     box.place()
+     box.firstChild.focus({preventScroll:true})
     }
     list.append(row)
    }
@@ -127,7 +158,8 @@ function fillDownloads(menu,place){
    name.textContent=r.name||'Download'
    name.title=name.textContent
    const progress=r.status==='Downloading'||r.status==='Paused'||r.status==='Extracting'
-   meta.textContent=r.status==='Extracting'?'Extracting…':r.status+' · '+downloadSize(r.bytes)+(progress&&r.status!=='Extracting'&&r.total>0?' / '+downloadSize(r.total):'')
+   const label=r.pending||(r.review?'Waiting for confirmation':r.status==='Downloading'&&r.total>0&&r.bytes>=r.total?'Finishing':r.status)
+   meta.textContent=r.status==='Extracting'?'Extracting…':label+' · '+downloadSize(r.bytes)+(progress&&r.status!=='Extracting'&&r.total>0?' / '+downloadSize(r.total):'')
    track.hidden=!progress
    if(progress){
     if(r.status==='Extracting'){
@@ -146,7 +178,10 @@ function fillDownloads(menu,place){
    }
   })
   if(changed)place()
-  if(rows.some(r=>r.status==='Downloading'||r.status==='Extracting'))timer=setTimeout(()=>send('downloadList'),400)
+  if(rows.some(r=>r.pending||r.status==='Downloading'||r.status==='Extracting')){
+   const moving=rows.some(r=>r.pending||r.status==='Downloading'&&!r.review)
+   timer=setTimeout(()=>send('downloadList'),moving?400:2000)
+  }
  }
  send('downloadList')
 }

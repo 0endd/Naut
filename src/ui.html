@@ -37,7 +37,7 @@ form{display:flex;align-items:center}
 #bar{height:29px;flex:1;min-width:50px;margin:0 5px;gap:7px;border-radius:8px;padding:0 2px 0 10px;background:#13121d;color:#a7a3b8;border:1px solid #ffffff0e}
 #bar svg{height:16px;width:16px}#bar:focus-within{border-color:#9f83ef}input{flex:1;min-width:0;user-select:text;color:#f2efff}input::placeholder{color:#adaac0}input::selection{background:#674faa}
 #stream{height:34px;font-size:13px;font-weight:600;padding:0 12px;margin-right:5px;background:#ff5a6e18;border:1px solid #ff5a6e44;color:#ff6b7a}
-#stream.safe{color:#5ce5a8;background:#4df4be0e;border-color:#74f5cf31}#stream:hover{filter:brightness(1.17)}#stream svg{width:17px}
+#stream.safe{color:#38e59b;background:#4df4be0e;border-color:#74f5cf31}#stream:hover{filter:brightness(1.17)}#stream svg{width:17px}
 #home{position:absolute;inset:var(--header) 0 0;display:grid;place-items:center;overflow:hidden;background:#201835}
 canvas{position:absolute;inset:0;width:100%;height:100%}
 .center{width:min(620px,78%);text-align:center;position:relative;bottom:26px;z-index:1}
@@ -83,11 +83,11 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <button class="icon" data-op="forward" data-icon="forward" title="Forward (Alt+Right)"></button>
 <button class="icon" id="reload"></button>
 </div><div class="row" role="toolbar" aria-label="Bookmarks toolbar" hidden id="bookmarkBar"></div>
-<form id="bar"><button type="button" id="scheme" title="Site permissions" aria-label="Site permissions" aria-haspopup="dialog" aria-expanded="false"></button><input id="url" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Address">
+<form id="bar"><button type="button" id="scheme" title="Site permissions" aria-label="Site permissions" aria-haspopup="dialog" aria-expanded="false"></button><button type="button" class="enginePicker" aria-label="Change search engine" aria-haspopup="menu" data-icon="chevron"></button><input id="url" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Address">
 <span hidden id="storeRisk">Can access site data</span><button type="button" hidden id="storeAdd">Add to Naut</button>
 <button class="icon" type="button" data-icon="star" data-op="bookmark" title="Bookmark this page (Ctrl+D)"></button></form>
 <button hidden class="icon" id="closeExtension" data-icon="x" title="Close extension panel" aria-label="Close extension panel"></button>
-<div id="toolButtons" class="row" aria-label="Toolbar tools">
+<div id="customTools" class="row" hidden></div><div id="toolButtons" class="row" aria-label="Toolbar tools">
 <button class="icon" id="extensionsBtn" data-icon="puzzle" title="Extensions" aria-label="Extensions" aria-haspopup="menu" aria-expanded="false"></button>
 <button class="icon" id="downloadsBtn" data-icon="download" aria-label="Downloads" aria-haspopup="menu" aria-expanded="false" title="Downloads (Ctrl+J)"></button>
 <button class="icon" id="privateBtn" data-op="incognito" data-icon="incognito" aria-label="New Incognito tab" title="New Incognito tab (Ctrl+Shift+N)"></button>
@@ -105,7 +105,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <img id="picture" alt="" hidden><img id="desktopImage" alt="" hidden><video id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas></canvas><div class="sky"></div><div id="clock" hidden></div>
 <div class="center">
 <div class="brand"><span class="row" data-icon="logo"></span>Naut</div>
-<form id="search"><span class="row" data-icon="search"></span><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
+<form id="search"><button type="button" class="enginePicker" aria-label="Change search engine" aria-haspopup="menu"><span class="row" data-icon="search"></span><span class="row" data-icon="chevron"></span></button><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
 <button data-icon="forward" title="Go"></button></form>
 <div class="row" id="quick"></div>
 </div>
@@ -201,24 +201,39 @@ function receiveFrame(config,activity,prefs,extensions){
  if(extensions)next.extensions=extensions
  update(next)
 }
+// Coalesce selection changes before measuring tab geometry.
+let revealFrame
+function revealActiveTab(id){
+ cancelAnimationFrame(revealFrame)
+ revealFrame=requestAnimationFrame(()=>{
+  if(state?.tabs[state.active].id===id&&stripTabs.scrollWidth>stripTabs.clientWidth)
+   slots.get(id)?.scrollIntoView({inline:'nearest',block:'nearest'})
+ })
+}
 function update(s){
  const tab=s.tabs[s.active],settings=settingsActive(s),blank=!tab.url||settings,prev=state?.tabs[state.active],changed=prev?.id!==tab.id
  if(changed)++suggestionId
  if(changed||prev?.url!==tab.url){deviceDialog?.cancel();protocolDialog?.cancel()}
  if(menuAnchor===$('#scheme')&&prev?.url!==tab.url)closeMenu()
- if(s.prefs.toolbar_title)$('#titleRow span').textContent=(tab.private?'Incognito':tab.title||'New tab')+' — Naut'
- $('#scheme').disabled=!/^https?:/.test(tab.url)
+ const locationChanged=!prev||prev.url!==tab.url||prev.private!==tab.private
+ const modeChanged=!prev||settingsActive(state)!==settings||!!prev.url!==!!tab.url
+ if(s.prefs.toolbar_title&&(locationChanged||prev?.title!==tab.title||!state?.prefs.toolbar_title))$('#titleRow span').textContent=(tab.private?'Incognito':tab.title||'New tab')+' — Naut'
+ if(locationChanged)$('#scheme').disabled=!/^https?:/.test(tab.url)
  if(changed||(prev?.url!==tab.url&&document.activeElement!==$('#url')))$('#url').value=tab.url
  if(changed||prev?.url!==tab.url)$('#query').value=''
  if(!!tab.private!==!!prev?.private)downloadsBtn.classList.remove('unread')
+ if(!prev||!!tab.private!==!!prev.private){
  document.body.classList.toggle('incognito',!!tab.private)
  $('#privateBtn').title=tab.private?'Incognito tab · Open another (Ctrl+Shift+N)':'New Incognito tab (Ctrl+Shift+N)'
+ }
+ if(modeChanged){
  $('#home').hidden=!blank||settings
  $('#settings').hidden=!settings
  syncToolbarEditor()
- $('#line').hidden=!tab.loading
+ }
+ if(!prev||prev.loading!==tab.loading)$('#line').hidden=!tab.loading
  if(changed||s.panel!==state?.panel||s.bar!==state?.bar||s.prefs.compact!==state?.prefs.compact)closeMenu()
- $('#bookmarkBar').hidden=!s.bar
+ if(modeChanged||s.bar!==state?.bar||s.prefs!==state?.prefs)$('#bookmarkBar').hidden=!s.bar&&!(toolbarEditing&&s.prefs.bar)
  if(s.bar!==state?.bar)fitBookmarks()
  if(s.panel!=='bookmarks'&&editing)leaveEditor()
  if(!state||s.revision!==state.revision)send('catalog')
@@ -257,7 +272,8 @@ function update(s){
   }
   slot.index=i
   const old=slot.previousTab,el=slot.firstChild
-  el.classList.toggle('active',s.active===i)
+  if(changed||orderChanged)el.classList.toggle('active',s.active===i)
+  if(old===t)return
   if(old&&old.url!==t.url){
    slot.wheelPixels=0
    slot.pendingVolume=false
@@ -312,19 +328,21 @@ function update(s){
  if(changed){
   const retiring=orderChanged&&prev&&!slots.has(prev.id)&&stripTabs.querySelectorAll('.closing')
   if(retiring?.length)retiring.forEach(el=>el.revealAfterClose=tab.id)
-  else slots.get(tab.id).scrollIntoView({inline:'nearest',block:'nearest'})
+  else revealActiveTab(tab.id)
  }
  $('[data-op="back"]').disabled=!toolbarEditing&&!s.back;$('[data-op="forward"]').disabled=!toolbarEditing&&!s.forward
- if(!prev||prev.loading!==tab.loading||prev.url!==tab.url){
+ if(!prev||prev.loading!==tab.loading||settingsActive(state)!==settings||!!prev.url!==!!tab.url||prev.url.startsWith('https:')!==tab.url.startsWith('https:')){
  let reload=$('#reload');reload.disabled=!toolbarEditing&&blank;reload.dataset.op=tab.loading?'stop':'reload'
  reload.title=tab.loading?'Stop':'Reload (Ctrl+R)';reload.innerHTML=icon(reload.dataset.op)
  $('#scheme').innerHTML=icon(settings?'gear':blank?'search':tab.url.startsWith('https:')?'lock':'warn')
  }
- updateStore(s)
+ if(locationChanged||state?.extensions!==s.extensions||state?.incognito!==s.incognito||state?.extensionPanel!==s.extensionPanel)updateStore(s)
+ if(modeChanged||s.star!==state?.star){
  let star=$('[data-op="bookmark"]');star.disabled=blank
  star.querySelector('svg').style.fill=s.star?'var(--accent)':'none'
- let stream=$('#stream');stream.classList.toggle('safe',s.stream)
+ }
  if(!state||state.stream!==s.stream){
+ let stream=$('#stream');stream.classList.toggle('safe',s.stream)
    stream.classList.toggle('changed',!!state)
    stream.innerHTML=icon(s.stream?'off':'screen')
    stream.title='Streamproof '+(s.stream?'on':'off')+' (Ctrl+Shift+S)'
@@ -332,7 +350,8 @@ function update(s){
  }
  if(!state||state.prefs.master_volume!==s.prefs.master_volume)showMaster(s.prefs.master_volume??100)
  $('[data-op=exit]').title=s.prefs.background&&!s.incognito&&s.tabs.some(t=>!t.private)?'Close to tray (Ctrl+Shift+Q to quit)':'Close window'
- $('aside').hidden=s.panel!=='bookmarks'
+ if(!state||state.panel!==s.panel)$('aside').hidden=s.panel!=='bookmarks'
+ if(modeChanged||s.floating!==state?.floating||state?.prefs!==s.prefs){
  $('#toolbar [data-op="privacy"]').classList.toggle('on',settings)
  const player=$('#toolbar [data-op="player"]')
  player.disabled=!toolbarEditing&&blank&&!s.floating
@@ -340,23 +359,25 @@ function update(s){
  player.setAttribute('aria-label',player.title)
  player.setAttribute('aria-pressed',String(!!s.floating))
  player.classList.toggle('on',!!s.floating)
- syncQuick(s)
+ }
+ if(modeChanged||s.prefs!==state?.prefs)syncQuick(s)
  if(menuAnchor){$('#quickSettings')?.refresh(s);$('#downloadsMenu')?.refresh(s)}
  tintHeader(s)
- refreshImport(s)
+ if(settings||settingsActive(state)||s.status!==state?.status||!state||s.counts.some((n,i)=>n!==state.counts[i])||s.preview.some((n,i)=>n!==state.preview[i]))refreshImport(s)
  syncHistory(s)
  syncSessions(s)
- $('#warning').hidden=!s.warning;$('#warning span').textContent=s.warning
+ if(!state||s.warning!==state.warning){$('#warning').hidden=!s.warning;$('#warning span').textContent=s.warning}
  const checkDesktop=!state||changed||state.prefs.desktop_source!==s.prefs.desktop_source||state.prefs.wallpaper!==s.prefs.wallpaper||prev?.url!==tab.url
  const privacyVisible=settings&&!$('#dashboardPage').hidden
  const checkPrivacy=privacyVisible&&(!settingsActive(state)||s.loginOrigin!==state?.loginOrigin)
  $('#closeExtension').hidden=!s.extensionPanel
  extensionsBtn.classList.toggle('activePanel',!!s.extensionPanel)
+ const updateHome=modeChanged||s.prefs!==state?.prefs||s.picture!==state?.picture||s.video!==state?.video
  state=s
- syncClock()
+ if(updateHome)syncClock()
  deviceDialog?.place()
  protocolDialog?.place()
- syncWallpaper(s)
+ if(updateHome)syncWallpaper(s)
  if(checkDesktop)refreshDesktop()
  if(checkPrivacy)loadDashboard()
 }
@@ -470,6 +491,7 @@ function landscape(){
 /*WALLPAPERS*/
 /*OVERVIEW*/
 /*TOOLBAR*/
+/*TOOLS*/
 /*KEY_EDITOR*/
 /*PREFERENCES*/
 initShell();initToolbar();libraryControls();initFolders();initWallpapers()

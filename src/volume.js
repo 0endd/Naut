@@ -31,10 +31,18 @@
    const volume=Object.getOwnPropertyDescriptor(proto,'volume')
    const play=proto.play
    const tracked=new Set()
-   const adjust=media=>{
+   // A long feed can create thousands of transient players between volume
+   // changes. Release tracking records as each old player is collected.
+   const retired=new FinalizationRegistry(ref=>tracked.delete(ref))
+   const track=media=>{
+    const ref=new WeakRef(media)
+    tracked.add(ref)
+    retired.register(media,ref)
+   }
+   const adjust=(media,starting=false)=>{
     if(!(media instanceof win.HTMLMediaElement))return
     let entry=originals.get(media)
-    if(!entry)tracked.add(new WeakRef(media))
+    if(!entry)track(media)
     if(!entry||Math.abs(media.volume-entry.last)>.00001)entry={base:media.volume}
     if(factor<=1){
      const level=Math.min(1,Math.max(0,entry.base*factor))
@@ -43,7 +51,9 @@
      if(b)b.node.gain.value=1
     }else{
      if(Math.abs(media.volume-entry.base)>.00001)volume.set.call(media,entry.base)
-     const b=ensureBoost(media)
+     // A paused video or a muted thumbnail needs no new audio graph.
+     // Install it at play or unmute, preserving existing graph connections.
+     const b=boosted.get(media)||(!media.muted&&(starting||!media.paused)&&ensureBoost(media))
      if(b){
       if(audioCtx?.state==='suspended')audioCtx.resume().catch(()=>{})
       b.node.gain.value=factor
@@ -55,7 +65,7 @@
    // Media events are queued. Set the output before native play(), including
    // for detached Audio objects, and scale player volume restores synchronously.
    function start(...args){
-    adjust(this)
+    adjust(this,true)
     return play.apply(this,args)
    }
    function setVolume(value){
@@ -64,7 +74,7 @@
      return volume.set.call(this,base)
     const level=base*Math.min(1,factor)
     volume.set.call(this,level)
-    if(!originals.has(this))tracked.add(new WeakRef(this))
+    if(!originals.has(this))track(this)
     originals.set(this,{base,last:this.volume})
    }
    if(volume?.configurable&&volume.set){
@@ -85,7 +95,7 @@
      if(!media)tracked.delete(ref)
      else if(!media.isConnected||media.getRootNode()!==doc)adjust(media)
     }
-    doc.querySelectorAll('audio,video').forEach(adjust)
+    doc.querySelectorAll('audio,video').forEach(media=>adjust(media))
     for(let i=0;i<win.frames.length;i++)apply(win.frames[i],next)
     if(next===1&&!audioCtx){
      for(const name of events)doc.removeEventListener(name,listen,true)

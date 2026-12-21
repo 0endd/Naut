@@ -8,3 +8,5 @@
 /Naut.exe
 /Naut.exe.bak
 /Naut-Updated.exe
+
+!/vendor/engines/

@@ -173,7 +173,7 @@ body:not(.motion) *{animation:none!important;transition:none!important}
 @media(max-height:630px){.brand{font-size:38px;margin-bottom:15px}.brand svg{width:44px;height:44px}#quick{margin-top:10px;gap:5px}.center{bottom:0}.tile{width:36px;height:36px}.shortcut{padding:3px;gap:4px}}
 
 header[data-tint]:not([data-tint=""]) #stream svg{background:#171526;border-radius:4px}
-header[data-tint]:not([data-tint=""]) #stream.safe{color:#5ce5a8}
+header[data-tint]:not([data-tint=""]) #stream.safe{color:#38e59b}
 header[data-tint]:not([data-tint=""]) #stream:not(.safe){color:#ff6b7a}
 header[data-tint]:not([data-tint=""]) #bar{border-color:var(--line)}
 header[data-tint]:not([data-tint=""]) #bar:focus-within{border-color:var(--accent)}
@@ -223,12 +223,16 @@ body.streamRing #streamOutline{opacity:.7}
 .tab.asleep>span{opacity:.65}.tab.asleep>:first-child{filter:grayscale(1);opacity:.65}
 
 .slot.privateTab:not(.collapsed){min-width:96px}
-.privateTab .tab{--private:color-mix(in srgb,#a778ff 72%,var(--text));background:color-mix(in srgb,#9060ee 10%,var(--strip));gap:8px;padding-left:8px}
-.privateTab .tab:hover{background:color-mix(in srgb,#9060ee 19%,var(--strip))}
-.privateTab .tab.active{background:linear-gradient(105deg,color-mix(in srgb,#9060ee 27%,var(--bar)),color-mix(in srgb,#9060ee 11%,var(--bar)));color:var(--text);box-shadow:inset 0 1px 0 #bb98ff42}
-.privateTab .tab>.incognito{color:var(--private);width:23px;height:21px;background:color-mix(in srgb,#a778ff 16%,transparent);padding:3px;border-radius:7px;stroke-width:2}
-.privateTab .tab.active>.incognito{color:white;background:#7445cf}
-.privateTab .tab>span>b{font:600 12.5px 'Segoe UI',sans-serif}
+.privateTab .tab{padding-left:8px;gap:7px}
+.privateTab .tab.active{background:var(--bar);color:var(--text)}
+.privateTab .tab>.incognito{
+ flex:none;width:22px;height:20px;padding:2px 3px;border-radius:6px;
+ background:color-mix(in srgb,var(--text) 7%,transparent);
+ color:var(--sub);stroke-width:1.7
+}
+.privateTab .tab>span{direction:ltr;text-align:left}
+.privateTab .tab>span>b{font-size:12px;font-weight:500}
+.privateTab .tab>span>b.withTitle{margin-right:7px;color:var(--sub);font-size:11px}
 .compact .privateTab .tab>.incognito{height:19px;width:21px}
 .settingsSearch{display:flex;align-items:center;gap:7px;background:var(--field);border:1px solid var(--line);border-radius:9px;padding:9px 10px;margin:0 0 12px}
 .settingsSearch:focus-within{border-color:var(--accent)}
@@ -288,3 +292,27 @@ body.streamRing #streamOutline{opacity:.7}
 #quick .tile .siteIcon{grid-template:1fr / 1fr}
 #quick .tile .siteIcon img{width:100%;height:100%;object-fit:contain}
 @media(max-height:630px){#quick .shortcut:not(.addShortcut) .tile :is(svg,.siteIcon,.bundledIcon){width:25px;height:25px}}
+#bar .enginePicker,#search .enginePicker{display:flex;align-items:center;gap:3px;padding:0;background:transparent;color:inherit;box-shadow:none;height:22px;width:16px;flex:none}
+#bar .enginePicker{margin-left:-6px}
+#search .enginePicker{width:36px;height:32px}
+#bar .enginePicker svg,#search .enginePicker span:last-child svg{width:12px;height:12px;transform:rotate(90deg)}
+#bar .enginePicker:hover,#search .enginePicker:hover,.toolMenu [aria-current]{background:var(--hover);color:var(--accent)}
+.toolMenu [aria-current]::after{content:"✓";margin-left:auto}
+#toolEditor{width:100%;min-width:0;overflow-wrap:anywhere}
+#toolEditor textarea{display:block;resize:vertical;width:100%;min-height:150px;margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--text);font:13px/1.5 Consolas,monospace;user-select:text}
+#toolEditor summary{cursor:pointer;margin-top:8px;color:var(--accent)}
+#toolEditor output{font-size:12px}
+nav .settingsSearch{padding:10px 12px;gap:9px;background:var(--surface);border-radius:11px}
+nav .settingsSearch:focus-within{box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent)}
+#settingResults button:focus-visible{background:var(--hover);color:var(--accent);outline-offset:-2px}
+#settingResults small{font-size:12px;white-space:nowrap}
+#settingResults h1{font-size:20px;margin-bottom:16px}
+@media(max-width:960px){
+ #customTools .icon{width:25px;height:24px}
+ #customTools svg{width:15px;height:15px}
+}
+@media(max-width:780px){
+ #toolbar:has(#customTools:not([hidden])) #bookmarkBar{max-width:34px}
+ #toolbar:has(#customTools:not([hidden]))>.icon{width:26px}
+}
+.toolMenu .engineLogo{flex:none;object-fit:contain;border-radius:4px;background:#fff;padding:1px;width:18px;height:18px}

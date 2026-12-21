@@ -190,6 +190,8 @@ struct Tab {
     has_media: bool,
     #[serde(skip)]
     video_active_until: Option<Instant>,
+    #[serde(skip)]
+    audio_grace_until: Option<Instant>,
     colour: Option<String>,
     volume: u8,
     #[serde(skip)]
@@ -211,6 +213,14 @@ struct Tab {
     suspend_after: Option<Instant>,
 }
 impl Tab {
+    fn playback_cache_active(&self, prefs: &Settings, now: Instant) -> bool {
+        let audio = self.playing || self.audio_grace_until.is_some_and(|until| now < until);
+        if self.music_site() {
+            prefs.music_memory && audio
+        } else {
+            prefs.video_low_memory && (audio || self.video_active(now))
+        }
+    }
     fn video_active(&self, now: Instant) -> bool {
         self.video_active_until.is_some_and(|until| until > now)
     }
@@ -272,6 +282,7 @@ impl Tab {
             playing: false,
             has_media: false,
             video_active_until: None,
+            audio_grace_until: None,
             colour: None,
             volume: 100,
             zoom: 100,
@@ -328,6 +339,7 @@ struct Browser {
     policy: privacy::Policy,
     devices: devices::Queue,
     blocker: ublock::Blocker,
+    regular_blocker_pending: bool,
     downloads: downloads::Downloads,
     download_protection: downloads::Protection,
     winrar: winrar::AutoExtract,
@@ -369,6 +381,7 @@ struct Browser {
     pending_protocol: Option<(u64, u64, String)>,
     protocol_serial: u64,
     prune_at: Option<Instant>,
+    startup_cleanup: Option<Instant>,
     resident_trim_at: Option<Instant>,
     last_resident_trim: Option<Instant>,
 }
@@ -386,6 +399,16 @@ const RESIDENT_SETTLE_TIME: Duration = Duration::from_secs(20);
 const RESIDENT_TRIM_COOLDOWN: Duration = Duration::from_secs(60);
 const VIDEO_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const VIDEO_ACTIVITY_LIFETIME: Duration = Duration::from_secs(24);
+fn has_memory_headroom() -> bool {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.is_ok()
+        && memory.dwMemoryLoad < 85
+        && memory.ullAvailPhys >= 768 * 1024 * 1024
+}
 fn wake(p: &WebView) {
     let _ = p.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
     unsafe {
@@ -874,9 +897,15 @@ impl Browser {
         let _ = self.ui.set_memory_usage_level(level);
     }
     fn sync_ui_memory(&self) {
+        // When every visible WebView requests Low, WebView2 can evict the
+        // whole working set during playback. Keeping the controls at Normal
+        // trades higher resident memory for fewer page faults.
+        let steady = self.prefs.steady_playback && self.video_cache_low.is_some()
+            && has_memory_headroom();
         let low = self.prefs.saver
             && (self.window.is_minimized()
-                || (self.page().is_some()
+                || (!steady && (self.page().is_some()
+                    || (self.tabs[self.active].url.is_empty() && self.prefs.wallpaper_saver))
                     && self.panel.is_empty()
                     && self.menu_holes.borrow().is_empty()));
         self.set_ui_low(low);
@@ -1079,6 +1108,14 @@ impl Browser {
         }
         if self.active != i {
             self.capture_video_progress_tab(self.active);
+            // A speculative blank view holds no navigation or page state.
+            // Don't keep it behind the next tab while its media starts up.
+            let old = &mut self.tabs[self.active];
+            if self.prefs.saver && old.url.is_empty() && old.warm_until.take().is_some() {
+                old.page = None;
+                old.reduced = false;
+                old.sleep_at = None;
+            }
             self.schedule_resident_trim(Instant::now());
         }
         if self.active != i
@@ -1145,7 +1182,6 @@ impl Browser {
     // Reuse a single blank WebView while the user types. Never resolve or
     // navigate a partial address. Do not create a second renderer under pressure.
     fn prepare_for_input(&mut self) {
-        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let tab = &self.tabs[self.active];
         if !self.prefs.prepare_input || tab.private || !tab.url.is_empty()
             || tab.page.is_some() || self.prepared.is_some() || self.tray.is_some()
@@ -1153,13 +1189,7 @@ impl Browser {
         {
             return;
         }
-        let mut memory = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GlobalMemoryStatusEx(&mut memory) }.is_err()
-            || memory.dwMemoryLoad >= 85 || memory.ullAvailPhys < 768 * 1024 * 1024
-        {
+        if !has_memory_headroom() {
             return;
         }
         if let Ok(page) = self.create_page(tab.id, false) {
@@ -1254,17 +1284,23 @@ impl Browser {
         // audio state as well, even when the page cannot send a video hint.
         let target = (self.prefs.saver
             && self.tray.is_none() && !self.window.is_minimized()
-            && if tab.music_site() { self.prefs.music_memory && tab.playing }
-               else { self.prefs.video_low_memory && (tab.video_active(now) || tab.playing) }).then_some(tab.id);
+            && tab.playback_cache_active(&self.prefs, now)).then_some(tab.id);
         if self.video_cache_low == target { return; }
+        let previous = self.video_cache_low;
+        self.video_cache_low = target;
+        if self.prefs.steady_playback && target.is_some() {
+            self.sync_ui_memory();
+        }
         if let Some(page) = &tab.page {
             if target.is_some() {
                 let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
-            } else if self.video_cache_low == Some(tab.id) && !tab.reduced {
+            } else if previous == Some(tab.id) && !tab.reduced {
                 let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
             }
         }
-        self.video_cache_low = target;
+        if self.prefs.steady_playback && target.is_none() {
+            self.sync_ui_memory();
+        }
     }
     fn schedule_resident_trim(&mut self, now: Instant) {
         if self.prefs.saver && self.tray.is_none() && !self.window.is_minimized() {
@@ -1298,6 +1334,26 @@ impl Browser {
         let now = Instant::now();
         self.popups.expire(now);
         self.check_listening(now);
+        // Release transient first-run allocations only on an idle blank window.
+        // Never evict live site caches or touch a shared profile during playback.
+        if self.startup_cleanup.is_some_and(|at| at <= now) {
+            self.startup_cleanup = None;
+            if self.prefs.saver && self.player.is_none() && self.tray.is_none()
+                && self.prepared.is_none() && self.private.is_none()
+                && self.tabs.iter().all(|t| t.url.is_empty() && t.page.is_none())
+                && self.can_reclaim_memory()
+            {
+                unsafe {
+                    let _ = self.ui.webview().CallDevToolsProtocolMethod(
+                        windows::core::w!("Memory.simulatePressureNotification"),
+                        windows::core::w!(r#"{"level":"critical"}"#),
+                        &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(
+                            Box::new(|_, _| Ok(())),
+                        ),
+                    );
+                }
+            }
+        }
         if self.prune_at.is_some_and(|t| t <= now) {
             if self.prune_expired_lists(true) {
                 self.render();
@@ -1358,6 +1414,7 @@ impl Browser {
                     .iter()
                     .any(|t| t.url.is_empty() && t.page.is_some())
                 && !self.window.is_minimized()
+                && has_memory_headroom()
             {
                 let active = self.active;
                 if self.tabs[active].url.is_empty() && !self.tabs[active].private {
@@ -1402,6 +1459,15 @@ impl Browser {
             if let Some(deadline) = tab.sleep_at
                 && deadline <= now
             {
+                let transferring = if tab.private {
+                    self.private.as_ref().is_some_and(|p| p.downloads.transferring(tab.id))
+                } else {
+                    self.downloads.transferring(tab.id)
+                };
+                if transferring {
+                    tab.sleep_at = Some(now + Duration::from_secs(10));
+                    continue;
+                }
                 let video_until = tab.video_active_until.filter(|&until| until > now);
                 tab.sleep_at = tab.page.as_ref().and_then(|p| {
                     if video_until.is_some() {
@@ -1470,6 +1536,7 @@ impl Browser {
         self.release_idle_resident_memory(now);
         self.update_video_cache(now);
         let video_hint = self.video_cache_low.and(self.tabs[self.active].video_active_until).filter(|t| *t > now);
+        let audio_grace = self.video_cache_low.and(self.tabs[self.active].audio_grace_until).filter(|t| *t > now);
         let snap_tick = self.step_dock_snap();
         self.tabs
             .iter()
@@ -1479,8 +1546,10 @@ impl Browser {
             .chain(self.listening.deadline())
             .chain(self.park_at)
             .chain(self.prune_at)
+            .chain(self.startup_cleanup)
             .chain(self.resident_trim_at)
             .chain(video_hint)
+            .chain(audio_grace)
             .chain(self.site_volume.deadline)
             .chain(self.video_progress.deadline)
             .chain(self.video_poll_at)
@@ -1543,6 +1612,13 @@ impl Browser {
         }
         Ok(())
     }
+    fn blocker_enabled(&self) -> bool {
+        if self.regular_blocker_pending {
+            self.private.as_ref().map_or(self.prefs.ublock, |p| p.blocker.enabled())
+        } else {
+            self.blocker.enabled()
+        }
+    }
     fn create_page(&mut self, id: u64, private: bool) -> Result<WebView> {
         let env = if private {
             if self.private.is_none() {
@@ -1555,6 +1631,13 @@ impl Browser {
                 .anchor()
                 .environment()
         } else {
+            // An Incognito launch starts with only the private extension.
+            // Load and verify the separate regular copy before creating any
+            // regular site view, including prewarmed tabs and popups.
+            if self.regular_blocker_pending {
+                self.blocker.set(self.prefs.ublock)?;
+                self.regular_blocker_pending = false;
+            }
             self.ui.environment()
         };
         let title = self.proxy.clone();
@@ -1797,6 +1880,7 @@ impl Browser {
             tab.playing = false;
             tab.has_media = false;
             tab.video_active_until = None;
+            tab.audio_grace_until = None;
         }
         tab.unloaded = false;
         tab.direct_navigation = true;
@@ -1981,6 +2065,12 @@ impl Browser {
                     && let Some(page) = &tab.page
                     && silent(page)
                 {
+                    if self.downloads.transferring(id)
+                        || self.private.as_ref().is_some_and(|p| p.downloads.transferring(id))
+                    {
+                        tab.sleep_at = Some(Instant::now() + Duration::from_secs(10));
+                        return Ok(false);
+                    }
                     if tab.video_active(Instant::now()) {
                         tab.sleep_at = tab.video_active_until;
                         return Ok(false);
@@ -2029,6 +2119,10 @@ impl Browser {
                 self.warning = "Download blocked. This file type could run software or scripts.".into();
             }
             Msg::DownloadUpdated => {
+                self.downloads.release_finished();
+                if let Some(private) = &self.private {
+                    private.downloads.release_finished();
+                }
                 if let Some(list) = self.downloads_for(self.tabs[self.active].private) {
                     let _ = list.update(&self.ui, "");
                 }
@@ -2039,6 +2133,13 @@ impl Browser {
                 let mut poll = false;
                 if let Some((idx, tab)) = self.tabs.iter_mut().enumerate().find(|(_, t)| t.id == id)
                 {
+                    // Keep the same cache policy through brief seeks and track
+                    // transitions. Never extend playback or suppress a pause.
+                    if playing {
+                        tab.audio_grace_until = None;
+                    } else if tab.playing && self.video_cache_low == Some(id) && !tab.loading {
+                        tab.audio_grace_until = Some(Instant::now() + Duration::from_secs(5));
+                    }
                     tab.playing = playing;
                     if playing {
                         tab.has_media = true;
@@ -2265,7 +2366,11 @@ impl Browser {
                 if op == "downloadStarted" {
                     let (source, private, id, name, total): (u64, bool, u64, String, i64) =
                         serde_json::from_str(&arg)?;
-                    self.popups.discard(source);
+                    if let Some(view) = self.popups.take_download(source)
+                        && let Some(list) = self.downloads_for(private)
+                    {
+                        list.hold_popup(source, view);
+                    }
                     if self.tabs[self.active].private == private {
                         self.ui.evaluate_script(&format!(
                             "downloadStarted({},{},{})",
@@ -2273,6 +2378,14 @@ impl Browser {
                             json!(name),
                             total
                         ))?;
+                    }
+                    return Ok(false);
+                }
+                if op == "reviewDownloads" {
+                    let page = self.page().ok_or("Open a website in this profile to review downloads.")?;
+                    unsafe {
+                        page.webview().cast::<ICoreWebView2_9>()?.OpenDefaultDownloadDialog()
+                            .map_err(|_| "Could not open the download panel. Try a regular web tab.")?;
                     }
                     return Ok(false);
                 }
@@ -2736,7 +2849,7 @@ impl Browser {
                             "quickToggle" => {
                                 let mut next = self.prefs.clone();
                                 match arg.as_str() {
-                                    "ublock" => next.ublock = !self.blocker.enabled(),
+                                    "ublock" => next.ublock = !self.blocker_enabled(),
                                     "idm"
                                         if !self.tabs[current].private
                                             && !self.incognito
@@ -2787,8 +2900,8 @@ impl Browser {
                             self.winrar
                                 .apply(prefs.auto_extract(), prefs.winrar_delete);
                         }
-                        if self.prefs.ublock != prefs.ublock
-                            || (op == "reset" && !self.blocker.enabled())
+                        if !self.regular_blocker_pending && (self.prefs.ublock != prefs.ublock
+                            || (op == "reset" && !self.blocker.enabled()))
                         {
                             self.blocker
                                 .set(prefs.ublock)
@@ -3560,6 +3673,7 @@ impl Browser {
                         if let Msg::Loading(_, value) = msg {
                             if value {
                                 tab.video_active_until = None;
+                                tab.audio_grace_until = None;
                             }
                             if value && !tab.loading {
                                 tab.direct_navigation = false;
@@ -3851,7 +3965,7 @@ fn run() -> Result<()> {
         prefs.wallpaper = Settings::default().wallpaper;
     }
     let session = profile::Profile::open(&data, prefs.remember_sites)?;
-    let prepare = (prefs.ublock
+    let prepare = (!incognito && prefs.ublock
         && !session
             .path()
             .join("extension/uBlock0.chromium/manifest.json")
@@ -3886,9 +4000,7 @@ fn run() -> Result<()> {
         instance::Receiver::new(hwnd, &data, proxy.clone()).ok()
     };
     frame_style(hwnd);
-    if prefs.stream_start {
-        privacy::capture(hwnd, true);
-    }
+    let capture_failed = prefs.stream_start && !privacy::capture(hwnd, true);
     let ipc = proxy.clone();
     let first = std::cell::Cell::new(true);
     let mut ctx = WebContext::new(Some(session.path().join("Runtime")));
@@ -3943,7 +4055,7 @@ fn run() -> Result<()> {
     }
     let mut blocker = ublock::Blocker::new(anchor, session.path());
     let mut init_error = String::new();
-    if let Err(e) = blocker.start(prefs.ublock, prefs.remember_sites) {
+    if let Err(e) = blocker.start(!incognito && prefs.ublock, prefs.remember_sites) {
         init_error = format!("uBlock Origin unavailable. {e}");
         prefs.ublock = false;
     }
@@ -4037,6 +4149,7 @@ fn run() -> Result<()> {
         shortcut_origins: prefs.shortcut_origins(),
         prefs,
         blocker,
+        regular_blocker_pending: incognito,
         downloads: Default::default(),
         download_protection,
         winrar,
@@ -4049,7 +4162,9 @@ fn run() -> Result<()> {
         inspector_height: 320,
         policy,
         devices: Default::default(),
-        init_error,
+        init_error: if capture_failed {
+            format!("Capture protection failed. Check before sharing. {init_error}")
+        } else { init_error },
         warning: String::new(),
         bookmarks: bookmarks::Index::new(&library),
         library,
@@ -4080,6 +4195,7 @@ fn run() -> Result<()> {
         pending_protocol: None,
         protocol_serial: 0,
         prune_at,
+        startup_cleanup: Some(Instant::now() + Duration::from_secs(12)),
         resident_trim_at: None,
         last_resident_trim: None,
     };
@@ -4296,6 +4412,23 @@ mod ui_test;
 mod perf_tests {
     use super::*;
     #[test]
+    fn playback_cache_grace_respects_expiry_and_settings() {
+        let now = Instant::now();
+        let mut tab = Tab::new(1);
+        let mut prefs = Settings::default();
+        tab.audio_grace_until = Some(now + Duration::from_secs(5));
+        assert!(tab.playback_cache_active(&prefs, now));
+        assert!(!tab.playback_cache_active(&prefs, now + Duration::from_secs(5)));
+        assert!(!tab.playing && !tab.video_active(now));
+        prefs.video_low_memory = false;
+        assert!(!tab.playback_cache_active(&prefs, now));
+        tab.url = "https://music.youtube.com/".into();
+        assert!(tab.playback_cache_active(&prefs, now));
+        prefs.music_memory = false;
+        assert!(!tab.playback_cache_active(&prefs, now));
+        assert!(!prefs.steady_playback);
+    }
+    #[test]
     fn browser_arguments_enable_fast_navigation_without_v8_throttle() {
         let mut s = Settings::default();
         let saver_args = browser_arguments(&s);
@@ -4354,6 +4487,15 @@ fn ui_html() -> String {
         .replace("/*OVERVIEW*/", include_str!("overview.js"))
         .replace("/*OVERVIEW_STYLE*/", include_str!("overview.css"))
         .replace("/*TOOLBAR*/", include_str!("toolbar.js"))
+        .replace("/*TOOLS*/", include_str!("extra_tools.js"))
+        .replace("/*ENGINE_ICONS*/", &serde_json::json!({
+            "DuckDuckGo": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/DuckDuckGo.ico")),
+            "Brave": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Brave.ico")),
+            "Google": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Google.ico")),
+            "Bing": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Bing.ico")),
+            "Startpage": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Startpage.png")),
+            "Wikipedia": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Wikipedia.ico")),
+        }).to_string())
         .replace("/*KEY_EDITOR*/", include_str!("key_editor.js"))
         .replace("[]/*KEY_DEFINITIONS*/", &serde_json::to_string(bindings::DEFINITIONS).expect("valid shortcut definitions"))
         .replace("/*PREFERENCES*/", include_str!("preferences.js"))

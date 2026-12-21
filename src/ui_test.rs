@@ -63,15 +63,29 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    showGroup(groups.findIndex(group=>group[1]==='palette'))
    if(document.body.classList.contains('customizeTools'))throw Error('customization outside Settings')
    update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
-   if(!document.body.classList.contains('customizeTools')||$('#toolbarPalette [data-tool=boost]').hidden||!$('#toolButtons [data-tool=downloads]').draggable)throw Error('Appearance toolbar palette')
+   if(!document.body.classList.contains('customizeTools')||$('#toolbarPalette [data-tool=boost]').hidden)throw Error('Appearance toolbar palette')
+   const toolPointer=(item,type,target)=>{
+    const r=target.getBoundingClientRect()
+    item.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,pointerId:15,clientX:r.left+r.width/2,clientY:r.top+r.height/2}))
+   }
    const dragTool=(item,target)=>{
-    const dataTransfer=new DataTransfer()
-    item.dispatchEvent(new DragEvent('dragstart',{bubbles:true,dataTransfer}))
-    target.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer}))
+    toolPointer(item,'pointerdown',item)
+    toolPointer(item,'pointermove',target)
+    toolPointer(item,'pointerup',target)
+   }
+   const addressWidth=$('#bar').offsetWidth
+   for(const lane of ['#toolNav','#toolButtons']){
+    const button=$('#toolbarPalette [data-tool=boost]')
+    toolPointer(button,'pointerdown',button)
+    toolPointer(button,'pointermove',$(lane))
+    if(!$(lane+' .toolGap')||$('#bar').offsetWidth>=addressWidth)throw Error('no room preview for '+lane)
+    toolPointer(button,'pointercancel',button)
+    if($('.toolGap')||$('#bar').offsetWidth!==addressWidth)throw Error('cancelled drag changed toolbar')
    }
    dragTool($('#toolbarPalette [data-tool=boost]'),$('#toolButtons'))
    const boostAdded={...s,prefs:{...s.prefs,toolbar_order:['boost'],toolbar_hidden:s.prefs.toolbar_hidden.filter(id=>id!=='boost')}}
    update({...boostAdded,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   if($('#bar').offsetWidth>=addressWidth||$('#toolButtons').scrollWidth>$('#toolButtons').clientWidth)throw Error('toolbar clipped new action')
    dragTool($('#toolButtons [data-tool=boost]'),$('#toolbarPalette'))
    customizeToolbar(true)
    const arranged={...s.prefs,toolbar_order:['reload','space:0','address','back'],toolbar_overflow:['downloads'],toolbar_title:true,touch_density:true}
@@ -102,8 +116,37 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    $('[data-action="pause:7"]').click()
    updateDownloads([{...file,status:'Paused',resume:true}])
    if(!$('[data-action="resume:7"]'))throw Error('resume button')
+   updateDownloads([{...file,bytes:1024}])
+   if(!$('.downloadInfo small').textContent.includes('Finishing'))throw Error('finishing download')
+   updateDownloads([{...file,bytes:1024,review:true}])
+   if(!$('.reviewTransfer')||!$('[data-action="cancel:7"]'))throw Error('stalled download actions')
+   updateDownloads([{...file,bytes:1024,pending:'Cancelling'}])
+   if($('[data-action="cancel:7"]')||!$('.downloadInfo small').textContent.includes('Cancelling'))throw Error('duplicate cancellation')
+   updateDownloads([{...file,status:'Saved on disk',bytes:1024}])
+   if(!$('[data-action="show:7"]')||$('[data-action="cancel:7"]')||downloadsBtn.classList.contains('downloading'))throw Error('saved file still active')
    updateDownloads([{...file,status:'Complete',bytes:1024}])
    if(!$('[data-action="show:7"]')||$('[data-action="cancel:7"]')||$('#downloadsMenu .clearDownloads').hidden)throw Error('finished download')
+   $('.downloadItem').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))
+   if(!$('.markMenu')?.textContent.includes('Remove from list'))throw Error('download context')
+   $('.markMenu button').click()
+   closeMenu()
+   const logoChecks=[]
+   for(const picker of all('.enginePicker')){
+    picker.click()
+    const icons=all('.toolMenu .engineLogo')
+    if(icons.length!==6||!$('.toolMenu [aria-current]'))throw Error('engine logos')
+    for(const img of icons)logoChecks.push(img.decode())
+    closeMenu()
+   }
+   $('#bar .enginePicker').click()
+   if(!$('.toolMenu')?.textContent.includes('DuckDuckGo')||all('.toolMenu button').length!==6)throw Error('engine picker')
+   closeMenu()
+   $('#toolEditor button').click()
+   renderCustomTools($('#toolEditor textarea').value)
+   $('#customTools button').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))
+   if(!$('.toolMenu')?.textContent.includes('History'))throw Error('custom menu')
+   closeMenu()
+   renderCustomTools('')
    quickOpen()
    if($('#downloadsMenu')||!$('#quickSettings'))throw Error('overlapping menus')
    closeMenu()
@@ -157,8 +200,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update({...s,stream:false,prefs:{...s.prefs,stream_border_mode:'Unprotected',motion:false}})
    if(!document.body.classList.contains('streamRing'))throw Error('stream ring should show in Unprotected warning mode')
    update({...s,prefs:{...s.prefs,motion:false}})
-   if(getComputedStyle($('#stream')).color!=='rgb(92, 229, 168)')throw Error('stream on green '+getComputedStyle($('#stream')).color)
-   if(!document.body.classList.contains('streamRing')||document.body.style.getPropertyValue('--stream-ring')!=='#ff3b5c')throw Error('stream ring active')
+   if(getComputedStyle($('#stream')).color!=='rgb(56, 229, 155)')throw Error('stream on green '+getComputedStyle($('#stream')).color)
+   if(!document.body.classList.contains('streamRing')||document.body.style.getPropertyValue('--stream-ring')!=='#38e59b')throw Error('stream ring active')
    update({...s,prefs:{...s.prefs,stream_border:false,motion:false}})
    if(document.body.classList.contains('streamRing'))throw Error('stream ring toggle off')
    update(s)
@@ -175,7 +218,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    }
    checkLayout()
    const bar=$('#bookmarkBar')
-   if(bar.previousElementSibling.id!=='toolNav'||!$('#toolNav #reload')||bar.nextElementSibling.id!=='bar')throw Error('inline position')
+   if(bar.parentElement.id!=='toolNav'||bar.previousElementSibling.id!=='reload'||bar.parentElement.nextElementSibling.id!=='bar')throw Error('inline position')
    $('#bookmarkBar button').click()
    folderLinks([0,['Work'],[{title:'Test link',url:'https://example.org/'}],[1]])
    if(!$('.bookmarkPopup')||!$('.bookmarkPopup').textContent.includes('Test link'))throw Error('folder menu')
@@ -361,7 +404,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if($('#quickSettings'))throw Error('quick settings click outside')
    const preferences={...t,tabs:[s.tabs[0],{id:2,title:'Settings',url:settingsUrl}],loginOrigin:'https://example.invalid'}
    update(preferences)
-   if($('#settings').hidden||!$('#home').hidden||!$('.slot[data-id="2"] .gear')||$('#url').value!==settingsUrl||!pop.draggable||!toolbarEditing)throw Error('dedicated Settings tab in toolbar edit mode')
+   if($('#settings').hidden||!$('#home').hidden||!$('.slot[data-id="2"] .gear')||$('#url').value!==settingsUrl||pop.disabled||getComputedStyle(pop).cursor!=='grab'||!toolbarEditing)throw Error('dedicated Settings tab in toolbar edit mode')
    showGroup(groups.findIndex(g=>g[1]==='globe'))
    if(!pop.disabled||toolbarEditing)throw Error('disabled player outside toolbar edit mode')
    openHistory()
@@ -479,6 +522,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    showGroup(groups.findIndex(g=>g[1]==='puzzle'))
    if(!$('#extArchive')||!$('#extFolder')||!$('#extList'))throw Error('extensions settings')
    update({...preferences,extensions:[{id:'demo-1',name:'Demo Ext',version:'1.0',description:'Test ext',options:'options.html',enabled:true,runtime_id:'abc'}]})
+   $('#extList .linkTools button').click()
+   if(!$('#toolEditor textarea').value.includes('extension:demo-1'))throw Error('extension toolbar insertion')
    const pill=$('#extList .switch')
    if(pill.offsetHeight!==22||getComputedStyle(pill).paddingTop!=='3px'||!pill.classList.contains('checked'))throw Error('extension switch alignment')
    extensionsBtn.click()
@@ -533,7 +578,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
      update({...tinted,tabs:[{...tinted.tabs[0],volume:40}]})
      $('.slot[data-id="1"]').dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true}))
      if($('.slot[data-id="1"] .level output').textContent!=='35%')throw Error('restored site volume')
-     setTimeout(()=>send('detach'),85)
+     Promise.all(logoChecks).then(()=>setTimeout(()=>send('detach'),85)).catch(err=>send('done',String(err)))
    }).catch(err=>send('done',String(err)+' '+err.stack))
  }catch(err){send('done',String(err)+' '+err.stack)}
  "#.replace("STATE",&state.to_string()).replace("SAMPLE_CODE",include_str!("site_colour.js"));
@@ -623,6 +668,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
             "incognito",
             "idm",
             "pause:7",
+            "copy:7",
             "saver",
             "zoomin",
             "privacy",
@@ -1271,6 +1317,19 @@ fn volume_before_first_play() -> Result<()> {
                          const updateVolume=document[Symbol.for('naut.tabVolume')]
                          updateVolume(.2)
                          check(music.volume,.2)
+                         let sources=0
+                         window.AudioContext=class {
+                          createMediaElementSource(){sources++;return {connect:n=>n}}
+                          createGain(){return {gain:{value:1},connect(){}}}
+                         }
+                         sample.muted=true
+                         updateVolume(1.5)
+                         sample.play()
+                         if(sources)throw Error('audio graph created for silent preview')
+                         sample.muted=false
+                         sample.play()
+                         sample.play()
+                         if(sources!==1)throw Error('boost did not reuse a single media source')
                          updateVolume(1)
                          check(music.volume,1)
                          check(sample.volume,.8)
@@ -1321,6 +1380,13 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
             cur = 300;
             resume(120);
             if (cur !== 300) throw Error('should not override site own resume: ' + cur);
+            const host = document.body.appendChild(document.createElement('div'));
+            const nested = host.attachShadow({mode:'open'}).appendChild(document.createElement('div'));
+            nested.attachShadow({mode:'open'}).append(v);
+            if (read()?.t !== 300) throw Error('nested player missing');
+            host.remove();
+            if (read() !== null) throw Error('detached player returned');
+            document.body.append(v);
             v.dispatchEvent(new Event('timeupdate'));
             Object.defineProperty(v, 'paused', { get: () => false });
             v.muted = true;

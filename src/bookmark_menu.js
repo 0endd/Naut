@@ -228,7 +228,7 @@ function folderLinks([depth,path,links,children]){
  if(el&&equal(path,el.folderPath)&&el.finish){el.finish(links,children);el.finish=null}
 }
 document.addEventListener('pointerdown',e=>{
- if(e.target.closest('#downloadsBtn,#extensionsBtn,#scheme,#toolMore'))return
+ if(e.target.closest('#downloadsBtn,#extensionsBtn,#scheme,#toolMore,.enginePicker,#customTools'))return
  if(e.button===2&&e.target.closest('#toolbar [data-op="privacy"]'))return
  const actions=$('.markMenu')
  if(actions&&!actions.contains(e.target)&&e.target.closest('.bookmarkPopup')){

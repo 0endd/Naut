@@ -16,7 +16,10 @@ const toolbarItems=[
  ['zoom','Zoom in','plus','#toolZoom'],
  ['zoomout','Zoom out','min'],['zoomreset','Reset zoom','search'],
  ['new','New tab','plus'],['reopen','Reopen closed tab','reopen'],
- ['duplicate','Duplicate tab','restore'],['fullscreen','Full screen','fullscreen']
+ ['duplicate','Duplicate tab','restore'],['fullscreen','Full screen','fullscreen'],
+ ['prev','Previous tab','tabPrev'],['next','Next tab','tabNext'],
+ ['togglebar','Toggle bookmarks','folder'],['hardreload','Reload without cache','hardRefresh'],
+ ['lockPlayer','Lock media player','lock'],['privacy','Settings','gear']
 ]
 const toolDefaults=['back','forward','reload','extensions','downloads','incognito','stream','player']
 const toolNodes=new Map()
@@ -30,6 +33,9 @@ function moveWithin(order,key,before){
  return next
 }
 Object.assign(paths,{
+ tabPrev:'M3 4h18v16H3zM3 8h18m-8 3-3 3 3 3',
+ tabNext:'M3 4h18v16H3zM3 8h18m-10 3 3 3-3 3',
+ hardRefresh:'M19 7a8 8 0 1 0 1 9M19 3v5h-5M8 12h8m-4-4v8',
  grip:'M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16 19h.1',
  reopen:'M4 10a8 8 0 1 1 1 7M4 4v6h6',
  fullscreen:'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
@@ -51,6 +57,13 @@ function toolbarLayout(p){
  const split=listed.indexOf('address'),legacy=!order.includes('address')
  const left=legacy?visible.filter(nav):listed.slice(0,split).filter(id=>visible.includes(id))
  const right=legacy?visible.filter(id=>!nav(id)):listed.slice(split+1).filter(id=>visible.includes(id))
+ // Keep the real bookmarks row intact, including its folder menus. Its
+ // position survives hiding and re-enabling the bookmarks toolbar.
+ const marker=order.indexOf('bookmarksBar')
+ const side=marker>=0&&!legacy&&marker>order.indexOf('address')?right:left
+ const after=marker<0?[]:order.slice(marker+1)
+ const pos=side.findIndex(id=>after.includes(id))
+ side.splice(pos<0?side.length:pos,0,'bookmarksBar')
  const palette=completeOrder(order,[...entries.keys()]).filter(id=>!left.includes(id)&&!right.includes(id)&&!overflow.includes(id)&&!id.startsWith('space:'))
  const spare=spareSlots.find(id=>!order.includes(id))
  if(spare){entries.set(spare,{label:'Flexible Space',symbol:'space'});palette.unshift(spare)}
@@ -60,7 +73,7 @@ function makeToolTile(id){
  const {label,symbol}=toolLayout.entries.get(id)
  const tile=document.createElement('button')
  tile.type='button';tile.className='customTile';tile.dataset.tool=id
- tile.innerHTML=icon(symbol);tile.append(label);tile.draggable=true
+ tile.innerHTML=icon(symbol);tile.append(label)
  return tile
 }
 function applyToolbar(p,force=false){
@@ -68,6 +81,7 @@ function applyToolbar(p,force=false){
  $('#toolBoost').title=(p.master_volume??100)>100?'Reset volume to 100%':'Boost volume to 150%'
  const key=JSON.stringify([p.toolbar_order,p.toolbar_hidden,p.toolbar_overflow,p.toolbar_links,p.compact,p.touch_density,p.toolbar_title,p.bar])
  if(key===toolbarKey&&!force)return
+ toolbarDrag?.cancel()
  toolbarKey=key
  const title=$('#titleRow')
  title.hidden=!p.toolbar_title
@@ -105,11 +119,12 @@ function applyToolbar(p,force=false){
     }
     toolNodes.set(id,node)
    }
-   node.hidden=false;node.draggable=toolbarEditing
+   node.hidden=id==='bookmarksBar'&&(!p.bar||(!toolbarEditing&&!barEntries.length))
+   node.draggable=false
    target.append(node)
   }
  }
- for(const node of toolNodes.values())if(node.hidden)node.parentElement.append(node)
+ for(const node of toolNodes.values())if(node.hidden&&node.id!=='bookmarkBar')node.parentElement.append(node)
  for(const lane of ['toolbarPalette','toolOverflow']){
   const target=$('#'+lane)
   target.replaceChildren()
@@ -141,12 +156,24 @@ function scheduleToolFit(){
   for(const id of toolLayout.automatic)toolNodes.get(id).hidden=false
   const auto=[]
   if(!toolbarEditing){
-   let available=innerWidth-$('#bookmarkBar').offsetWidth-$('#closeExtension').offsetWidth-260
-   const tools=[...toolLayout.toolNav,...toolLayout.toolButtons]
-   const widths=tools.map(id=>id.startsWith('space:')?18:toolNodes.get(id).offsetWidth+3)
-   let total=widths.reduce((a,b)=>a+b,0)
-   for(let i=tools.length-1;i>=0&&total>available;i--){
-    auto.unshift(tools[i]);total-=widths[i]
+   // Let flexbox shrink the address field first. Measure any remaining
+   // overflow at the menu edge with the actual bookmarks, links and density.
+   more.hidden=!toolLayout.toolOverflow.length
+   const toolbar=$('#toolbar'),style=getComputedStyle(toolbar)
+   const menu=$('#toolbar [data-op=privacy]').getBoundingClientRect()
+   const right=toolbar.getBoundingClientRect().right-parseFloat(style.paddingRight)
+   let excess=menu.right-right
+   if(excess>0){
+    const gap=parseFloat(style.columnGap)
+    if(more.hidden)excess+=menu.width+gap
+    for(const lane of ['toolButtons','toolNav']){
+     const keys=toolLayout[lane]
+     for(let i=keys.length-1;i>=0&&excess>0;i--){
+      if(keys[i]==='bookmarksBar')continue
+      auto.unshift(keys[i])
+      excess-=toolNodes.get(keys[i]).getBoundingClientRect().width+(i?gap:0)
+     }
+    }
    }
    for(const id of auto)toolNodes.get(id).hidden=true
   }
@@ -173,10 +200,15 @@ function fillToolOverflow(menu){
  }
 }
 function assignToolbar(id,lane,before){
- if(!toolbarEditing||!toolLayout.entries.has(id)||id===before)return
+ if(!toolbarEditing||id===before)return
+ if(id==='address'||id==='bookmarksBar'){
+  if(lane!=='toolNav'&&lane!=='toolButtons')return
+ }else if(!toolLayout.entries.has(id))return
  if(lane==='toolOverflow'&&id.startsWith('space:'))return
  const next=name=>lane===name?moveWithin(toolLayout[name],id,before):toolLayout[name].filter(k=>k!==id)
- const toolbar_order=[...next('toolNav'),'address',...next('toolButtons')]
+ const toolbar_order=id==='address'
+  ?moveWithin([...toolLayout.toolNav,...toolLayout.toolButtons],id,before??(lane==='toolNav'?toolLayout.toolButtons[0]:undefined))
+  :[...next('toolNav'),'address',...next('toolButtons')]
  const toolbar_hidden=next('toolbarPalette').filter(k=>!k.startsWith('space:'))
  // Keep removed tools in palette order across restarts.
  toolbar_order.push(...toolbar_hidden)
@@ -199,9 +231,12 @@ function showToolLink(index=null){
  $('#toolName').focus()
 }
 function customizeToolbar(open){
+ toolbarDrag?.cancel()
  const settings=$('#settings')
  settings.classList.toggle('editing',open)
  $('#toolbarEditor').hidden=!open
+ $('#overflowCard').hidden=false
+ $('#toolMore').setAttribute('aria-expanded',String(open))
  $('#pages').inert=$('nav').inert=open
  ;(open?$('#toolShelf'):$('#toolbarInline')).append($('#toolbarContents'))
  $('#toolbarLinkForm').hidden=true
@@ -214,7 +249,7 @@ function syncToolbarEditor(){
  if(editing===toolbarEditing)return
  if(!editing&&$('#settings').classList.contains('editing'))customizeToolbar(false)
  toolbarEditing=editing
- toolbarDrag=null
+ toolbarDrag?.cancel()
  document.body.classList.toggle('customizeTools',editing)
  if(state){
   applyToolbar(state.prefs,true)
@@ -236,9 +271,8 @@ function buildToolbarEditor(page){
  page.querySelector('h1').after(inline)
  const editor=document.createElement('div')
  editor.hidden=true;editor.id='toolbarEditor'
- editor.innerHTML='<div id="toolShelf"><h2>Drag your favorite items into the toolbar or overflow menu.</h2></div>'+
- '<div id="overflowCard"><h3>Overflow Menu</h3><p>Drag items here to keep them within reach but out of your toolbar.</p><div id="toolOverflow"></div>'+
- '<svg viewBox="0 0 150 112" aria-hidden="true"><g stroke-width="2"><circle cx="72" cy="55" r="35" fill="currentColor" fill-opacity=".08"/><path d="M37 55C-26 112 158 45 105 41" stroke-width="4"/><path d="M20 14v12m-6-6h12m98 50v16m-8-8h16M31 92v6m-3-3h6M95 15Q114 2 131 13l-10 2m10-2-5-9" /></g></svg></div>'+
+ editor.innerHTML='<div id="toolShelf"><h2>Drag items onto the toolbar or back here to remove them.</h2></div>'+
+ '<div id="overflowCard"><h3>'+icon('more')+' Overflow Menu</h3><p>Drop buttons here to keep them in the » menu instead of on the toolbar.</p><div id="toolOverflow"></div></div>'+
  '<div id="toolFooter"><label><input id="showTitle" type="checkbox"> Title Bar</label><label>Toolbars<select aria-label="Bookmarks toolbar" id="showBookmarks"><option value="on">Show bookmarks</option><option value="off">Hide bookmarks</option></select></label>'+
  '<label>Density<select id="toolDensity"><option value="compact">Compact</option><option value="normal">Normal</option><option value="touch">Touch</option></select></label>'+
  '<button id="manageThemes">Manage themes</button><div class="toolFinish"><button id="toolUndo" hidden>Undo</button><button id="toolbarDefaults">Restore Defaults</button><button id="toolDone" class="primary">Done</button></div></div>'
@@ -283,6 +317,9 @@ function buildToolbarEditor(page){
  $('#toolUndo').onclick=()=>saveTools(toolUndo)
 }
 function initToolbar(){
+ const bookmarks=$('#bookmarkBar')
+ bookmarks.dataset.tool='bookmarksBar'
+ toolNodes.set('bookmarksBar',bookmarks)
  for(const [id,label,symbol,selector] of toolbarItems){
   const button=selector?$(selector):document.createElement('button')
   if(!selector){
@@ -297,18 +334,31 @@ function initToolbar(){
  $('#toolBoost').onclick=()=>send('masterVolume',JSON.stringify([(state.prefs.master_volume??100)>100?100:150,true]))
  const bar=$('#toolbar'),more=$('#toolMore')
  more.onclick=()=>{
-  if(toolbarEditing){customizeToolbar(true);return}
+  if(toolbarEditing){
+   if($('#toolbarEditor').hidden)customizeToolbar(true)
+   else{
+    const card=$('#overflowCard')
+    card.hidden=!card.hidden
+    more.setAttribute('aria-expanded',String(!card.hidden))
+   }
+   return
+  }
   const open=menuAnchor===more
   closeMenu()
   if(!open)showPopup(more,{toolOverflow:true},0,true)
  }
- new ResizeObserver(scheduleToolFit).observe($('#bookmarkBar'))
+ const resize=new ResizeObserver(scheduleToolFit)
+ for(const item of [$('#bookmarkBar'),$('#closeExtension'),bar])resize.observe(item)
  window.addEventListener('resize',scheduleToolFit)
  bar.addEventListener('click',e=>{
+  if(bookmarks.contains(e.target)&&$('#toolbarEditor').hidden)return
   if(toolbarEditing&&e.target.closest('[data-tool]')){e.preventDefault();e.stopImmediatePropagation()}
  },true)
  document.addEventListener('keydown',e=>{
   if(!toolbarEditing)return
+  if(e.key==='Escape'&&toolbarDrag){
+   e.stopImmediatePropagation();e.preventDefault();toolbarDrag.cancel();return
+  }
   if(e.key==='Escape'&&!menuAnchor&&(!$('#toolbarLinkForm').hidden||!$('#toolbarEditor').hidden)){
    e.stopImmediatePropagation();e.preventDefault()
    if(!$('#toolbarLinkForm').hidden)$('#toolbarLinkForm').hidden=true
@@ -330,44 +380,139 @@ function initToolbar(){
   e.preventDefault();e.stopImmediatePropagation()
   assignToolbar(id,lane,before)
  },true)
- function clearDrop(){
-  for(const n of all('.toolDrop,.insertBefore,.insertAfter'))n.classList.remove('toolDrop','insertBefore','insertAfter')
+ // Handle internal moves with pointer capture. System drag-and-drop is
+ // disabled for the controls WebView so external files cannot be dropped.
+ const gap=document.createElement('span')
+ gap.className='toolGap'
+ gap.setAttribute('aria-hidden','true')
+ const ghost=document.createElement('div')
+ ghost.className='toolGhost'
+ ghost.setAttribute('aria-hidden','true')
+ const palette=$('#toolbarPalette'),overflow=$('#toolOverflow'),card=$('#overflowCard')
+ const special=id=>id==='address'||id==='bookmarksBar'
+ function destination(d,x,y){
+  const hit=document.elementFromPoint(x,y)
+  if(!hit)return
+  if(more.contains(hit)||card.contains(hit)){
+   if(special(d.id)||d.id.startsWith('space:'))return
+   if(card.hidden||$('#toolbarEditor').hidden)return {lane:'toolOverflow',target:more}
+   const next=[...overflow.children].find(n=>{
+    const r=n.getBoundingClientRect()
+    return n!==d.node&&y<r.top+r.height/2
+   })
+   return {lane:'toolOverflow',target:card,next}
+  }
+  if(palette.contains(hit)||hit.closest('#toolShelf')&&!hit.closest('#toolLinks,#toolbarLinkForm')){
+   if(special(d.id))return
+   const tile=hit.closest('[data-tool]')
+   let next=tile
+   if(tile){
+    const r=tile.getBoundingClientRect()
+    if(x>r.left+r.width/2)next=tile.nextElementSibling
+   }
+   return {lane:'toolbarPalette',target:palette,next}
+  }
+  if(!bar.contains(hit))return
+  if(gap.contains(hit))return d.drop
+  const field=$('#bar').getBoundingClientRect()
+  const lane=x<field.left+field.width/2?'toolNav':'toolButtons'
+  const target=$('#'+lane)
+  // Test the full row, including the address field, gaps and empty ends.
+  // Keep hit zones stable while the visible buttons move out of the way.
+  const next=d.slots[lane].find(slot=>x<slot.mid)?.node
+  return {lane,target,next}
  }
- function finishDrag(){toolbarDrag=null;clearDrop()}
- for(const target of [$('#toolNav'),$('#toolButtons'),$('#toolbarPalette'),$('#overflowCard')]){
-  const vertical=target.id==='overflowCard',lane=vertical?'toolOverflow':target.id
-  target.ondragstart=e=>{
-   const button=e.target.closest('[data-tool]')
-   if(!toolbarEditing||!button){e.preventDefault();return}
-   toolbarDrag=button.dataset.tool
-   e.dataTransfer.effectAllowed='move'
-   e.dataTransfer.setData('text/plain',toolbarDrag)
-  }
-  function placement(e){
-   const item=e.target.closest('[data-tool]')
-   if(!item||lane==='toolbarPalette')return {}
-   const box=item.getBoundingClientRect()
-   const first=vertical?e.clientY<box.top+box.height/2:e.clientX<box.left+box.width/2
-   const keys=toolLayout[lane]
-   return {item,first,before:keys[keys.indexOf(item.dataset.tool)+(first?0:1)]}
-  }
-  target.ondragover=e=>{
-   if(!toolbarDrag||vertical&&toolbarDrag.startsWith('space:'))return
-   e.preventDefault();e.dataTransfer.dropEffect='move'
-   const {item,first}=placement(e)
-   clearDrop()
-   target.classList.add('toolDrop')
-   item?.classList.add(first?'insertBefore':'insertAfter')
-  }
-  target.ondrop=e=>{
-   if(!toolbarDrag)return
-   e.preventDefault()
-   const {item,before}=placement(e)
-   if(item?.dataset.tool!==toolbarDrag)assignToolbar(toolbarDrag,lane,before)
-   finishDrag()
-  }
-  target.ondragend=finishDrag
+ function clearDrop(d){
+  gap.remove()
+  d.drop?.target.classList.remove('toolDrop')
+  d.drop?.next?.classList.remove('insertBefore')
+  d.drop=null
+  d.node.classList.remove('toolMoving')
  }
+ function move(e){
+  const d=toolbarDrag
+  if(!d||e.pointerId!==d.pointer)return
+  const x=e.clientX,y=e.clientY
+  if(!d.active){
+   if(Math.hypot(x-d.x,y-d.y)<4)return
+   d.active=true
+   const root=document.documentElement
+   if(e.isTrusted)root.setPointerCapture(d.pointer)
+   d.slots={}
+   for(const lane of ['toolNav','toolButtons']){
+    d.slots[lane]=toolLayout[lane].map(id=>toolNodes.get(id)).filter(n=>!n.hidden&&n!==d.node).map(node=>{
+     const rect=node.getBoundingClientRect()
+     return {node,mid:rect.left+rect.width/2}
+    })
+   }
+   const entry=toolLayout.entries.get(d.id)??(d.id==='address'?{symbol:'search',label:'Address bar'}:{symbol:'folder',label:'Bookmarks toolbar'})
+   ghost.innerHTML=icon(entry.symbol)
+   ghost.append(entry.label)
+   document.body.append(ghost)
+   document.body.classList.add('movingTool')
+   d.node.classList.add('toolSource')
+   gap.style.width=d.id.startsWith('link:')||d.id==='bookmarksBar'?d.node.offsetWidth+'px':''
+   gap.classList.toggle('marker',special(d.id))
+  }
+  ghost.style.transform='translate('+(x+12)+'px,'+(y+14)+'px)'
+  const drop=destination(d,x,y)
+  if(d.drop?.target===drop?.target&&d.drop?.next===drop?.next)return
+  clearDrop(d)
+  if(!drop)return
+  d.drop=drop
+  drop.target.classList.add('toolDrop')
+  if(drop.lane==='toolNav'||drop.lane==='toolButtons'){
+   if(bar.contains(d.node)&&!special(d.id))d.node.classList.add('toolMoving')
+   drop.target.insertBefore(gap,drop.next||null)
+  }else drop.next?.classList.add('insertBefore')
+ }
+ function endDrag(){
+  const d=toolbarDrag
+  if(!d)return
+  toolbarDrag=null
+  clearDrop(d)
+  d.node.classList.remove('toolSource')
+  document.body.classList.remove('movingTool')
+  ghost.remove()
+  const root=document.documentElement
+  if(root.hasPointerCapture(d.pointer))root.releasePointerCapture(d.pointer)
+  document.removeEventListener('pointermove',move,true)
+  document.removeEventListener('pointerup',release,true)
+  document.removeEventListener('pointercancel',cancel,true)
+  root.removeEventListener('lostpointercapture',cancel)
+  window.removeEventListener('blur',endDrag)
+ }
+ function cancel(e){
+  if(e.pointerId===toolbarDrag?.pointer)endDrag()
+ }
+ function release(e){
+  const d=toolbarDrag
+  if(!d||d.pointer!==e.pointerId)return
+  if(d.active)move(e)
+  const drop=d.drop
+  endDrag()
+  if(!d.active)return
+  e.preventDefault()
+  // The release of a drag must never activate the underlying button.
+  const swallow=click=>{if(click.isTrusted){click.stopImmediatePropagation();click.preventDefault()}}
+  document.addEventListener('click',swallow,{capture:true,once:true})
+  setTimeout(()=>document.removeEventListener('click',swallow,true),0)
+  if(drop)assignToolbar(d.id,drop.lane,drop.next?.dataset.tool)
+ }
+ document.addEventListener('pointerdown',e=>{
+  if(!toolbarEditing||e.button!==0||toolbarDrag)return
+  const node=e.target.closest('[data-tool],#bar')
+  if(!node||!bar.contains(node)&&!palette.contains(node)&&!overflow.contains(node))return
+  const id=node.id==='bar'?'address':node.dataset.tool
+  if(special(id)&&$('#toolbarEditor').hidden)return
+  e.preventDefault()
+  toolbarDrag={node,id,x:e.clientX,y:e.clientY,pointer:e.pointerId,cancel:endDrag}
+  document.addEventListener('pointermove',move,true)
+  document.addEventListener('pointerup',release,true)
+  document.addEventListener('pointercancel',cancel,true)
+  document.documentElement.addEventListener('lostpointercapture',cancel)
+  window.addEventListener('blur',endDrag)
+ },true)
 }
 function applyQuickEditor(prefs){
  const editor=$('#quickEditor')

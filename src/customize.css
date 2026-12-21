@@ -11,15 +11,29 @@ body.withTitle.compact{--header:90px}
 .withTitle #tabs{max-width:calc(100% - 105px)}
 .touch header .icon,.touch #stream{width:38px;height:36px}
 .touch #bar{height:35px}
-#toolNav,#toolButtons{min-width:0;overflow-x:auto;scrollbar-width:none;max-width:none;flex-shrink:0}
+#toolbar #bar{flex:1 0 0;min-width:min(160px,24vw)}
+#toolNav,#toolButtons{min-width:0;overflow-x:auto;scrollbar-width:none;max-width:none;flex:0 0 max-content}
 :is(#toolNav,#toolButtons).spaced{flex:1 0 auto}
 .flexibleSpace{flex:1 0 16px;height:22px;pointer-events:none}
-.customizeTools #toolbar :is(#toolNav,#toolButtons){min-width:40px;min-height:26px;flex-shrink:1;outline:1px dashed color-mix(in srgb,var(--accent) 55%,transparent);border-radius:4px}
-.customizeTools #toolbar [data-tool]{cursor:grab}
+.customizeTools #toolbar :is(#toolNav,#toolButtons){min-width:0;min-height:26px;flex-shrink:1;outline:none}
+.customizeTools :is(#toolbar,#toolbarPalette,#toolOverflow) [data-tool],body:has(#settings.editing) #bar{cursor:grab;touch-action:none}
+.customizeTools #toolbar [data-tool]:hover,body:has(#settings.editing) #bar:hover{outline:1px dashed var(--accent);outline-offset:-1px}
+body:has(#settings.editing) :is(#bar,#bookmarkBar)>*{pointer-events:none}
+body:has(#settings.editing) #bookmarkBar{cursor:grab}
+.customizeTools #bookmarkBar:has(>#bookmarkOverflow:only-child[hidden])::before{content:"Bookmarks";font-size:12px;color:var(--sub);padding:0 7px}
+.movingTool *{cursor:grabbing!important}
+.toolSource{opacity:.3}
+.toolMoving{display:none!important}
+.toolGhost{position:fixed;inset:0 auto auto 0;pointer-events:none;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:7px 11px;background:var(--surface);border:1px solid var(--line);box-shadow:0 4px 16px #0005;border-radius:5px;color:var(--text);font-size:13px}
+.toolGhost svg{width:18px;height:18px}
+.toolGap{flex:none;width:30px;height:26px;display:grid;place-items:center;border-radius:4px;background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.toolGap:before{content:"";width:3px;height:100%;background:var(--accent);border-radius:2px}
+#toolbar .toolGap.marker{width:5px!important}
+.compact .toolGap{width:27px;height:24px}
+.touch .toolGap{width:38px;height:34px}
 .customizeTools .flexibleSpace{pointer-events:auto;border:1px dashed var(--sub);border-radius:3px;min-width:30px}
-#toolbar .toolDrop,#toolbarPalette.toolDrop,#overflowCard.toolDrop{outline:2px solid var(--accent)}
-#toolbar .insertBefore{box-shadow:inset 3px 0 var(--accent)}
-#toolbar .insertAfter{box-shadow:inset -3px 0 var(--accent)}
+#toolMore.toolDrop,#toolbarPalette.toolDrop,#overflowCard.toolDrop{outline:2px solid var(--accent);outline-offset:-2px}
+#toolbarPalette .insertBefore{box-shadow:inset 3px 0 var(--accent)}
 #toolOverflow .insertBefore,.quickColumns .insertBefore{box-shadow:inset 0 2px var(--accent)}
 #toolOverflow .insertAfter,.quickColumns .insertAfter{box-shadow:inset 0 -2px var(--accent)}
 #toolMore[aria-expanded=true],.customizeTools #toolMore{color:var(--accent);background:var(--hover)}
@@ -43,16 +57,19 @@ body.withTitle.compact{--header:90px}
 #toolbarEditor{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(235px,25vw,315px);grid-template-rows:minmax(0,1fr) auto;background:var(--bar);padding:18px 20px 0;gap:20px;z-index:3}
 #toolShelf,#toolOverflow{overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column}
 #toolShelf h2{flex:none;font-size:16px;font-weight:600;margin:3px 0 12px}
-#toolShelf #toolbarPalette{flex:1;min-height:168px;padding:5px 0 18px;grid-template-columns:repeat(auto-fill,112px)}
+#toolShelf #toolbarPalette{flex:1;min-height:168px;padding:5px 0 18px;grid-template-columns:repeat(auto-fill,96px);gap:6px 4px}
+#toolShelf #toolbarPalette .customTile{font-size:12.5px;line-height:1.35;gap:10px;padding:9px 4px}
+#toolbarEditor:has(#overflowCard[hidden]){grid-template-columns:minmax(0,1fr)}
 #toolShelf #toolLinks{border:0}
 #overflowCard{position:relative;display:flex;flex-direction:column;border:1px solid var(--line);border-radius:8px;background:var(--surface);box-shadow:0 3px 14px #0002;padding:16px}
 #overflowCard:before{content:'';position:absolute;right:27px;top:-8px;width:14px;height:14px;background:var(--surface);border:solid var(--line);border-width:1px 0 0 1px;transform:rotate(45deg)}
-#overflowCard h3{font-size:14px;font-weight:600}
+#overflowCard h3{display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600}
+#overflowCard h3 svg{width:17px;height:17px}
 #overflowCard p{margin:7px 0 12px;line-height:1.45;color:var(--sub)}
 #toolOverflow{flex:1;border-top:1px solid var(--line);padding-top:7px}
 #toolOverflow .customTile{justify-content:flex-start;text-align:left}
-#overflowCard>svg{width:50%;height:36%;color:var(--accent);opacity:.55;position:absolute;left:25%;top:39%;pointer-events:none}
-#toolOverflow:not(:empty)+svg{display:none}
+#toolOverflow:empty::after{content:"Drop buttons here";margin:auto 0;padding:24px 4px;border:1px dashed var(--line);border-radius:6px;color:var(--sub);text-align:center;font-size:13px}
+#overflowCard.toolDrop #toolOverflow:empty::after{border-color:var(--accent);color:var(--accent)}
 #toolFooter,.toolFinish,#toolFooter label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #toolFooter{grid-column:1/-1;padding:10px 16px;margin:0 -20px;border-top:1px solid var(--line);background:var(--surface);font-size:13px;gap:16px}
 #toolFooter :is(button,select){padding:7px 11px;border:0;border-radius:5px;font-weight:500}

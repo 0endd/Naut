@@ -15,6 +15,7 @@ pub struct Settings {
     pub desktop_dim: u8,
     pub wallpaper: String,
     pub engine: String,
+    pub toolbar_config: String,
     pub remember_sites: bool,
     pub match_site: bool,
     pub compact: bool,
@@ -25,6 +26,7 @@ pub struct Settings {
     pub saver: bool,
     pub music_memory: bool,
     pub video_low_memory: bool,
+    pub steady_playback: bool,
     pub popout_quality: u16,
     pub unload_idle: bool,
     pub warm: bool,
@@ -93,6 +95,7 @@ impl Default for Settings {
             desktop_dim: 0,
             wallpaper: "Alpine".into(),
             engine: "DuckDuckGo".into(),
+            toolbar_config: String::new(),
             remember_sites: false,
             match_site: false,
             compact: false,
@@ -103,6 +106,7 @@ impl Default for Settings {
             saver: true,
             music_memory: true,
             video_low_memory: true,
+            steady_playback: false,
             popout_quality: 720,
             unload_idle: true,
             warm: false,
@@ -144,7 +148,7 @@ impl Default for Settings {
             stream_start: false,
             stream_border: true,
             stream_border_mode: "Protected".into(),
-            stream_border_colour: "#ff3b5c".into(),
+            stream_border_colour: "#38e59b".into(),
             stream_border_width: 1,
             mute_start: false,
             close_last: true,
@@ -177,7 +181,7 @@ impl Settings {
         self.winrar_extract && !self.protect_downloads
     }
     pub fn prewarm(&self) -> bool {
-        self.warm
+        self.warm && !(self.saver && self.prepare_input)
     }
     pub fn validate(&self) -> bool {
         let colour = |s: &str| {
@@ -191,18 +195,20 @@ impl Settings {
                 && keys.iter().all(|key| valid.contains(&key.as_str()) && seen.insert(key))
         };
         const TOOLS: &[&str] = &["back", "forward", "reload", "extensions", "downloads", "incognito", "stream", "player", "history", "library", "volume", "boost", "mute", "zoom",
-            "address", "reopen", "duplicate", "fullscreen", "zoomout", "zoomreset", "new",
+            "address", "bookmarksBar", "reopen", "duplicate", "fullscreen", "zoomout", "zoomreset", "new",
+            "prev", "next", "togglebar", "hardreload", "lockPlayer", "privacy",
             "space:0", "space:1", "space:2", "space:3", "space:4", "space:5", "space:6", "space:7",
             "link:0", "link:1", "link:2", "link:3", "link:4", "link:5"];
         const QUICK: &[&str] = &["pageZoom", "ublock", "saver", "dark_sites", "match_site", "wallpaper_saver", "auto_pip", "minimise_pip", "background", "sounds", "history", "puzzle", "palette", "shield", "globe"];
-        self.quick_hidden.len() <= 32
+        self.toolbar_config.len() <= 16384
+            && self.quick_hidden.len() <= 32
             && self.quick_hidden.iter().all(|s| s.len() <= 40)
             && valid_keys(&self.quick_order, QUICK)
             && crate::bindings::valid(&self.key_bindings)
             && valid_keys(&self.toolbar_order, TOOLS)
             && valid_keys(&self.toolbar_hidden, TOOLS)
             && valid_keys(&self.toolbar_overflow, TOOLS)
-            && self.toolbar_overflow.iter().all(|id| id != "address" && !id.starts_with("space:"))
+            && self.toolbar_overflow.iter().all(|id| !matches!(id.as_str(), "address" | "bookmarksBar") && !id.starts_with("space:"))
             && self.toolbar_links.len() <= 6
             && self.toolbar_links.iter().all(|link| {
                 !link.name.trim().is_empty()
@@ -272,13 +278,14 @@ mod tests {
     #[test]
     fn customizable_toolbar_round_trip() {
         let mut s = Settings::default();
-        s.toolbar_order = ["new", "space:0", "address", "forward"].map(String::from).to_vec();
+        s.toolbar_order = ["new", "space:0", "address", "forward", "bookmarksBar", "prev", "next"].map(String::from).to_vec();
         s.toolbar_overflow = vec!["downloads".into(), "zoomout".into()];
         let json = serde_json::to_string(&s).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();
         assert!(restored.validate());
         assert_eq!(restored.toolbar_overflow, s.toolbar_overflow);
-        for bad in ["address", "space:0", "downloads", "unknown"] {
+        assert_eq!(restored.toolbar_order, s.toolbar_order);
+        for bad in ["address", "bookmarksBar", "space:0", "downloads", "unknown"] {
             s.toolbar_overflow.push(bad.into());
             assert!(!s.validate());
             s.toolbar_overflow.pop();
@@ -289,6 +296,8 @@ mod tests {
         let mut s: Settings = serde_json::from_str("{}").unwrap();
         assert!(!s.prewarm());
         s.warm = true;
+        assert!(!s.prewarm());
+        s.prepare_input = false;
         assert!(s.prewarm());
         assert!(
             s.validate()
@@ -310,6 +319,8 @@ mod tests {
                 && s.stream_border
                 && s.master_volume == 100
         );
+        s.idm_min_mb = 3072;
+        assert!(s.validate());
         s.master_volume = 201;
         assert!(!s.validate());
         s.master_volume = 200;

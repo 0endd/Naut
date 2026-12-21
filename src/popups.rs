@@ -70,8 +70,9 @@ impl Popups {
         }
         Ok(())
     }
-    pub fn discard(&mut self, id: u64) {
-        self.pages.retain(|p| p.tab.id != id)
+    pub fn take_download(&mut self, id: u64) -> Option<WebView> {
+        let index = self.pages.iter().position(|p| p.tab.id == id)?;
+        self.pages.remove(index).tab.page
     }
     pub fn clear_private(&mut self) {
         self.pages.retain(|p| !p.tab.private)
@@ -210,14 +211,17 @@ pub fn verify_post(
                         break;
                     }
                 }
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=post.txt\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsample").unwrap();
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=post.txt\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsam").unwrap();
+                stream.flush().unwrap();
+                thread::sleep(Duration::from_millis(500));
+                stream.write_all(b"ple").unwrap();
                 return String::from_utf8_lossy(&buf[..n]).into_owned();
             }
             thread::sleep(Duration::from_millis(20))
         }
         String::new()
     });
-    let popups = Popups::default();
+    let mut popups = Popups::default();
     popups.observe(web, 1, proxy.clone(), Default::default())?;
     let pump = || -> Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -253,12 +257,23 @@ pub fn verify_post(
         request.args.SetNewWindow(&child.webview())?;
     }
     drop(request);
+    let mut tab = Tab::new(2);
+    tab.page = Some(child);
+    popups.pages.push(Pending { tab, deadline: Instant::now() + Duration::from_secs(60) });
+    let mut held = false;
     for _ in 0..250 {
         pump()?;
-        if target.exists() {
+        if !held && list.transferring(2) {
+            list.hold_popup(2, popups.take_download(2).unwrap());
+            held = true;
+        }
+        if target.exists() && !list.transferring(2) {
             break;
         }
     }
+    assert!(held && popups.pages.is_empty(), "popup transfer was never tracked");
+    assert!(!list.transferring(2), "finished transfer still active");
+    list.release_finished();
     let req = endpoint.join().unwrap();
     assert!(
         req.starts_with("POST /save ") && req.ends_with("test=naut"),

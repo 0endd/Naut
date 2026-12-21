@@ -38,9 +38,9 @@ const groups=[
  ['Import','import',[]],
  ['Performance','speed',[
   ['Background tabs',[['saver','Memory saver','Let silent tabs sleep and keep the start page still.'] ]],
-  ['Video & music',[['save_previews','Pause offscreen previews','Pause small, muted looping clips and YouTube previews outside the viewport. Applies to new tabs.'],['video_low_memory','Lower video memory','Limit streaming buffers and reduce playback cache use. Restart Naut for buffer changes. The site controls video quality.'],['popout_quality','Pop-out resolution limit','Limit the pop-out video copy when Memory saver is on.',[[0,'Fit window'],[480,'480p'],[720,'720p'],[1080,'1080p']]],['music_memory','Music memory saver','When YouTube Music or Spotify plays audio, let Windows reclaim memory from sleeping tabs while the audio keeps playing.']]],
+  ['Video & music',[['save_previews','Pause offscreen previews','Pause small, muted looping clips and YouTube previews outside the viewport. Applies to new tabs.'],['video_low_memory','Lower video memory','Limit streaming buffers and reduce playback cache use. Restart Naut for buffer changes. The site controls video quality.'],['steady_playback','Steadier playback','Reduce swings in RAM use when saving video or music memory. Keeps more RAM in use during playback.'],['popout_quality','Pop-out resolution limit','Limit the pop-out video copy when Memory saver is on.',[[0,'Fit window'],[480,'480p'],[720,'720p'],[1080,'1080p']]],['music_memory','Music memory saver','When YouTube Music or Spotify plays audio, let Windows reclaim memory from sleeping tabs while the audio keeps playing.']]],
   ['Inactive pages',[['unload_idle','Unload untouched tabs','Release untouched background pages after about 8–11 seconds. They reload when selected and restore scroll position. Edited pages and media stay open.']]],
-  ['Start page',[['prepare_input','Prepare while typing','Get a blank tab ready as you type. No website is contacted until you submit the address.'],['warm','Prepare new tabs','Prepare a blank renderer for faster navigation. Memory saver releases it after 8 seconds of inactivity.'],['info','Local start page','The landscape, icons and sounds are generated on this PC. Shortcut sites are contacted only when opened.']]]
+  ['Start page',[['prepare_input','Prepare while typing','Get a blank tab ready as you type. No website is contacted until you submit the address.'],['warm','Prepare new tabs','Prepare a blank renderer for faster navigation. With Memory saver and Prepare while typing on, Naut waits for input and releases unused renderers after 8 seconds.'],['info','Local start page','The landscape, icons and sounds are generated on this PC. Shortcut sites are contacted only when opened.']]]
  ]],
  ['Streaming','screen',[
   ['Capture protection',[['stream','Streamproof mode','Hide this window from Windows screen capture. The toolbar monitor icon is green when on and red when off. Ctrl + Shift + S toggles it.'],['stream_start','Start in Streamproof mode','Automatically turn capture protection on each time Naut launches.'],['info','Discord and OBS','For the most reliable setup, share only your game or another app. If you share a whole display, check the viewer feed first using a harmless page. Some capture methods, pop-up dialogs and menus may still be visible.']]],
@@ -123,7 +123,12 @@ function setupSettingsSearch(){
  for(const [index,page] of pages.entries()){
   const category=groups[index][0]
   function add(title,target,detail=''){
-   entries.push({index,category,title,target,search:(category+' '+title+' '+detail).toLowerCase()})
+   if(!target)return
+   const normalize=s=>s.toLowerCase().replaceAll('colour','color')
+   const name=normalize(title)
+   const aliases=[['memory','ram performance'],['incognito','private'],['stream','capture obs discord clipping'],['background','wallpaper'],['extension','addon plugin'],['search engine','duckduckgo google bing brave'],['ublock','adblock ads'],['volume','audio sound'],['toolbar','custom buttons json']]
+   const keywords=aliases.filter(([key])=>name.includes(key)).map(a=>a[1]).join(' ')
+   entries.push({index,category,title,target,name,keywords,search:normalize([category,title,keywords,detail].join(' '))})
   }
   add(category,page)
   for(const row of page.querySelectorAll('.group > .row')){
@@ -141,16 +146,17 @@ function setupSettingsSearch(){
  const category=()=>Math.max(0,Array.from(all('nav button')).findIndex(b=>b.classList.contains('current')))
  input.oninput=()=>{
   hideAccount()
-  const query=input.value.trim().toLowerCase()
+  const query=input.value.trim().toLowerCase().replaceAll('colour','color')
   if(!query){showGroup(category());return}
   const terms=query.split(/\s+/)
   const matches=entries.filter(e=>terms.every(t=>e.search.includes(t)))
-  matches.sort((a,b)=>Number(b.title.toLowerCase().includes(query))-Number(a.title.toLowerCase().includes(query)))
+  const rank=e=>e.name===query?0:e.name.startsWith(query)?1:e.name.includes(query)?2:terms.every(t=>(e.name+' '+e.keywords).includes(t))?3:4
+  matches.sort((a,b)=>rank(a)-rank(b))
   pages.forEach(page=>page.hidden=true)
   syncPreview()
   results.hidden=false
   syncToolbarEditor()
-  results.innerHTML='<h1>Search results</h1>'
+  results.innerHTML='<h1>'+matches.length+(matches.length===1?' result':' results')+'</h1>'
   const box=document.createElement('div')
   box.className='group'
   for(const {index,title,target,category} of matches){
@@ -173,6 +179,15 @@ function setupSettingsSearch(){
   if(!matches.length)box.innerHTML='<div class="emptyMenu">No settings found. Try a different word.</div>'
   results.append(box)
   $('#pages').scrollTop=0
+ }
+ results.onkeydown=e=>{
+  const b=e.target.closest('button')
+  if(!b)return
+  if(e.key==='Escape'){showGroup(category());input.focus()}
+  else if(e.key==='ArrowUp')(b.previousElementSibling||input).focus()
+  else if(e.key==='ArrowDown')(b.nextElementSibling||b).focus()
+  else return
+  e.preventDefault();e.stopPropagation()
  }
  input.onkeydown=e=>{
   if(e.key==='Escape'){showGroup(category());e.stopPropagation();e.preventDefault()}
@@ -334,6 +349,7 @@ function extensionsPage(page){
   send('open','https://chromewebstore.google.com/'+(q?'search/'+encodeURIComponent(q):'category/extensions'))
  }
  $('#extArchive').onclick=()=>send('extInstall','file')
+ setupToolbarEditor(page)
  $('#extFolder').onclick=()=>send('extInstall','folder')
 }
 function extStatus(msg){
@@ -364,6 +380,28 @@ function refreshExtensions(s){
   }
   const tools=document.createElement('div')
   tools.className='linkTools'
+  if(ext.action||ext.options){
+   const add=document.createElement('button')
+   add.className='outline';add.textContent='Add button'
+   add.onclick=()=>{
+    const input=$('#toolEditor textarea'),out=$('#toolEditor output')
+    try{
+     const cfg=JSON.parse(input.value.trim()||'{}')
+     const buttons=cfg.buttons??=[]
+     const click='extension:'+ext.id
+     if(buttons.some(b=>b.click===click))throw Error('Button already added')
+     const right=[{label:'Manage extensions',action:'extensions'}]
+     if(ext.options)right.unshift({label:'Options',action:'options:'+ext.id})
+     buttons.push({label:ext.name.slice(0,48),icon:'puzzle',click,right})
+     const raw=JSON.stringify(cfg,null,2)
+     parseTools(raw)
+     input.value=raw
+     out.textContent='Review and apply to save'
+    }catch(e){out.textContent=e.message}
+    input.scrollIntoView({block:'center'});input.focus({preventScroll:true})
+   }
+   tools.append(add)
+  }
   if(ext.options&&ext.enabled&&ext.runtime_id){
    const opt=document.createElement('button')
    opt.className='outline';opt.textContent='Options'
@@ -409,6 +447,8 @@ function streamBorderColours(){
 }
 function appearance(s){
  const p=s.prefs,b=document.body
+ renderCustomTools(p.toolbar_config||'')
+ for(const picker of all('.enginePicker'))picker.title='Change search engine · '+p.engine
  applyToolbar(p)
  applyQuickEditor(p)
  updateShortcutEditor(p)
@@ -454,6 +494,7 @@ function appearance(s){
    c.classList.toggle('checked',v);c.setAttribute('aria-checked',String(v))
   }else if(v!==undefined&&c.value!==String(v))c.value=v
   if(k==='save_previews'||k==='unload_idle'||k==='music_memory'||k==='video_low_memory'||k==='popout_quality')c.disabled=!p.saver
+  if(k==='steady_playback')c.disabled=!p.saver||(!p.video_low_memory&&!p.music_memory)
   if(k==='tone')c.querySelector('option[value=Custom]').disabled=!s.sound
   if(k==='remember_sites'||k==='recover_tabs'||k==='startup_restore'||k==='background'||k==='auto_clear_downloads_days'||k==='auto_clear_history_days')c.disabled=!!s.incognito
   if(k==='idm_min_mb')c.disabled=!!s.incognito

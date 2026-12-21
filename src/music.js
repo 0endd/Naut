@@ -76,7 +76,7 @@ function musicPanel(){
  function renderQueue(){
   // Avoid rebuilding the source queue on every timer tick during a long track.
   const now=performance.now(),title=copy.firstChild.textContent
-  if(rows?.length&&queueTitle===title&&now<queueCheck)return
+  if(rows&&queueTitle===title&&now<queueCheck)return
   queueTitle=title
   queueCheck=now+3500
   const container=one(queueRoot)
@@ -97,6 +97,7 @@ function musicPanel(){
   }
   const unchanged=rows?.length===items.length&&items.every(({name,src},i)=>
    rows[i].name===name&&rows[i].src===src)
+  if(unchanged&&!items.length&&list.firstChild)return
   if(unchanged&&items.length){
    items.forEach(({active},i)=>{
     if(rows[i].active===active)return
