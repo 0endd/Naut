@@ -80,7 +80,11 @@ select:focus-visible{outline:1px solid var(--accent)}input[type=range]{accent-co
 .motion #settings,.motion #pages section,.motion .mark,.motion #warning{animation:reveal .24s ease-out}
 .motion aside{animation:slide .22s ease-out}.motion #stream.changed svg{animation:pop .3s}
 .motion #line{animation:glide 2.9s cubic-bezier(.05,.62,.12,1) forwards}
+body.motion #line.tor{background:linear-gradient(90deg,#3b0f6f,#7c3aed 45%,#a855f7 60%,#5b21b6);background-size:220% 100%;animation:glide 1.45s cubic-bezier(.05,.62,.12,1) infinite,torShimmer 1.15s linear infinite}
+@keyframes torShimmer{from{background-position:220% 0}to{background-position:0 0}}
 }
+body #line.tor{background:linear-gradient(90deg,#3b0f6f,#7c3aed 45%,#a855f7 60%,#5b21b6);height:3px;box-shadow:0 0 12px #7c3aed99}
+.torConnecting .spin{color:#8b5cf6}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 body:not(.motion) *{animation:none!important;transition:none!important}
 .minimised .sky *,.minimised #line{animation-play-state:paused!important}
