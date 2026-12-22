@@ -42,7 +42,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    const settingsBtn=$('#toolbar [data-op=privacy]')
    const quickOpen=()=>settingsBtn.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))
    if(quickOpen()||!$('#quickSettings')||$('#quickSettings .quickZoom'))throw Error('new tab quick settings')
-   if(all('#quickSettings [role=menuitemcheckbox]').length!==9||all('#quickSettings .quickLinks button').length!==4||!$('#quickSettings').textContent.includes('Memory saver'))throw Error('quick settings switches')
+   if(all('#quickSettings [role=menuitemcheckbox]').length!==11||all('#quickSettings .quickLinks button').length!==4||!$('#quickSettings').textContent.includes('Memory saver')||!$('#quickSettings [data-toggle=tor]')||!$('#quickSettings [data-toggle=tor_kill_switch]')||!$('#quickSettings .torStatus'))throw Error('quick settings switches')
    quickOpen()
    if($('#quickSettings')||settingsBtn.getAttribute('aria-expanded')!=='false')throw Error('right click to close')
    $('#quickEditor [data-quick-item=saver]').click()
@@ -58,6 +58,16 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    settingsBtn.click()
    if($('#quickSettings [data-quick-display]').dataset.quickDisplay!=='sounds')throw Error('sorted quick settings')
    closeMenu()
+   update({...s,prefs:{...s.prefs,quick_order:[]},tor:{available:true,phase:'connecting',fraction:42,blocking:true,message:'Connecting to Tor…'}})
+   if($('#line').hidden||!$('#line').classList.contains('tor')||!document.body.classList.contains('torConnecting'))throw Error('tor connecting animation')
+   settingsBtn.click()
+   if(!$('#quickSettings .torStatus').classList.contains('connecting')||!$('#quickSettings .torStatus').textContent.includes('42%'))throw Error('tor connecting status')
+   settingsBtn.click()
+   update({...s,tor:{available:true,phase:'connected',fraction:100,blocking:false,message:'Connected. Web traffic is routed through Tor.'},prefs:{...s.prefs,tor:true,tor_kill_switch:true}})
+   if(!$('#line').hidden||$('#line').classList.contains('tor')||document.body.classList.contains('torConnecting'))throw Error('tor connected animation stop')
+   settingsBtn.click()
+   if(!$('#quickSettings .torStatus').classList.contains('connected')||$('#quickSettings [data-toggle=tor]').getAttribute('aria-checked')!=='true'||$('#quickSettings [data-toggle=tor_kill_switch]').getAttribute('aria-checked')!=='true')throw Error('tor connected status')
+   settingsBtn.click()
    update(s)
    if(!$('#toolBoost').hidden||!$('#toolMute').hidden||!$('#toolVolume').hidden)throw Error('optional toolbar tools visible by default')
    showGroup(groups.findIndex(group=>group[1]==='palette'))
@@ -1419,5 +1429,98 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
         .with_html(html)
         .build_as_child(&parent)?;
     assert_eq!(webview2_com::wait_with_pump(rx)?, ["idle", "naut-video-active", "ok"]);
+    Ok(())
+}
+
+// Check that the Tor guard script really removes the fingerprinting surfaces in WebView2.
+#[test]
+fn tor_guard_blocks_fingerprinting_in_webview2() -> Result<()> {
+    let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let temp = tempfile::tempdir()?;
+    let mut context = WebContext::new(Some(temp.path().join("TorGuard")));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let page = WebViewBuilder::new_with_web_context(&mut context)
+        .with_visible(false)
+        .with_ipc_handler(move |req| { let _ = tx.send(req.body().clone()); })
+        .with_html("<!doctype html><body>guard probe</body>")
+        .build_as_child(&parent)?;
+    assert!(tor::install_guard(&page)?.is_some());
+    page.evaluate_script(r#"(() => {
+      const out = {}
+      try {
+        const c = document.createElement('canvas'); c.width = 40; c.height = 40
+        const ctx = c.getContext('2d'); ctx.fillStyle = '#f00'; ctx.fillRect(0, 0, 40, 40)
+        out.canvas = c.toDataURL().length < 400
+        out.imageData = Array.from(ctx.getImageData(0, 0, 4, 4).data).every(v => v === 255)
+        ctx.font = '12px serif'; const w1 = ctx.measureText('Naut test 123').width
+        ctx.font = '48px monospace'; const w2 = ctx.measureText('Naut test 123').width
+        out.measure = w1 === w2 && w1 > 0
+        const gl = document.createElement('canvas').getContext('webgl')
+        if (gl) {
+          out.gl = gl.getParameter(37445) === 'Mozilla' && gl.getParameter(37446) === 'Mozilla' && gl.getExtension('WEBGL_debug_renderer_info') === null
+          const px = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px)
+          out.glPixels = px.every(v => v === 0)
+        } else { out.gl = true; out.glPixels = true }
+        out.fonts = document.fonts.check('12px "Installed Font XYZ"') === false
+        out.battery = !('getBattery' in navigator) && typeof window.BatteryManager === 'undefined'
+        out.sensors = typeof window.Accelerometer === 'undefined' && typeof window.Sensor === 'undefined' && (typeof window.DeviceOrientationEvent === 'undefined' || typeof window.DeviceOrientationEvent.requestPermission === 'function')
+        out.webrtc = typeof window.RTCPeerConnection === 'undefined' && typeof window.RTCDataChannel === 'undefined'
+        out.nav = navigator.hardwareConcurrency === 2 && navigator.platform === 'Win32' && navigator.languages.join(',') === 'en-US,en' && navigator.userAgent.includes('Chrome/128.0.0.0') && !navigator.userAgent.includes('Edg/') && navigator.userAgentData?.platform === 'Windows' && navigator.vendor === 'Google Inc.'
+        out.tz = new Date().getTimezoneOffset() === 0 && Intl.DateTimeFormat().resolvedOptions().timeZone === 'UTC'
+        out.dpr = devicePixelRatio === 1 && screenX === 0 && screenY === 0
+        Promise.resolve(navigator.mediaDevices && navigator.mediaDevices.enumerateDevices()).then(d => {
+          out.enumerate = !d || d.length === 0
+          out.gpu = navigator.gpu === undefined && navigator.getGamepads().length === 0
+          window.ipc.postMessage(JSON.stringify(out))
+        })
+      } catch (e) { window.ipc.postMessage('Error: ' + e.message) }
+    })()"#)?;
+    let reply = webview2_com::wait_with_pump(rx)?;
+    let value: serde_json::Value = serde_json::from_str(&reply).unwrap_or(serde_json::Value::Null);
+    let keys = ["canvas", "imageData", "measure", "gl", "glPixels", "fonts", "battery", "sensors", "webrtc", "nav", "tz", "dpr", "enumerate", "gpu"];
+    for key in keys {
+        assert_eq!(value[key], serde_json::json!(true), "Tor guard check '{key}' failed: {reply}");
+    }
+    Ok(())
+}
+
+// The proxy arguments must let WebView2 reach Naut's own loopback proxy
+// while all other hostnames stay unresolved inside Chromium.
+#[test]
+fn site_webview_loads_through_local_proxy() -> Result<()> {
+    let origin = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let origin_addr = origin.local_addr()?;
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for stream in origin.incoming().take(16) {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "<!doctype html><title>ok</title><body>proxy-page-ok<script>window.ipc.postMessage('PAGE:'+location.href+'|'+document.body.innerText)</script>";
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            });
+        }
+    });
+    let temp = tempfile::tempdir()?;
+    let tor = tor::Service::start(temp.path(), || {});
+    assert_ne!(tor::proxy_port(), 0, "proxy port was not published");
+    let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let mut context = WebContext::new(Some(temp.path().join("Runtime")));
+    let args = browser_arguments(&Settings::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe = "setTimeout(() => { const e = document.querySelector('error-page'); window.ipc.postMessage('PROBE:' + location.href + '|' + (document.body ? document.body.innerText : '') + '|' + (e && e.shadowRoot ? e.shadowRoot.textContent.slice(0, 300) : 'no-error-node')) }, 5000)";
+    let _page = WebViewBuilder::new_with_web_context(&mut context)
+        .with_additional_browser_args(&args)
+        .with_visible(false)
+        .with_initialization_script(probe)
+        .with_ipc_handler(move |req| { let _ = tx.send(req.body().clone()); })
+        .with_url(format!("http://127.0.0.1:{}/hello", origin_addr.port()))
+        .build_as_child(&parent)?;
+    let reply = webview2_com::wait_with_pump(rx)?;
+    tor.clear_proxy_port();
+    assert!(reply.starts_with("PAGE:") && reply.contains("proxy-page-ok"), "page did not load through the proxy: {reply}");
     Ok(())
 }
