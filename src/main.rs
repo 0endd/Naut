@@ -23,6 +23,7 @@ mod protected_data;
 mod recovery;
 mod scene;
 mod settings;
+mod tor;
 mod tray;
 use import::Library;
 mod icons;
@@ -114,6 +115,7 @@ enum Msg {
     Changed(u64, bool), // true for same-document navigation
     Title(u64, String),
     Loading(u64, bool),
+    TorChanged,
 }
 fn send(p: &Proxy, action: &str, arg: &str) {
     let _ = p.send_event(Msg::Command(action.into(), arg.into()));
@@ -337,6 +339,9 @@ struct Browser {
     processing: bool,
     prefs: Settings,
     policy: privacy::Policy,
+    tor: tor::Service,
+    tor_scripts: std::collections::HashMap<u64, String>,
+    tor_user_agent: Option<String>,
     devices: devices::Queue,
     blocker: ublock::Blocker,
     regular_blocker_pending: bool,
@@ -1612,6 +1617,43 @@ impl Browser {
         }
         Ok(())
     }
+    // Attach or detach the Tor fingerprinting guard on every open page.
+    // Removing it affects future navigations; existing documents are patched
+    // until reloaded.
+    fn sync_tor_guard(&mut self, on: bool) {
+        let scripts = &mut self.tor_scripts;
+        let agent = &mut self.tor_user_agent;
+        let open: Vec<&Tab> = self
+            .tabs
+            .iter()
+            .chain(self.prepared.iter())
+            .collect();
+        if on {
+            for tab in open {
+                if let Some(page) = &tab.page {
+                    disguise_tor_page(scripts, agent, tab.id, page);
+                }
+            }
+            for tab in self.popups.pages() {
+                if let Some(page) = &tab.page {
+                    disguise_tor_page(scripts, agent, tab.id, page);
+                }
+            }
+        } else {
+            for tab in open {
+                if let Some(page) = &tab.page {
+                    restore_tor_page(scripts, agent.as_deref(), tab.id, page);
+                }
+            }
+            for tab in self.popups.pages() {
+                if let Some(page) = &tab.page {
+                    restore_tor_page(scripts, agent.as_deref(), tab.id, page);
+                }
+            }
+            self.tor_scripts.clear();
+            self.tor_user_agent = None;
+        }
+    }
     fn blocker_enabled(&self) -> bool {
         if self.regular_blocker_pending {
             self.private.as_ref().map_or(self.prefs.ublock, |p| p.blocker.enabled())
@@ -1715,6 +1757,14 @@ impl Browser {
         }
         if self.prefs.dark_sites {
             privacy::dark(&view, true)?
+        }
+        if self.tor.enabled() {
+            disguise_tor_page(
+                &mut self.tor_scripts,
+                &mut self.tor_user_agent,
+                id,
+                &view,
+            );
         }
         view.zoom(self.prefs.zoom as f64 / 100.)?;
         shortcuts(&view, self.proxy.clone(), id, self.bindings.clone())?;
@@ -2000,6 +2050,7 @@ impl Browser {
             Msg::NewWindow if self.tray.is_none() => self.accept_popup()?,
             Msg::NewWindow => {}
             Msg::MinVideo(..) => {}
+            Msg::TorChanged => {}
             Msg::DevicePrompt => self.display_device_prompt()?,
             Msg::DeviceReset(ok) => {
                 if !ok {
@@ -2869,6 +2920,10 @@ impl Browser {
                                     }
                                     "auto_pip" => next.auto_pip = !next.auto_pip,
                                     "match_site" => next.match_site = !next.match_site,
+                                    "tor" => next.tor = !next.tor,
+                                    "tor_kill_switch" => {
+                                        next.tor_kill_switch = !next.tor_kill_switch
+                                    }
                                     "sounds" => next.sounds = !next.sounds,
                                     _ => return Err("Unknown quick setting.".into()),
                                 }
@@ -3022,9 +3077,18 @@ impl Browser {
                                 && prefs.auto_clear_history_days
                                     != self.prefs.auto_clear_history_days);
                         let saver_changed = self.prefs.saver != prefs.saver;
+                        let tor_was_on = self.prefs.tor;
                         self.download_protection.set(prefs.protect_downloads);
                         self.bindings.apply(&prefs.key_bindings);
                         self.prefs = prefs;
+                        self.tor.apply(
+                            self.prefs.tor,
+                            self.prefs.tor_kill_switch,
+                            self.prefs.cloudflare_dns,
+                        );
+                        if self.prefs.tor != tor_was_on {
+                            self.sync_tor_guard(self.prefs.tor);
+                        }
                         self.update_video_cache(Instant::now());
                         self.schedule_prewarm(Duration::from_millis(800));
                         self.prune_at = (self.prefs.auto_clear_downloads_days > 0
@@ -3823,6 +3887,39 @@ fn frame_style(hwnd: HWND) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&colour as *const u32).cast(), 4);
     }
 }
+// Install the Tor fingerprinting guard and uniform user agent on a page.
+fn disguise_tor_page(
+    scripts: &mut std::collections::HashMap<u64, String>,
+    agent: &mut Option<String>,
+    id: u64,
+    page: &WebView,
+) {
+    if !scripts.contains_key(&id)
+        && let Ok(Some(script)) = tor::install_guard(page)
+    {
+        scripts.insert(id, script);
+    }
+    if let Ok(Some(previous)) = tor::disguise_user_agent(page)
+        && agent.is_none()
+    {
+        *agent = Some(previous);
+    }
+}
+
+fn restore_tor_page(
+    scripts: &std::collections::HashMap<u64, String>,
+    agent: Option<&str>,
+    id: u64,
+    page: &WebView,
+) {
+    if let Some(script) = scripts.get(&id) {
+        tor::remove_guard(page, script);
+    }
+    if let Some(agent) = agent {
+        tor::restore_user_agent(page, agent);
+    }
+}
+
 fn browser_arguments(prefs: &Settings) -> String {
     let mut disabled = String::from(
         "msWebOOUI,msPdfOOUI,msEdgeMouseGestureDefaultEnabled,msEdgeShoppingAssistant,msEdgeSidebarV2,msEdgeCollections,msEdgeWorkspaces,msEdgeDiscover,msEdgeSplitScreen,msEdgeDrop,msEdgeHubApps,msEdgeMiniMenu,msEdgeWebSelect,msEdgeImageEditor,msEdgeVisualSearch,msEdgeCopilot,msEdgePerformanceDetector,msEdgeReadingView,AutofillServerCommunication,InterestFeedContentSuggestions,LiveCaption,Spellcheck,ReadingList,SidePanel,GlobalMediaControls,TabSearch,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,Translate",
@@ -3849,6 +3946,15 @@ fn browser_arguments(prefs: &Settings) -> String {
         browser_args.push_str(
             " --dns-over-https-mode=secure --dns-over-https-templates=https://cloudflare-dns.com/dns-query",
         );
+    }
+    // When the Tor service is running, WebView2 sends every request to Naut's
+    // local proxy. Chromium never resolves origin hostnames itself (the proxy
+    // resolves directly, through Cloudflare DoH, or through the Tor exit).
+    let port = tor::proxy_port();
+    if port != 0 {
+        browser_args.push_str(&format!(
+            " --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --disable-quic --dns-prefetch-disable --host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE 127.0.0.1\""
+        ));
     }
     browser_args
 }
@@ -3977,6 +4083,13 @@ fn run() -> Result<()> {
     });
     let mut events = EventLoopBuilder::<Msg>::with_user_event().build();
     let proxy = events.create_proxy();
+    // Route all WebView2 traffic through Naut's local Tor-capable proxy.
+    let tor_notify = std::sync::Mutex::new(proxy.clone());
+    let tor = tor::Service::start(&data, move || {
+        let event = tor_notify.lock().ok().and_then(|p| p.send_event(Msg::TorChanged).ok());
+        let _ = event;
+    });
+    tor.apply(prefs.tor, prefs.tor_kill_switch, prefs.cloudflare_dns);
     let window = WindowBuilder::new()
         .with_title(if incognito {
             "Naut Â· Incognito"
@@ -4161,6 +4274,9 @@ fn run() -> Result<()> {
         inspector: None,
         inspector_height: 320,
         policy,
+        tor,
+        tor_scripts: Default::default(),
+        tor_user_agent: None,
         devices: Default::default(),
         init_error: if capture_failed {
             format!("Capture protection failed. Check before sharing. {init_error}")
