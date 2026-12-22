@@ -560,7 +560,7 @@ pub fn panel(parent: &tao::window::Window, anchor: &WebView, url: &str) -> Resul
     if !url.starts_with(&prefix) {
         return Err("Invalid extension page".into());
     }
-    Ok(wry::WebViewBuilder::new()
+    let view = wry::WebViewBuilder::new()
         .with_environment(anchor.environment())
         .with_profile_name("Sites")
         .with_bounds(super::rect(0, 0, 410, 700))
@@ -570,7 +570,9 @@ pub fn panel(parent: &tao::window::Window, anchor: &WebView, url: &str) -> Resul
         .with_navigation_handler(move |url| url.starts_with(&prefix))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_url(url)
-        .build_as_child(parent)?)
+        .build_as_child(parent)?;
+    crate::downloads::suppress_default_dialog(&view);
+    Ok(view)
 }
 pub mod idm;
 pub mod store;

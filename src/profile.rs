@@ -80,7 +80,7 @@ impl PrivateTabs {
             .with_focused(false)
             .build_as_child(window)?;
         crate::privacy::tracking(&anchor, prefs.strict)?;
-        crate::downloads::enable_reputation_checks(&anchor);
+        crate::downloads::configure_downloads(&anchor);
         let _ = anchor.set_memory_usage_level(wry::MemoryUsageLevel::Low);
         let mut blocker = crate::ublock::Blocker::new(anchor, directory.path());
         blocker.start(prefs.ublock, false)?;

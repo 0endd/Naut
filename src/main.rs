@@ -1751,7 +1751,7 @@ impl Browser {
             pending.push(id, request, &proxy);
         })?;
         privacy::configure(&view, self.prefs.signals)?;
-        downloads::enable_reputation_checks(&view);
+        downloads::configure_downloads(&view);
         if !private && !self.incognito {
             let _ = self.counts.observe(&view);
         }
@@ -2429,14 +2429,6 @@ impl Browser {
                             json!(name),
                             total
                         ))?;
-                    }
-                    return Ok(false);
-                }
-                if op == "reviewDownloads" {
-                    let page = self.page().ok_or("Open a website in this profile to review downloads.")?;
-                    unsafe {
-                        page.webview().cast::<ICoreWebView2_9>()?.OpenDefaultDownloadDialog()
-                            .map_err(|_| "Could not open the download panel. Try a regular web tab.")?;
                     }
                     return Ok(false);
                 }
@@ -4161,7 +4153,7 @@ fn run() -> Result<()> {
         .with_bounds(rect(0, 0, 1, 1))
         .build_as_child(&window)?;
     privacy::tracking(&anchor, prefs.strict)?;
-    downloads::enable_reputation_checks(&anchor);
+    downloads::configure_downloads(&anchor);
     if let Some(job) = prepare {
         job.join()
             .map_err(|_| "Could not unpack uBlock Origin.")??;

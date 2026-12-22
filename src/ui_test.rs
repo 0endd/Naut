@@ -128,8 +128,12 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(!$('[data-action="resume:7"]'))throw Error('resume button')
    updateDownloads([{...file,bytes:1024}])
    if(!$('.downloadInfo small').textContent.includes('Finishing'))throw Error('finishing download')
-   updateDownloads([{...file,bytes:1024,review:true}])
-   if(!$('.reviewTransfer')||!$('[data-action="cancel:7"]'))throw Error('stalled download actions')
+   updateDownloads([{...file,status:'Blocked',bytes:0,total:0}])
+   if(!$('.blockedSettings')||!$('.downloadInfo small').textContent.includes('Blocked')||$('.reviewTransfer'))throw Error('blocked download row')
+   updateDownloads([{...file,status:'Sent to IDM',bytes:2048,total:2048}])
+   if(!$('.downloadInfo small').textContent.includes('Sent to IDM'))throw Error('idm download row')
+   updateDownloads([])
+   if(!$('#downloadsMenu .emptyMenu')?.textContent.includes('No downloads in this window'))throw Error('empty download list')
    updateDownloads([{...file,bytes:1024,pending:'Cancelling'}])
    if($('[data-action="cancel:7"]')||!$('.downloadInfo small').textContent.includes('Cancelling'))throw Error('duplicate cancellation')
    updateDownloads([{...file,status:'Saved on disk',bytes:1024}])
@@ -713,6 +717,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     }
     resize::detach(frame);
     downloads::verify(&web, &ui, events.create_proxy(), temp.path())?;
+    downloads::verify_popup_redirect(&ui, &parent, events.create_proxy(), temp.path())?;
     popups::verify_post(&web, &ui, &parent, events.create_proxy(), temp.path())?;
     drop(web);
     verify_incognito(&ui, &parent, &mut events)?;

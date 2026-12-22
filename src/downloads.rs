@@ -12,7 +12,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use webview2_com::{
-    DownloadStartingEventHandler, Microsoft::Web::WebView2::Win32::*, StateChangedEventHandler,
+    BytesReceivedChangedEventHandler, DownloadStartingEventHandler,
+    IsDefaultDownloadDialogOpenChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
+    StateChangedEventHandler,
 };
 use windows::core::{Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
@@ -69,14 +71,69 @@ fn dangerous_name_and_mime_are_checked_independently() {
     assert!(!risky_download("photos.zip", "application/zip"));
 }
 
-pub fn enable_reputation_checks(page: &WebView) {
+/// Suppress WebView2's built-in Edge download flyout and disable SmartScreen
+/// reputation prompts that stall or delete files behind that hidden dialog.
+/// Naut manages download protection and download UI itself.
+pub fn configure_downloads(page: &WebView) {
     unsafe {
         if let Ok(settings) = page.webview().Settings()
             && let Ok(reputation) = settings.cast::<ICoreWebView2Settings8>()
         {
-            let _ = reputation.SetIsReputationCheckingRequired(true);
+            let _ = reputation.SetIsReputationCheckingRequired(false);
         }
     }
+    suppress_default_dialog(page);
+}
+
+pub fn suppress_default_dialog(page: &WebView) {
+    unsafe {
+        if let Ok(wv9) = page.webview().cast::<ICoreWebView2_9>() {
+            let _ = wv9.CloseDefaultDownloadDialog();
+            let mut token = 0;
+            let _ = wv9.add_IsDefaultDownloadDialogOpenChanged(
+                &IsDefaultDownloadDialogOpenChangedEventHandler::create(Box::new(
+                    move |sender, _| {
+                        if let Some(view) = sender
+                            && let Ok(wv9) = view.cast::<ICoreWebView2_9>()
+                        {
+                            let mut open = windows::core::BOOL::default();
+                            if wv9.IsDefaultDownloadDialogOpen(&mut open).is_ok()
+                                && open.as_bool()
+                            {
+                                let _ = wv9.CloseDefaultDownloadDialog();
+                            }
+                        }
+                        Ok(())
+                    },
+                )),
+                &mut token,
+            );
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn display_name(file_path: &str, uri: &str) -> String {
+    let from_path = PathBuf::from(file_path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if !from_path.is_empty() {
+        return from_path;
+    }
+    if let Ok(parsed) = url::Url::parse(uri)
+        && let Some(seg) = parsed.path_segments().and_then(|mut s| s.rfind(|p| !p.is_empty()))
+    {
+        return seg.to_owned();
+    }
+    String::from("Download")
 }
 
 enum ExtractState {
@@ -114,41 +171,95 @@ fn late_download_controls_refresh_only_for_invalid_state() {
     assert!(transfer_result(Err(Error::from_hresult(HRESULT(0x80070005u32 as i32)))).is_err());
 }
 
-// Popup downloads can lose the final state notification even after the
-// runtime commits the final file. Never infer completion from byte count alone.
+// Popup and fast downloads can lose WebView2's BytesReceivedChanged / StateChanged
+// notifications even after the runtime commits the final file to disk.
+// Never infer completion from COM byte count alone; confirm on disk instead.
 #[derive(Default)]
 struct DiskCheck {
     next: Cell<Option<std::time::Instant>>,
     candidate: Cell<Option<(u64, SystemTime)>>,
     saved: Cell<bool>,
+    confirmed_bytes: Cell<u64>,
 }
 
 impl DiskCheck {
     fn confirmed(&self, path: &std::path::Path, expected: u64, started: SystemTime) -> bool {
         use std::os::windows::fs::OpenOptionsExt;
-        if expected == 0 || !path.is_absolute()
+        if !path.is_absolute()
             || path.to_string_lossy().starts_with(r"\\")
-            || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("crdownload"))
+            || path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("crdownload"))
         {
             return false;
         }
+        // When Content-Length is unknown (expected == 0), also ensure no matching
+        // .crdownload temporary file is still sitting alongside the target.
+        if expected == 0 {
+            let mut cr = path.as_os_str().to_os_string();
+            cr.push(".crdownload");
+            if std::path::Path::new(&cr).exists() {
+                self.candidate.set(None);
+                return false;
+            }
+        }
         let stamp = (|| {
             let meta = path.symlink_metadata().ok()?;
-            if !meta.is_file() || meta.len() != expected
-                || meta.created().ok()?.max(meta.modified().ok()?) < started {
+            let len = meta.len();
+            if !meta.is_file()
+                || (expected > 0 && len != expected)
+                || (expected == 0 && len == 0)
+                || meta.created().ok()?.max(meta.modified().ok()?) < started
+            {
                 return None;
             }
             // Deny sharing only during this read-only check. Active writers,
             // scanners and pending renames must finish first.
-            let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).ok()?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .ok()?;
             let meta = file.metadata().ok()?;
-            if meta.len() != expected { return None; }
-            Some((expected, meta.modified().ok()?))
+            let len = meta.len();
+            if (expected > 0 && len != expected) || (expected == 0 && len == 0) {
+                return None;
+            }
+            Some((len, meta.modified().ok()?))
         })();
         let stable = self.candidate.replace(stamp) == stamp && stamp.is_some();
+        if stable && let Some((len, _)) = stamp {
+            self.confirmed_bytes.set(len);
+        }
         self.saved.set(stable);
         stable
     }
+}
+
+fn live_disk_bytes(path: &std::path::Path, started: SystemTime) -> u64 {
+    if !path.is_absolute() || path.to_string_lossy().starts_with(r"\\") {
+        return 0;
+    }
+    let cutoff = started
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(UNIX_EPOCH);
+    let mut cr = path.as_os_str().to_os_string();
+    cr.push(".crdownload");
+    for candidate in [path, std::path::Path::new(&cr)] {
+        if let Ok(meta) = candidate.symlink_metadata()
+            && meta.is_file()
+            && meta
+                .created()
+                .ok()
+                .into_iter()
+                .chain(meta.modified().ok())
+                .max()
+                .is_some_and(|t| t >= cutoff)
+        {
+            return meta.len();
+        }
+    }
+    0
 }
 
 #[test]
@@ -173,124 +284,302 @@ fn disk_completion_requires_new_stable_released_final_file() -> Result<()> {
     drop(writing);
     assert!(!check.confirmed(&path, 3, started));
     assert!(check.confirmed(&path, 3, started));
+    assert_eq!(check.confirmed_bytes.get(), 3);
+    // Also verify unknown Content-Length (expected == 0) waits for .crdownload removal.
+    let unknown = DiskCheck::default();
+    let cr = temp.path().join("example.zip.crdownload");
+    std::fs::write(&cr, b"ab")?;
+    assert!(!unknown.confirmed(&path, 0, started));
+    assert!(!unknown.confirmed(&path, 0, started));
+    std::fs::remove_file(&cr)?;
+    assert!(!unknown.confirmed(&path, 0, started));
+    assert!(unknown.confirmed(&path, 0, started));
+    assert_eq!(unknown.confirmed_bytes.get(), 3);
     Ok(())
 }
 
-struct Entry {
+struct Transfer {
     started: SystemTime,
+    fallback_path: PathBuf,
+    initial_total: i64,
     disk: DiskCheck,
-    source: u64,
-    last_progress: Cell<Option<(i64, std::time::Instant)>>,
     pending: Cell<Option<(std::time::Instant, &'static str)>>,
-    id: u64,
     op: ICoreWebView2DownloadOperation,
     extract: Arc<Mutex<ExtractState>>,
+    extract_triggered: Arc<AtomicBool>,
+    winrar: Option<crate::winrar::AutoExtract>,
+    protection: Protection,
+    notify: Proxy,
+}
+
+enum EntryKind {
+    Transfer(Box<Transfer>),
+    Blocked,
+    SentToIdm { total: i64 },
+}
+
+struct Entry {
+    source: u64,
+    id: u64,
+    fallback_name: String,
+    uri: String,
+    kind: EntryKind,
     recorded_at: Arc<AtomicU64>,
 }
 impl Entry {
-    fn path(&self) -> Result<PathBuf> {
-        let mut path = PWSTR::null();
-        unsafe { self.op.ResultFilePath(&mut path)? }
-        Ok(webview2_com::take_pwstr(path).into())
+    fn transfer(&self) -> Option<&Transfer> {
+        match &self.kind {
+            EntryKind::Transfer(t) => Some(t),
+            _ => None,
+        }
     }
-    fn saved_on_disk(&self) -> bool {
-        if self.disk.saved.get() { return true; }
-        let now = std::time::Instant::now();
-        if self.disk.next.get().is_some_and(|at| now < at) { return false; }
-        self.disk.next.set(Some(now + std::time::Duration::from_secs(1)));
-        let (mut total, mut received) = (0, 0);
-        unsafe {
-            if self.op.TotalBytesToReceive(&mut total).is_err() || total <= 0
-                || self.op.BytesReceived(&mut received).is_err() || received != total {
-                self.disk.candidate.set(None);
-                return false;
+    fn path(&self) -> Result<PathBuf> {
+        let Some(t) = self.transfer() else {
+            return Err("Download has no local file.".into());
+        };
+        let mut path = PWSTR::null();
+        if unsafe { t.op.ResultFilePath(&mut path) }.is_ok() {
+            let live = PathBuf::from(webview2_com::take_pwstr(path));
+            if !live.as_os_str().is_empty() {
+                return Ok(live);
             }
         }
-        self.path().is_ok_and(|path| self.disk.confirmed(&path, total as u64, self.started))
+        if !t.fallback_path.as_os_str().is_empty() {
+            return Ok(t.fallback_path.clone());
+        }
+        Err("Download path unavailable.".into())
+    }
+    fn maybe_start_extract(&self, archive: PathBuf) {
+        let Some(t) = self.transfer() else {
+            return;
+        };
+        if t.protection.enabled() || t.extract_triggered.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some((backend, dest, delete_after)) = t.winrar.as_ref().and_then(|w| w.plan(&archive))
+        else {
+            return;
+        };
+        *t.extract.lock().unwrap() = ExtractState::Extracting;
+        let _ = t.notify.send_event(Msg::DownloadUpdated);
+        let out_state = t.extract.clone();
+        let done_stamp = self.recorded_at.clone();
+        let done_notify = t.notify.clone();
+        std::thread::spawn(move || {
+            let result = crate::winrar::extract(&backend, &archive, &dest, delete_after);
+            *out_state.lock().unwrap() = match result {
+                Ok(folder) => ExtractState::Extracted(folder),
+                Err(_) => ExtractState::Failed,
+            };
+            done_stamp.store(now_secs(), Ordering::Relaxed);
+            let _ = done_notify.send_event(Msg::DownloadUpdated);
+        });
+    }
+    fn saved_on_disk(&self) -> bool {
+        let Some(t) = self.transfer() else {
+            return false;
+        };
+        if t.disk.saved.get() {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if t.disk.next.get().is_some_and(|at| now < at) {
+            return false;
+        }
+        t.disk
+            .next
+            .set(Some(now + std::time::Duration::from_millis(350)));
+        let mut total = t.initial_total;
+        unsafe {
+            let mut live_total = 0i64;
+            if t.op.TotalBytesToReceive(&mut live_total).is_ok() && live_total > 0 {
+                total = live_total;
+            }
+        }
+        let expected = total.max(0) as u64;
+        let cutoff = t
+            .started
+            .checked_sub(std::time::Duration::from_secs(2))
+            .unwrap_or(UNIX_EPOCH);
+        let Ok(path) = self.path() else {
+            return false;
+        };
+        if t.disk.confirmed(&path, expected, cutoff) {
+            self.recorded_at.store(now_secs(), Ordering::Relaxed);
+            self.maybe_start_extract(path);
+            return true;
+        }
+        false
     }
     fn status(&self) -> &'static str {
+        let t = match &self.kind {
+            EntryKind::Transfer(t) => t,
+            EntryKind::Blocked => return "Blocked",
+            EntryKind::SentToIdm { .. } => return "Sent to IDM",
+        };
         let mut state = COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED;
         let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+        let extract_or = |fallback: &'static str| match *t.extract.lock().unwrap() {
+            ExtractState::Extracting => "Extracting",
+            ExtractState::Extracted(_) => "Extracted",
+            ExtractState::Failed => "Extract failed",
+            ExtractState::Idle => fallback,
+        };
         unsafe {
-            if self.op.State(&mut state).is_err() {
-                return if self.disk.saved.get() { "Saved on disk" } else { "Stopped" };
-            }
-            if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
-                return match *self.extract.lock().unwrap() {
-                    ExtractState::Extracting => "Extracting",
-                    ExtractState::Extracted(_) => "Extracted",
-                    ExtractState::Failed => "Extract failed",
-                    ExtractState::Idle => "Complete",
+            if t.op.State(&mut state).is_err() {
+                return if t.disk.saved.get() {
+                    extract_or("Saved on disk")
+                } else {
+                    "Stopped"
                 };
             }
-            if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                return if self.saved_on_disk() { "Saved on disk" } else { "Downloading" };
+            if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                return extract_or("Complete");
             }
-            if self.op.InterruptReason(&mut reason).is_ok() {
+            if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                return if self.saved_on_disk() {
+                    extract_or("Saved on disk")
+                } else {
+                    "Downloading"
+                };
+            }
+            if t.op.InterruptReason(&mut reason).is_ok() {
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
                     return "Cancelled";
                 }
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
                     return "Paused";
                 }
+                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY
+                    || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
+                    || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
+                {
+                    return "Blocked";
+                }
+                if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
+                    || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT
+                    || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED
+                    || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN
+                    || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST
+                {
+                    return "Network error";
+                }
             }
         }
         "Interrupted"
     }
     fn pending_action(&self, status: &str) -> Option<&'static str> {
-        let (at, label) = self.pending.get()?;
+        let t = self.transfer()?;
+        let (at, label) = t.pending.get()?;
         if at.elapsed().as_secs() < 2 && matches!(status, "Downloading" | "Paused") {
             return Some(label);
         }
-        self.pending.set(None);
+        t.pending.set(None);
         None
     }
     fn control(&self, cmd: &str) -> Result<()> {
+        let Some(t) = self.transfer() else {
+            return Ok(());
+        };
         let status = self.status();
         if self.pending_action(status).is_some() {
             return Ok(());
         }
         let mut resumable = windows::core::BOOL::default();
-        let resume = matches!(status, "Paused" | "Interrupted")
-            && unsafe { self.op.CanResume(&mut resumable) }.is_ok() && resumable.as_bool();
+        let resume = matches!(status, "Paused" | "Interrupted" | "Network error")
+            && unsafe { t.op.CanResume(&mut resumable) }.is_ok()
+            && resumable.as_bool();
         let (result, label) = unsafe {
             match cmd {
-                "cancel" if status == "Downloading" || status == "Paused" || resume =>
-                    (self.op.Cancel(), "Cancelling"),
-                "pause" if status == "Downloading" => (self.op.Pause(), "Pausing"),
-                "resume" if resume => (self.op.Resume(), "Resuming"),
+                "cancel" if status == "Downloading" || status == "Paused" || resume => {
+                    (t.op.Cancel(), "Cancelling")
+                }
+                "pause" if status == "Downloading" => (t.op.Pause(), "Pausing"),
+                "resume" if resume => (t.op.Resume(), "Resuming"),
                 _ => return Ok(()),
             }
         };
         let accepted = transfer_result(result)?;
         if self.status() == status {
-            self.pending.set(Some((std::time::Instant::now(),
-                if accepted { label } else { "Updating status" })));
+            t.pending.set(Some((
+                std::time::Instant::now(),
+                if accepted { label } else { "Updating status" },
+            )));
         }
         Ok(())
     }
-    fn summary(&self) -> serde_json::Value {
-        let path = self.path().unwrap_or_default();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let mut total = 0;
-        let mut bytes = 0;
-        let mut resumable = windows::core::BOOL::default();
-        unsafe {
-            let _ = self.op.TotalBytesToReceive(&mut total);
-            let _ = self.op.BytesReceived(&mut bytes);
-            let _ = self.op.CanResume(&mut resumable);
+    fn name(&self) -> String {
+        if let Ok(path) = self.path() {
+            let live = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            if !live.is_empty() {
+                return live;
+            }
         }
+        self.fallback_name.clone()
+    }
+    fn uri(&self) -> Result<String> {
+        if let Some(t) = self.transfer() {
+            let mut raw = PWSTR::null();
+            if unsafe { t.op.Uri(&mut raw) }.is_ok() {
+                let live = webview2_com::take_pwstr(raw);
+                if !live.is_empty() {
+                    return Ok(live);
+                }
+            }
+        }
+        Ok(self.uri.clone())
+    }
+    fn summary(&self) -> serde_json::Value {
+        let name = self.name();
         let status = self.status();
-        let review = if status != "Downloading" {
-            self.last_progress.set(None);
-            false
-        } else if let Some((last, time)) = self.last_progress.get().filter(|(n, _)| *n == bytes) {
-            time.elapsed().as_secs() >= if total > 0 && last >= total { 5 } else { 30 }
-        } else {
-            self.last_progress.set(Some((bytes, std::time::Instant::now())));
-            false
+        let (total, bytes, resumable) = match &self.kind {
+            EntryKind::Transfer(t) => {
+                let (mut total, mut bytes) = (t.initial_total, 0i64);
+                let mut res = windows::core::BOOL::default();
+                unsafe {
+                    let mut live_total = 0i64;
+                    if t.op.TotalBytesToReceive(&mut live_total).is_ok() && live_total > 0 {
+                        total = live_total;
+                    }
+                    let _ = t.op.BytesReceived(&mut bytes);
+                    let _ = t.op.CanResume(&mut res);
+                }
+                if t.disk.saved.get() {
+                    let saved = t.disk.confirmed_bytes.get() as i64;
+                    bytes = bytes.max(saved);
+                    if total <= 0 && saved > 0 {
+                        total = saved;
+                    }
+                } else if status == "Downloading"
+                    && let Ok(path) = self.path()
+                {
+                    let disk_len = live_disk_bytes(&path, t.started) as i64;
+                    if disk_len > bytes {
+                        bytes = if total > 0 {
+                            disk_len.min(total)
+                        } else {
+                            disk_len
+                        };
+                    }
+                }
+                (total, bytes, res.as_bool())
+            }
+            EntryKind::Blocked => (0, 0, false),
+            EntryKind::SentToIdm { total } => (*total, (*total).max(0), false),
         };
-        serde_json::json!({"id":self.id,"name":name,"status":status,"review":review,"pending":self.pending_action(status),"total":total,"bytes":bytes,"resume":resumable.as_bool()})
+        serde_json::json!({
+            "id": self.id,
+            "name": name,
+            "status": status,
+            "pending": self.pending_action(status),
+            "total": total,
+            "bytes": bytes,
+            "resume": resumable
+        })
     }
 }
 
@@ -341,6 +630,7 @@ impl Downloads {
         winrar: Option<crate::winrar::AutoExtract>,
         protection: Protection,
     ) -> Result<()> {
+        suppress_default_dialog(page);
         let weak = Rc::downgrade(&self.items);
         let mut token = 0;
         unsafe {
@@ -348,128 +638,34 @@ impl Downloads {
                 .cast::<ICoreWebView2_4>()?
                 .add_DownloadStarting(
                     &DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                        if let (Some(args), Some(items)) = (args, weak.upgrade()) {
-                            let started = SystemTime::now();
-                            let op = args.DownloadOperation()?;
-                            let mut total = 0i64;
-                            let _ = op.TotalBytesToReceive(&mut total);
-                            let mut raw = PWSTR::null();
-                            let uri = if op.Uri(&mut raw).is_ok() {
-                                webview2_com::take_pwstr(raw)
-                            } else {
-                                String::new()
-                            };
-                            let mut raw_path = PWSTR::null();
-                            let file_path = if args.ResultFilePath(&mut raw_path).is_ok() {
-                                webview2_com::take_pwstr(raw_path)
-                            } else if op.ResultFilePath(&mut raw_path).is_ok() {
-                                webview2_com::take_pwstr(raw_path)
-                            } else {
-                                String::new()
-                            };
-                            let name = PathBuf::from(&file_path)
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                            if protection.enabled() {
-                                let mut raw = PWSTR::null();
-                                let mime = if op.MimeType(&mut raw).is_ok() {
-                                    webview2_com::take_pwstr(raw)
-                                } else {
-                                    String::new()
-                                };
-                                if risky_download(&name, &mime) {
-                                    args.SetCancel(true)?;
-                                    args.SetHandled(true)?;
-                                    let _ = proxy.send_event(Msg::DownloadBlocked);
-                                    return Ok(());
-                                }
-                            } else if idm.as_ref().is_some_and(|idm| idm.try_intercept(&uri, total)) {
-                                args.SetCancel(true)?;
-                                args.SetHandled(true)?;
-                                return Ok(());
-                            }
-                            let extract = Arc::new(Mutex::new(ExtractState::Idle));
-                            let recorded_at = Arc::new(AtomicU64::new(now_secs()));
-                            {
-                                let winrar = winrar.clone();
-                                let extract_state = extract.clone();
-                                let stamped = recorded_at.clone();
-                                let notify = proxy.clone();
-                                let protection = protection.clone();
-                                let triggered = Arc::new(AtomicBool::new(false));
-                                let mut state_token = 0;
-                                let _ = op.add_StateChanged(
-                                    &StateChangedEventHandler::create(Box::new(
-                                        move |sender, _| {
-                                            let Some(op) = sender else { return Ok(()) };
-                                            let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
-                                            if op.State(&mut state).is_err()
-                                                || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
-                                            {
-                                                return Ok(());
-                                            }
-                                            stamped.store(now_secs(), Ordering::Relaxed);
-                                            let _ = notify.send_event(Msg::DownloadUpdated);
-                                            if state != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                                                || triggered.swap(true, Ordering::AcqRel)
-                                            {
-                                                return Ok(());
-                                            }
-                                            let Some(winrar) = winrar.as_ref().filter(|_| !protection.enabled()) else {
-                                                return Ok(());
-                                            };
-                                            let mut raw = PWSTR::null();
-                                            if op.ResultFilePath(&mut raw).is_err() {
-                                                return Ok(());
-                                            }
-                                            let archive = PathBuf::from(webview2_com::take_pwstr(raw));
-                                            let Some((backend, dest, delete_after)) =
-                                                winrar.plan(&archive)
-                                            else {
-                                                return Ok(());
-                                            };
-                                            *extract_state.lock().unwrap() =
-                                                ExtractState::Extracting;
-                                            let _ = notify.send_event(Msg::DownloadUpdated);
-                                            let out_state = extract_state.clone();
-                                            let done_stamp = stamped.clone();
-                                            let done_notify = notify.clone();
-                                            std::thread::spawn(move || {
-                                                let result = crate::winrar::extract(
-                                                    &backend,
-                                                    &archive,
-                                                    &dest,
-                                                    delete_after,
-                                                );
-                                                *out_state.lock().unwrap() = match result {
-                                                    Ok(folder) => ExtractState::Extracted(folder),
-                                                    Err(_) => ExtractState::Failed,
-                                                };
-                                                done_stamp.store(now_secs(), Ordering::Relaxed);
-                                                let _ =
-                                                    done_notify.send_event(Msg::DownloadUpdated);
-                                            });
-                                            Ok(())
-                                        },
-                                    )),
-                                    &mut state_token,
-                                );
-                            }
-                            let mut list = items.borrow_mut();
-                            let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
-                            list.push_front(Entry {
-                                source,
-                                started,
-                                disk: DiskCheck::default(),
-                                last_progress: Cell::new(None),
-                                pending: Cell::new(None),
-                                id,
-                                op,
-                                extract,
-                                recorded_at,
-                            });
+                        let Some(args) = args else { return Ok(()) };
+                        // Always suppress WebView2's built-in grey Edge download popup;
+                        // Naut's own Downloads menu is the single download UI.
+                        args.SetHandled(true)?;
+                        let Some(items) = weak.upgrade() else {
+                            return Ok(());
+                        };
+                        let started = SystemTime::now();
+                        let op = args.DownloadOperation()?;
+                        let mut total = 0i64;
+                        let _ = op.TotalBytesToReceive(&mut total);
+                        let mut raw = PWSTR::null();
+                        let uri = if op.Uri(&mut raw).is_ok() {
+                            webview2_com::take_pwstr(raw)
+                        } else {
+                            String::new()
+                        };
+                        let mut raw_path = PWSTR::null();
+                        let file_path = if args.ResultFilePath(&mut raw_path).is_ok() {
+                            webview2_com::take_pwstr(raw_path)
+                        } else if op.ResultFilePath(&mut raw_path).is_ok() {
+                            webview2_com::take_pwstr(raw_path)
+                        } else {
+                            String::new()
+                        };
+                        let name = display_name(&file_path, &uri);
+                        let push_entry = |list: &mut VecDeque<Entry>, entry: Entry| {
+                            list.push_front(entry);
                             if list.len() > 30
                                 && let Some(i) = list.iter().rposition(|e| {
                                     !matches!(e.status(), "Downloading" | "Paused" | "Extracting")
@@ -477,12 +673,180 @@ impl Downloads {
                             {
                                 list.remove(i);
                             }
+                        };
+                        if protection.enabled() {
+                            let mut raw = PWSTR::null();
+                            let mime = if op.MimeType(&mut raw).is_ok() {
+                                webview2_com::take_pwstr(raw)
+                            } else {
+                                String::new()
+                            };
+                            if risky_download(&name, &mime) {
+                                args.SetCancel(true)?;
+                                let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+                                push_entry(
+                                    &mut items.borrow_mut(),
+                                    Entry {
+                                        source,
+                                        id,
+                                        fallback_name: name.clone(),
+                                        uri,
+                                        kind: EntryKind::Blocked,
+                                        recorded_at: Arc::new(AtomicU64::new(now_secs())),
+                                    },
+                                );
+                                let _ = proxy.send_event(Msg::DownloadBlocked);
+                                send(
+                                    &proxy,
+                                    "downloadStarted",
+                                    &serde_json::json!([source, private, id, name, total])
+                                        .to_string(),
+                                );
+                                return Ok(());
+                            }
+                        } else if idm.as_ref().is_some_and(|idm| idm.try_intercept(&uri, total)) {
+                            args.SetCancel(true)?;
+                            let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+                            push_entry(
+                                &mut items.borrow_mut(),
+                                Entry {
+                                    source,
+                                    id,
+                                    fallback_name: name.clone(),
+                                    uri,
+                                    kind: EntryKind::SentToIdm { total },
+                                    recorded_at: Arc::new(AtomicU64::new(now_secs())),
+                                },
+                            );
                             send(
                                 &proxy,
                                 "downloadStarted",
                                 &serde_json::json!([source, private, id, name, total]).to_string(),
                             );
+                            return Ok(());
                         }
+                        let extract = Arc::new(Mutex::new(ExtractState::Idle));
+                        let extract_triggered = Arc::new(AtomicBool::new(false));
+                        let recorded_at = Arc::new(AtomicU64::new(now_secs()));
+                        {
+                            let notify_bytes = proxy.clone();
+                            let last_notify = Arc::new(AtomicU64::new(0));
+                            let mut bytes_token = 0;
+                            let _ = op.add_BytesReceivedChanged(
+                                &BytesReceivedChangedEventHandler::create(Box::new(move |_, _| {
+                                    let now = now_ms();
+                                    let prev = last_notify.load(Ordering::Relaxed);
+                                    if now.saturating_sub(prev) >= 200
+                                        && last_notify
+                                            .compare_exchange(
+                                                prev,
+                                                now,
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok()
+                                    {
+                                        let _ = notify_bytes.send_event(Msg::DownloadUpdated);
+                                    }
+                                    Ok(())
+                                })),
+                                &mut bytes_token,
+                            );
+                        }
+                        {
+                            let winrar = winrar.clone();
+                            let extract_state = extract.clone();
+                            let stamped = recorded_at.clone();
+                            let notify = proxy.clone();
+                            let protection = protection.clone();
+                            let triggered = extract_triggered.clone();
+                            let mut state_token = 0;
+                            let _ = op.add_StateChanged(
+                                &StateChangedEventHandler::create(Box::new(
+                                    move |sender, _| {
+                                        let Some(op) = sender else { return Ok(()) };
+                                        let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                                        if op.State(&mut state).is_err()
+                                            || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS
+                                        {
+                                            return Ok(());
+                                        }
+                                        stamped.store(now_secs(), Ordering::Relaxed);
+                                        let _ = notify.send_event(Msg::DownloadUpdated);
+                                        if state != COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                                            || triggered.swap(true, Ordering::AcqRel)
+                                        {
+                                            return Ok(());
+                                        }
+                                        let Some(winrar) =
+                                            winrar.as_ref().filter(|_| !protection.enabled())
+                                        else {
+                                            return Ok(());
+                                        };
+                                        let mut raw = PWSTR::null();
+                                        if op.ResultFilePath(&mut raw).is_err() {
+                                            return Ok(());
+                                        }
+                                        let archive = PathBuf::from(webview2_com::take_pwstr(raw));
+                                        let Some((backend, dest, delete_after)) =
+                                            winrar.plan(&archive)
+                                        else {
+                                            return Ok(());
+                                        };
+                                        *extract_state.lock().unwrap() = ExtractState::Extracting;
+                                        let _ = notify.send_event(Msg::DownloadUpdated);
+                                        let out_state = extract_state.clone();
+                                        let done_stamp = stamped.clone();
+                                        let done_notify = notify.clone();
+                                        std::thread::spawn(move || {
+                                            let result = crate::winrar::extract(
+                                                &backend,
+                                                &archive,
+                                                &dest,
+                                                delete_after,
+                                            );
+                                            *out_state.lock().unwrap() = match result {
+                                                Ok(folder) => ExtractState::Extracted(folder),
+                                                Err(_) => ExtractState::Failed,
+                                            };
+                                            done_stamp.store(now_secs(), Ordering::Relaxed);
+                                            let _ = done_notify.send_event(Msg::DownloadUpdated);
+                                        });
+                                        Ok(())
+                                    },
+                                )),
+                                &mut state_token,
+                            );
+                        }
+                        let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
+                        push_entry(
+                            &mut items.borrow_mut(),
+                            Entry {
+                                source,
+                                id,
+                                fallback_name: name.clone(),
+                                uri,
+                                kind: EntryKind::Transfer(Box::new(Transfer {
+                                    started,
+                                    fallback_path: PathBuf::from(&file_path),
+                                    initial_total: total,
+                                    disk: DiskCheck::default(),
+                                    pending: Cell::new(None),
+                                    op,
+                                    extract,
+                                    extract_triggered,
+                                    winrar: winrar.clone(),
+                                    protection: protection.clone(),
+                                    notify: proxy.clone(),
+                                })),
+                                recorded_at,
+                            },
+                        );
+                        send(
+                            &proxy,
+                            "downloadStarted",
+                            &serde_json::json!([source, private, id, name, total]).to_string(),
+                        );
                         Ok(())
                     })),
                     &mut token,
@@ -512,50 +876,46 @@ impl Downloads {
                 .iter()
                 .find(|item| item.id == id)
                 .ok_or("Download no longer available.")?;
-            unsafe {
-                match cmd {
-                    "copy" | "name" => {
-                        let text = if cmd == "copy" {
-                            let mut raw = PWSTR::null();
-                            e.op.Uri(&mut raw)?;
-                            let uri = webview2_com::take_pwstr(raw);
-                            if !crate::privacy::is_web(&uri) {
-                                return Err("No shareable web link for this download.".into());
-                            }
-                            uri
-                        } else {
-                            e.path()?.file_name().unwrap_or_default().to_string_lossy().into_owned()
-                        };
-                        if !crate::privacy::copy_to_clipboard(&text) {
-                            return Err("Could not copy to the clipboard.".into());
+            match cmd {
+                "copy" | "name" => {
+                    let text = if cmd == "copy" {
+                        let uri = e.uri()?;
+                        if !crate::privacy::is_web(&uri) {
+                            return Err("No shareable web link for this download.".into());
                         }
+                        uri
+                    } else {
+                        e.name()
+                    };
+                    if !crate::privacy::copy_to_clipboard(&text) {
+                        return Err("Could not copy to the clipboard.".into());
                     }
-                    "cancel" | "pause" | "resume" => e.control(cmd)?,
-                    "show" => {
-                        let extracted = match &*e.extract.lock().unwrap() {
-                            ExtractState::Extracted(dir) => Some(dir.clone()),
-                            _ => None,
-                        };
-                        if let Some(dir) = extracted {
-                            if !dir.is_absolute() || !dir.is_dir() {
-                                return Err("Extracted folder moved or deleted.".into());
-                            }
-                            std::process::Command::new("explorer.exe").arg(dir).spawn()?;
-                        } else if matches!(e.status(), "Complete" | "Saved on disk" | "Extract failed") {
-                            let file = e.path()?;
-                            if !file.is_absolute() || !file.is_file() {
-                                return Err("File moved or deleted.".into());
-                            }
-                            std::process::Command::new("explorer.exe")
-                                .arg("/select,")
-                                .arg(file)
-                                .spawn()?;
-                        } else {
-                            return Err("Download action unavailable.".into());
-                        }
-                    }
-                    _ => return Err("Download action unavailable.".into()),
                 }
+                "cancel" | "pause" | "resume" => e.control(cmd)?,
+                "show" => {
+                    let extracted = e.transfer().and_then(|t| match &*t.extract.lock().unwrap() {
+                        ExtractState::Extracted(dir) => Some(dir.clone()),
+                        _ => None,
+                    });
+                    if let Some(dir) = extracted {
+                        if !dir.is_absolute() || !dir.is_dir() {
+                            return Err("Extracted folder moved or deleted.".into());
+                        }
+                        std::process::Command::new("explorer.exe").arg(dir).spawn()?;
+                    } else if matches!(e.status(), "Complete" | "Saved on disk" | "Extract failed") {
+                        let file = e.path()?;
+                        if !file.is_absolute() || !file.is_file() {
+                            return Err("File moved or deleted.".into());
+                        }
+                        std::process::Command::new("explorer.exe")
+                            .arg("/select,")
+                            .arg(file)
+                            .spawn()?;
+                    } else {
+                        return Err("Download action unavailable.".into());
+                    }
+                }
+                _ => return Err("Download action unavailable.".into()),
             }
         }
         let rows = items.iter().map(Entry::summary).collect::<Vec<_>>();
@@ -571,8 +931,54 @@ impl Downloads {
 pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path) -> Result<()> {
     let downloads = Downloads::default();
     let path = root.join("naut-test.txt");
-    test_destination(web, &path)?;
+    // Redirect downloads into `root` while preserving their filename, without
+    // setting `Handled` so `Downloads::observe` itself is tested for hiding
+    // WebView2's built-in download dialog.
+    let dir = root.to_path_buf();
+    unsafe {
+        let mut token = 0;
+        web.webview()
+            .cast::<ICoreWebView2_4>()?
+            .add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(a) = args {
+                        let mut raw = PWSTR::null();
+                        let name = if a.ResultFilePath(&mut raw).is_ok() {
+                            PathBuf::from(webview2_com::take_pwstr(raw))
+                                .file_name()
+                                .map(|n| n.to_os_string())
+                        } else {
+                            None
+                        };
+                        let dest = dir.join(name.unwrap_or_else(|| "naut-test.txt".into()));
+                        a.SetResultFilePath(&windows::core::HSTRING::from(dest.as_path()))?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+    }
     downloads.observe(web, proxy, 1, false, None, None, Protection::new(true))?;
+    // Verify observe() itself sets args.Handled(true) (not test_destination).
+    let handled_by_observe = Arc::new(AtomicBool::new(false));
+    {
+        let flag = handled_by_observe.clone();
+        let mut token = 0;
+        unsafe {
+            web.webview().cast::<ICoreWebView2_4>()?.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(a) = args {
+                        let mut handled = windows::core::BOOL::default();
+                        if a.Handled(&mut handled).is_ok() && handled.as_bool() {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+    }
     web.evaluate_script(r#"(()=>{const a=document.createElement('a');a.download='naut-test.txt';a.href=URL.createObjectURL(new Blob(['sample'],{type:'text/plain'}));document.body.append(a);a.click()})()"#)?;
     for _ in 0..100 {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -589,6 +995,21 @@ pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path)
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        handled_by_observe.load(Ordering::Relaxed),
+        "Downloads::observe must set args.SetHandled(true) to hide the default WebView2 download dialog"
+    );
+    unsafe {
+        let mut dialog_open = windows::core::BOOL::default();
+        if let Ok(wv9) = web.webview().cast::<ICoreWebView2_9>()
+            && wv9.IsDefaultDownloadDialogOpen(&mut dialog_open).is_ok()
+        {
+            assert!(
+                !dialog_open.as_bool(),
+                "WebView2 default download dialog must stay closed"
+            );
+        }
     }
     let id = downloads.items.borrow()[0].id;
     for cmd in ["cancel", "pause", "resume"] {
@@ -609,13 +1030,198 @@ pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path)
         text.contains("naut-test.txt") && text.contains("Complete"),
         "{text}"
     );
+    // Also verify a risky download is cancelled without opening the default dialog
+    // and still appears cleanly in Naut's own Downloads menu as Blocked.
+    // Navigate to a fresh document so Chromium's per-document multi-download throttle
+    // allows a second programmatic download.
+    let before_count = downloads.items.borrow().len();
+    unsafe {
+        web.webview().NavigateToString(windows::core::w!(
+            r#"<!doctype html><script>window.onload=()=>{const a=document.createElement('a');a.download='risky.exe';a.href=URL.createObjectURL(new Blob(['mz'],{type:'application/x-msdownload'}));document.body.append(a);a.click()}</script>"#
+        ))?;
+    }
+    for _ in 0..80 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        web.evaluate_script_with_callback("1", move |_| {
+            let _ = tx.send(());
+        })?;
+        webview2_com::wait_with_pump(rx)?;
+        if downloads.items.borrow().len() > before_count {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        downloads.items.borrow().front().map(|e| e.status()),
+        Some("Blocked"),
+        "risky download must be recorded as Blocked in Naut's Downloads menu"
+    );
+    assert!(
+        !root.join("risky.exe").exists(),
+        "blocked risky download must not be written to disk"
+    );
+    unsafe {
+        let mut dialog_open = windows::core::BOOL::default();
+        if let Ok(wv9) = web.webview().cast::<ICoreWebView2_9>()
+            && wv9.IsDefaultDownloadDialogOpen(&mut dialog_open).is_ok()
+        {
+            assert!(
+                !dialog_open.as_bool(),
+                "WebView2 default download dialog must stay closed for blocked downloads"
+            );
+        }
+    }
+    downloads.update(ui, "")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    ui.evaluate_script_with_callback(
+        "document.querySelector('.downloadInfo')?.innerText",
+        move |s| {
+            let _ = tx.send(s);
+        },
+    )?;
+    let blocked_text = webview2_com::wait_with_pump(rx)?;
+    assert!(
+        blocked_text.contains("Blocked"),
+        "blocked download row missing: {blocked_text}"
+    );
     let old = now_secs().saturating_sub(crate::privacy::AUTO_CLEAR_SECS + 5);
-    downloads.items.borrow()[0]
-        .recorded_at
-        .store(old, Ordering::Relaxed);
+    for entry in downloads.items.borrow().iter() {
+        entry.recorded_at.store(old, Ordering::Relaxed);
+    }
     assert!(downloads.prune_older_than(now_secs(), crate::privacy::AUTO_CLEAR_SECS));
     assert!(downloads.items.borrow().is_empty());
     downloads.update(ui, "clear")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    ui.evaluate_script_with_callback(
+        "document.querySelector('#downloadsMenu .emptyMenu')?.innerText || ''",
+        move |s| {
+            let _ = tx.send(s);
+        },
+    )?;
+    let empty_text = webview2_com::wait_with_pump(rx)?;
+    assert!(
+        empty_text.contains("No downloads in this window"),
+        "clearing downloads must restore empty state: {empty_text}"
+    );
+    ui.evaluate_script("closeMenu()")?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn verify_popup_redirect(
+    ui: &WebView,
+    parent: &tao::window::Window,
+    proxy: Proxy,
+    root: &std::path::Path,
+) -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    use wry::{WebViewBuilder, WebViewBuilderExtWindows};
+
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let addr = server.local_addr()?;
+    let payload = vec![b'A'; 512 * 1024];
+    let expected_len = payload.len();
+    let srv = std::thread::spawn(move || {
+        let mut served_file = false;
+        for _ in 0..250 {
+            if let Ok((mut stream, _)) = server.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /redirect ") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/fast.exe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("GET /fast.exe ") {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"fast.exe\"\r\nContent-Length: {expected_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&payload);
+                    served_file = true;
+                    break;
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        served_file
+    });
+
+    let host = WebViewBuilder::new()
+        .with_environment(ui.environment())
+        .with_incognito(true)
+        .with_visible(false)
+        .with_html("<!doctype html><body>host</body>")
+        .build_as_child(parent)?;
+    let popups = crate::popups::Popups::default();
+    popups.observe(&host, 1, proxy.clone(), Default::default())?;
+
+    let pump = || -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.evaluate_script_with_callback("1", move |_| {
+            let _ = tx.send(());
+        })?;
+        webview2_com::wait_with_pump(rx)?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        Ok(())
+    };
+
+    // Open a target="_blank" link that 302-redirects to a fast .exe download (like GitHub raw)
+    host.evaluate_script(&format!(
+        r#"(()=>{{const a=document.createElement('a');a.href='http://{addr}/redirect';a.target='_blank';document.body.append(a);a.click()}})()"#
+    ))?;
+
+    let mut request = None;
+    for _ in 0..100 {
+        pump()?;
+        if let Some(r) = popups.take_request_for_test() {
+            request = Some(r);
+            break;
+        }
+    }
+    let request = request.ok_or("popup request did not arrive")?;
+    let child = WebViewBuilder::new()
+        .with_environment(ui.environment())
+        .with_incognito(true)
+        .with_visible(false)
+        .build_as_child(parent)?;
+    configure_downloads(&child);
+    let target = root.join("fast.exe");
+    test_destination(&child, &target)?;
+    let list = Downloads::default();
+    list.observe(&child, proxy, 2, false, None, None, Protection::new(false))?;
+    request.attach(&child)?;
+    drop(request);
+
+    let mut finished_summary = None;
+    for _ in 0..160 {
+        pump()?;
+        if let Some(entry) = list.items.borrow().front() {
+            let summary = entry.summary();
+            let status = summary["status"].as_str().unwrap_or("");
+            if matches!(status, "Complete" | "Saved on disk") {
+                finished_summary = Some(summary);
+                break;
+            }
+        }
+    }
+    let served = srv.join().unwrap_or(false);
+    assert!(served, "test HTTP server never served /fast.exe");
+    let summary = finished_summary.ok_or("fast popup redirect download stayed stuck")?;
+    assert_eq!(
+        summary["bytes"].as_i64(),
+        Some(expected_len as i64),
+        "completed popup download must report full bytes: {summary}"
+    );
+    assert_eq!(std::fs::metadata(&target)?.len() as usize, expected_len);
     Ok(())
 }
 
@@ -630,7 +1236,6 @@ pub fn test_destination(web: &WebView, path: &std::path::Path) -> Result<()> {
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(a) = args {
                         a.SetResultFilePath(&target)?;
-                        a.SetHandled(true)?;
                     }
                     Ok(())
                 })),

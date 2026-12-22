@@ -86,6 +86,19 @@ impl Popups {
     pub fn deadline(&self) -> Option<Instant> {
         self.pages.iter().map(|p| p.deadline).min()
     }
+    #[cfg(test)]
+    pub(crate) fn take_request_for_test(&self) -> Option<TestRequest> {
+        self.requests.borrow_mut().pop_front().map(TestRequest)
+    }
+}
+#[cfg(test)]
+pub(crate) struct TestRequest(Request);
+#[cfg(test)]
+impl TestRequest {
+    pub(crate) fn attach(&self, view: &WebView) -> Result<()> {
+        unsafe { self.0.args.SetNewWindow(&view.webview())? };
+        Ok(())
+    }
 }
 impl Browser {
     pub fn accept_popup(&mut self) -> Result<()> {
@@ -139,10 +152,20 @@ impl Browser {
         }
         let mut tab = self.popups.pages.remove(index).tab;
         let Some(source) = self.tabs.iter().find(|t| Some(t.id) == tab.opener) else {
+            if let Some(view) = tab.page.take()
+                && let Some(list) = self.downloads_for(tab.private)
+            {
+                list.hold_popup(id, view);
+            }
             return Ok(());
         };
         // Some download endpoints redirect a popup back to the opener.
         if url == source.url {
+            if let Some(view) = tab.page.take()
+                && let Some(list) = self.downloads_for(tab.private)
+            {
+                list.hold_popup(id, view);
+            }
             return Ok(());
         }
         let foreground = self.prefs.new_foreground && source.id == self.tabs[self.active].id;
