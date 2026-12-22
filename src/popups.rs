@@ -74,6 +74,9 @@ impl Popups {
         let index = self.pages.iter().position(|p| p.tab.id == id)?;
         self.pages.remove(index).tab.page
     }
+    pub fn pages(&self) -> impl Iterator<Item = &Tab> {
+        self.pages.iter().map(|p| &p.tab)
+    }
     pub fn clear_private(&mut self) {
         self.pages.retain(|p| !p.tab.private)
     }
