@@ -27,6 +27,7 @@ const groups=[
   ['List & folder',[['auto_clear_downloads_days','Auto-clear downloads list','Automatically remove finished items from the Downloads dropdown after this period. Files on disk are kept.',[[0,'Off'],[1,'Every day'],[2,'Every 2 days'],[7,'Every 7 days'],[30,'Every 30 days']]]]]
  ]],
  ['Privacy','shield',[
+  ['Tor network',[['tor','Tor network','Route web traffic through the Tor network with Arti, the Rust Tor implementation. Blocks canvas, WebGL, font, battery and sensor fingerprinting, and sends DNS lookups through Tor. Reload open pages after switching.'],['tor_kill_switch','Kill switch','Block all web traffic unless Tor is on and connected. While Tor is off, turning this on stops regular browsing until Tor connects or you turn it off.']]],
   ['Ad & tracker blocking',[['ublock','uBlock Origin','Full Chromium extension · 1.77.4. Applies to all tabs in this window. Reload open pages after switching.'],['strict','Strict tracking prevention','Turn off to use WebView2 Balanced protection. This is separate from uBlock Origin.']]],
   ['Connections & links',[['https','HTTPS-only navigation','Block unencrypted top-level addresses, including local HTTP sites.'],['strip_tracking','Strip tracking parameters from links','Remove tracking tags like utm_, fbclid, gclid, and share IDs from links automatically.'],['cloudflare_dns','Cloudflare 1.1.1.1 Secure DNS','Encrypt DNS lookups with Cloudflare DNS-over-HTTPS in new windows. This setting covers DNS lookups.'],['signals','Send privacy signals','Request Global Privacy Control and Do Not Track. Sites decide whether to honor them.']]],
   ['Site permissions',[['camera_prompt','Camera','Ask before a site uses your webcam. Turn off to block new requests.'],['microphone_prompt','Microphone','Ask before a site uses your microphone. Reset saved decisions above and reload the site to ask again.'],['ask','Other permission prompts','Allow prompts for location, notifications and other permissions. Camera and microphone have separate controls.']]],
@@ -126,7 +127,7 @@ function setupSettingsSearch(){
    if(!target)return
    const normalize=s=>s.toLowerCase().replaceAll('colour','color')
    const name=normalize(title)
-   const aliases=[['memory','ram performance'],['incognito','private'],['stream','capture obs discord clipping'],['background','wallpaper'],['extension','addon plugin'],['search engine','duckduckgo google bing brave'],['ublock','adblock ads'],['volume','audio sound'],['toolbar','custom buttons json']]
+   const aliases=[['memory','ram performance'],['incognito','private'],['stream','capture obs discord clipping'],['background','wallpaper'],['extension','addon plugin'],['search engine','duckduckgo google bing brave'],['ublock','adblock ads'],['volume','audio sound'],['toolbar','custom buttons json'],['tor network','onion arti anonymous circuit'],['kill switch','lockdown block leak']]
    const keywords=aliases.filter(([key])=>name.includes(key)).map(a=>a[1]).join(' ')
    entries.push({index,category,title,target,name,keywords,search:normalize([category,title,keywords,detail].join(' '))})
   }
@@ -524,6 +525,8 @@ function clockFace(){
  $('#clock').innerHTML=d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+'<small>'+d.toLocaleDateString([],{weekday:'long',day:'numeric',month:'long'})+'</small>'
 }
 const quickToggles=[
+  ['tor','tor','Tor network','Privacy network'],
+  ['tor_kill_switch','lock','Kill switch'],
   ['ublock','shield','uBlock Origin','Browsing'],
   ['saver','speed','Memory saver'],
   ['dark_sites','globe','Dark mode for sites','Appearance'],
@@ -585,6 +588,9 @@ function fillQuickSettings(menu){
  const more=zoomButton('zoomin','Zoom in',icon('plus'))
  if(state.pageZoom!=null&&!hidden.has('pageZoom'))menu.append(zoom)
  const toggles=[]
+ const torStatus=document.createElement('div')
+ torStatus.className='torStatus'
+ torStatus.setAttribute('role','status')
  let section=''
  for(const [key,symbol,caption,heading] of quickToggles){
   if(heading)section=heading
@@ -607,6 +613,8 @@ function fillQuickSettings(menu){
   track.setAttribute('aria-hidden','true')
   b.append(track)
   if(key==='ublock')b.title='Applies to all tabs. Reload open pages after switching.'
+  if(key==='tor')b.title='Route web traffic through Tor with Arti and block fingerprinting. Reload open pages after switching.'
+  if(key==='tor_kill_switch')b.title='Block all web traffic unless Tor is on and connected.'
   b.onclick=()=>{
    const on=b.getAttribute('aria-checked')!=='true'
    send('quickToggle',key)
@@ -615,6 +623,8 @@ function fillQuickSettings(menu){
   menu.append(b)
   toggles.push(b)
  }
+ const torAnchor=()=>menu.querySelector('[data-toggle=tor_kill_switch]')||menu.querySelector('[data-toggle=tor]')
+ if(torAnchor()&&(!hidden.has('tor')||!hidden.has('tor_kill_switch')))torAnchor().after(torStatus)
  const historyItem=document.createElement('button')
  historyItem.className='historyItem'
  historyItem.dataset.quickDisplay='history'
@@ -640,6 +650,7 @@ function fillQuickSettings(menu){
   links.remove()
   for(const key of completeOrder(state.prefs.quick_order,[...items.keys()]))menu.append(items.get(key))
  }
+ if(torStatus.isConnected&&torAnchor())torAnchor().after(torStatus)
  const allSettings=document.createElement('button')
  allSettings.className='allSettings'
  allSettings.setAttribute('role','menuitem')
@@ -650,10 +661,24 @@ function fillQuickSettings(menu){
  customize.className='customizeAction'
  menu.append(customize,allSettings)
  menu.refresh=s=>{
+  const tor=s.tor||{}
   for(const b of toggles){
    const key=b.dataset.toggle
    if(key==='background')b.disabled=!!s.incognito
-   b.setAttribute('aria-checked',String(key==='ublock'?s.ubo:s.prefs[key]))
+   if(key==='tor'||key==='tor_kill_switch')b.disabled=!tor.available
+   b.setAttribute('aria-checked',String(key==='ublock'?s.ubo:key==='tor'?!!s.prefs.tor:key==='tor_kill_switch'?!!s.prefs.tor_kill_switch:s.prefs[key]))
+  }
+  if(torStatus.isConnected){
+   const phase=tor.phase||'off'
+   torStatus.className='torStatus'+(phase==='connecting'?' connecting':phase==='connected'?' connected':tor.blocking?' blocking':'')
+   let text
+   if(!tor.available)text='Tor is not available in this window.'
+   else if(phase==='connecting')text=(tor.message||'Connecting to Tor…')+(tor.fraction?' '+tor.fraction+'%':'')
+   else if(phase==='connected')text=tor.message||'Connected. Web traffic is routed through Tor.'
+   else if(phase==='failed')text=tor.message||'Tor could not connect. Web traffic is blocked.'
+   else if(tor.blocking)text=tor.message||'Kill switch is on. Web traffic is blocked.'
+   else text='Tor is off. Web traffic uses a direct connection.'
+   torStatus.textContent=text
   }
   if(s.pageZoom!=null){
    reset.textContent=s.pageZoom+'%'
