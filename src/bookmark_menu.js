@@ -1,15 +1,228 @@
 // The first level of a Firefox toolbar sits directly in the navigation row.
 // Keep the actual paths intact so Library edits and reimports refer to the same folders.
-let menuAnchor=null,menuTimer,barEntries=[],extraEntries=[],defaultFolder=[],barDrag=null
+let menuAnchor=null,menuTimer,barEntries=[],extraEntries=[],defaultFolder=[],bmDrag=null,springTimer=null,springTarget=null,reopenPaths=[],suppressBmClick=false
 let deviceDialog=null,protocolDialog=null
 const panels=()=>Array.from(document.querySelectorAll('.bookmarkPopup:not(#devicePanel[data-request]):not(#protocolPanel)'))
 const folderEntry=id=>({path:folders[id],title:folders[id].at(-1)})
+const isDescendant=(parent,child)=>parent.length<=child.length&&parent.every((v,i)=>child[i]===v)
+function clearBmDrop(){
+ clearTimeout(springTimer);springTimer=null;springTarget=null
+ for(const el of all('.drop,.dropLeft,.dropRight,.dropTop,.dropBottom,.dropInto'))el.classList.remove('drop','dropLeft','dropRight','dropTop','dropBottom','dropInto')
+}
+function rememberOpenPopups(){
+ reopenPaths=panels().filter(p=>Array.isArray(p.folderPath)).map(p=>p.folderPath)
+}
+function restoreOpenPopups(chain){
+ if(!chain?.length)return
+ const bar=$('#bookmarkBar')
+ const first=chain[0]
+ const btn=[...bar.children].find(b=>!b.hidden&&b._bm?.entry?.path&&equal(b._bm.entry.path,first))
+ if(!btn)return
+ showPopup(btn,btn._bm.entry,0)
+ if(chain.length>1)window._reopenChain=chain.slice(1)
+}
+function makeBmGhost(entry){
+ const g=document.createElement('div')
+ g.className='bmGhost'
+ if(entry.path)g.innerHTML=icon('folder')
+ else g.append(siteIcon(entry.url))
+ const label=document.createElement('span')
+ label.textContent=entry.title||(entry.url?(()=>{try{return new URL(entry.url).hostname}catch{return entry.url}})():'')
+ g.append(label)
+ document.body.append(g)
+ return g
+}
+function finishBmDrag(commit){
+ const d=bmDrag
+ if(!d)return
+ bmDrag=null
+ window.removeEventListener('pointermove',onBmPointerMove,true)
+ window.removeEventListener('pointerup',onBmPointerUp,true)
+ window.removeEventListener('pointercancel',onBmPointerCancel,true)
+ window.removeEventListener('blur',onBmPointerCancel)
+ window.removeEventListener('keydown',onBmKeyDown,true)
+ clearBmDrop()
+ try{d.el?.releasePointerCapture(d.pointerId)}catch{}
+ d.ghost?.remove()
+ d.el?.classList.remove('bmDragging')
+ document.body.classList.remove('bmMoving')
+ if(!d.active)return
+ suppressBmClick=true
+ setTimeout(()=>suppressBmClick=false,120)
+ if(!commit||!d.drop)return
+ const drop=d.drop
+ if(drop.keepOpen)rememberOpenPopups()
+ if(drop.orderPaths){
+  send('order',JSON.stringify(drop.orderPaths))
+  return
+ }
+ if(d.kind==='mark'){
+  send('moveBookmark',JSON.stringify({
+   url:d.url,from:d.folder||[],dest:drop.dest||[],
+   targetUrl:drop.target?.url||null,targetFolder:drop.target?(drop.target.folder||[]):null,after:!!drop.after
+  }))
+ }else if(d.kind==='folder'){
+  if(isDescendant(d.path,drop.dest||[]))return
+  send('moveFolder',JSON.stringify({
+   source:d.path,destParent:drop.dest||[],targetFolder:drop.target?.path||null,after:!!drop.after
+  }))
+ }
+}
+function onBmPointerCancel(){finishBmDrag(false)}
+function onBmKeyDown(e){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();finishBmDrag(false)}}
+function onBmPointerUp(e){
+ if(!bmDrag||e.pointerId!==bmDrag.pointerId)return
+ if(bmDrag.active){e.preventDefault();e.stopImmediatePropagation()}
+ finishBmDrag(true)
+}
+function findBmTarget(x,y){
+ const hits=document.elementsFromPoint(x,y)
+ for(const h of hits){
+  if(h.classList?.contains('bmGhost'))continue
+  const item=h.closest?.('[data-bm-drag]')
+  if(item&&item._bm)return {type:'item',el:item,meta:item._bm}
+  const popup=h.closest?.('.bookmarkPopup')
+  if(popup&&Array.isArray(popup.folderPath))return {type:'popup',el:popup,path:popup.folderPath}
+  if(h.id==='up'&&folder.length)return {type:'up',el:h}
+  if(h.id==='bookmarkBar')return {type:'bar',el:h}
+ }
+ return null
+}
+function onBmPointerMove(e){
+ const d=bmDrag
+ if(!d||e.pointerId!==d.pointerId)return
+ if(!d.active){
+  if(Math.hypot(e.clientX-d.startX,e.clientY-d.startY)<5)return
+  d.active=true
+  try{d.el.setPointerCapture(d.pointerId)}catch{}
+  document.body.classList.add('bmMoving')
+  d.el.classList.add('bmDragging')
+  d.ghost=makeBmGhost(d.entry)
+  if(d.horizontal&&d.entry.path)closeMenu()
+ }
+ e.preventDefault()
+ d.ghost.style.transform='translate('+(e.clientX+12)+'px,'+(e.clientY+12)+'px)'
+ const hit=findBmTarget(e.clientX,e.clientY)
+ d.drop=null
+ let highlightEl=null,highlightCls='',springEl=null,springEntry=null,springDepth=0
+ if(hit?.type==='item'){
+  const {el,meta}=hit
+  const {entry,horizontal,parentFolder,depth}=meta
+  const sameMark=d.kind==='mark'&&!entry.path&&d.url===entry.url&&equal(d.folder,entry.folder||[])
+  const badFolder=d.kind==='folder'&&entry.path&&isDescendant(d.path,entry.path)
+  if(!sameMark&&!badFolder){
+   const r=el.getBoundingClientRect()
+   const frac=horizontal?(e.clientX-r.left)/Math.max(1,r.width):(e.clientY-r.top)/Math.max(1,r.height)
+   const into=!!entry.path&&(d.kind==='mark'||(frac>=0.25&&frac<=0.75))
+   const after=!into&&frac>=0.5
+   const keepOpen=!horizontal&&depth>=0
+   if(into&&entry.path){
+    highlightEl=el;highlightCls='dropInto'
+    d.drop={dest:entry.path,target:null,after:false,keepOpen}
+    if(horizontal||depth>=0){springEl=el;springEntry=entry;springDepth=horizontal?0:depth+1}
+   }else if(entry.path&&d.kind==='folder'){
+    highlightEl=el;highlightCls=horizontal?(after?'dropRight':'dropLeft'):(after?'dropBottom':'dropTop')
+    let orderPaths=null
+    if(horizontal){
+     const paths=barEntries.filter(m=>m.path).map(m=>m.path)
+     const from=paths.findIndex(p=>equal(p,d.path)),to=paths.findIndex(p=>equal(p,entry.path))
+     if(from>=0&&to>=0&&equal(d.path.slice(0,-1),entry.path.slice(0,-1))){
+      const [moved]=paths.splice(from,1)
+      let ins=paths.findIndex(p=>equal(p,entry.path))
+      if(after)ins++
+      paths.splice(ins,0,moved)
+      orderPaths=paths
+     }
+    }
+    d.drop={dest:entry.path.slice(0,-1),target:entry,after,keepOpen,orderPaths}
+   }else if(!entry.path&&d.kind==='mark'){
+    highlightEl=el;highlightCls=horizontal?(after?'dropRight':'dropLeft'):(after?'dropBottom':'dropTop')
+    const dest=entry.folder||[]
+    d.drop={dest,target:entry,after,keepOpen}
+   }else if(!entry.path&&d.kind==='folder'&&!horizontal){
+    const dest=entry.folder||parentFolder||defaultFolder||[]
+    if(!isDescendant(d.path,dest)){
+     highlightEl=el.closest('.bookmarkPopup')||el;highlightCls='dropInto'
+     d.drop={dest,target:null,after:false,keepOpen}
+    }
+   }
+  }
+ }else if(hit?.type==='popup'){
+  if(!(d.kind==='folder'&&isDescendant(d.path,hit.path))){
+   highlightEl=hit.el;highlightCls='dropInto'
+   d.drop={dest:hit.path,target:null,after:false,keepOpen:true}
+  }
+ }else if(hit?.type==='bar'){
+  const dest=defaultFolder||[]
+  if(!(d.kind==='folder'&&isDescendant(d.path,dest))){
+   highlightEl=hit.el;highlightCls='dropInto'
+   d.drop={dest,target:null,after:false,keepOpen:false}
+  }
+ }else if(hit?.type==='up'){
+  const dest=folder.slice(0,-1)
+  if(!(d.kind==='folder'&&isDescendant(d.path,dest))){
+   highlightEl=hit.el;highlightCls='dropInto'
+   d.drop={dest,target:null,after:false,keepOpen:false}
+  }
+ }
+ for(const prev of all('.drop,.dropLeft,.dropRight,.dropTop,.dropBottom,.dropInto')){
+  if(prev!==highlightEl)prev.classList.remove('drop','dropLeft','dropRight','dropTop','dropBottom','dropInto')
+ }
+ if(highlightEl&&highlightCls&&!highlightEl.classList.contains(highlightCls)){
+  highlightEl.classList.remove('drop','dropLeft','dropRight','dropTop','dropBottom','dropInto')
+  highlightEl.classList.add(highlightCls)
+ }
+ if(springEl&&springEntry){
+  if(springTarget!==springEl){
+   clearTimeout(springTimer)
+   springTarget=springEl
+   springTimer=setTimeout(()=>{
+    springTimer=null
+    if(!bmDrag?.active||!springEl.isConnected)return
+    const existing=panels()[springDepth]
+    if(!existing||!equal(existing.folderPath,springEntry.path))showPopup(springEl,springEntry,springDepth)
+   },380)
+  }
+ }else if(springTimer){clearTimeout(springTimer);springTimer=null;springTarget=null}
+}
+function attachBmDrag(el,entry,horizontal,parentFolder,depth=-1){
+ if(entry.more)return
+ el.dataset.bmDrag='1'
+ el._bm={entry,horizontal,parentFolder,depth}
+ el.addEventListener('pointerdown',e=>{
+  if(e.button!==0||bmDrag||(typeof toolbarEditing!=='undefined'&&toolbarEditing))return
+  if(e.target.closest('.x'))return
+  suppressBmClick=false
+  bmDrag={
+   el,entry,kind:entry.path?'folder':'mark',
+   url:entry.url||'',folder:entry.folder||[],path:entry.path||null,
+   horizontal,parentFolder,depth,
+   startX:e.clientX,startY:e.clientY,active:false,ghost:null,drop:null,pointerId:e.pointerId
+  }
+  window.addEventListener('pointermove',onBmPointerMove,true)
+  window.addEventListener('pointerup',onBmPointerUp,true)
+  window.addEventListener('pointercancel',onBmPointerCancel,true)
+  window.addEventListener('blur',onBmPointerCancel)
+  window.addEventListener('keydown',onBmKeyDown,true)
+ })
+}
+document.addEventListener('click',e=>{
+ if(suppressBmClick){suppressBmClick=false;e.preventDefault();e.stopImmediatePropagation()}
+},true)
+function attachSidebarMarkDrag(rowEl,mark){
+ attachBmDrag(rowEl,{url:mark.url,title:mark.title,folder:mark.folder||[]},false,folder,-1)
+}
+function attachSidebarFolderDrag(rowEl,path){
+ attachBmDrag(rowEl,{path,title:path.at(-1)},false,folder,-1)
+}
 function catalog([paths,links,visible,primary]){
+ const reopen=reopenPaths.slice()
  closeMenu()
  folders=paths;defaultFolder=paths[primary]||[]
  if(folder.length&&!paths.some(f=>equal(f,folder)))folder=[]
  barEntries=[...visible.map(folderEntry),...links]
  renderBookmarks()
+ if(reopen.length)restoreOpenPopups(reopen)
  if(state?.panel==='bookmarks')fetchRows()
 }
 const siteIcons=new Map()
@@ -60,22 +273,8 @@ function renderBookmarks(){
  bar.replaceChildren()
  for(const entry of barEntries.slice(0,100)){
   const b=entryButton(entry)
-  if(entry.path){
-   b.draggable=true
-   b.ondragstart=e=>{closeMenu();barDrag=entry.path;e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain','Naut folder')}
-   b.ondragover=e=>{if(barDrag){e.preventDefault();b.classList.add('drop')}}
-   b.ondragleave=()=>b.classList.remove('drop')
-   b.ondragend=()=>{barDrag=null;bar.querySelectorAll('.drop').forEach(el=>el.classList.remove('drop'))}
-   b.ondrop=e=>{
-    if(!barDrag)return
-    e.preventDefault()
-    const paths=barEntries.filter(m=>m.path).map(m=>m.path)
-    const from=paths.indexOf(barDrag),to=paths.indexOf(entry.path)
-    if(from>=0&&to>=0){paths.splice(from,1);paths.splice(to,0,barDrag);send('order',JSON.stringify(paths))}
-    b.ondragend()
-   }
-   connectMenu(b,entry)
-  }
+  attachBmDrag(b,entry,true,defaultFolder,0)
+  if(entry.path)connectMenu(b,entry)
   bar.append(b)
  }
  const more={title:'More bookmarks',more:true}
@@ -130,6 +329,7 @@ function trimMenus(depth){
  for(const el of panels().slice(depth)){if(!el.classList.contains('markMenu'))el.anchor?.setAttribute('aria-expanded','false');el.dispose?.();el.remove()}
 }
 function closeMenu(){
+ reopenPaths=[];window._reopenChain=[]
  if(menuAnchor){
   trimMenus(0);menuAnchor=null
   if(!deviceDialog&&!protocolDialog)send('popupBounds','[]')
@@ -150,11 +350,12 @@ function showPopup(anchor,entry,depth,focus=false){
    row.insertAdjacentHTML('beforeend',icon('chevron'))
    row.onclick=()=>showPopup(row,child,depth+1,true)
   }
+  attachBmDrag(row,child,false,entry.path||defaultFolder,depth)
   row.onmouseenter=()=>{
-   if($('.markMenu'))return
+   if($('.markMenu')||bmDrag)return
    clearTimeout(menuTimer)
    menuTimer=setTimeout(()=>{
-    if(!row.isConnected)return
+    if(!row.isConnected||bmDrag)return
     if(child.path)showPopup(row,child,depth+1)
     else{trimMenus(depth+1);updateHoles()}
    },160)
@@ -216,8 +417,14 @@ function showPopup(anchor,entry,depth,focus=false){
  el.finish=(marks,children)=>{
   children.forEach(id=>add(folderEntry(id)))
   marks.forEach(add)
-  if(!el.firstChild){const empty=document.createElement('div');empty.className='emptyMenu';empty.textContent='(Empty)';el.append(empty)}
+  if(!el.firstChild){const empty=document.createElement('div');empty.className='emptyMenu';empty.textContent='(Empty — drop bookmarks here)';el.append(empty)}
   place()
+  if(window._reopenChain?.length){
+   const nextPath=window._reopenChain.shift()
+   const match=[...el.children].find(r=>r._bm?.entry?.path&&equal(r._bm.entry.path,nextPath))
+   if(match)showPopup(match,match._bm.entry,depth+1)
+   else window._reopenChain=[]
+  }
  }
  el.oncontextmenu=e=>{e.preventDefault();markMenu(anchor,entry,e)}
  el.folderPath=path

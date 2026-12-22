@@ -96,6 +96,73 @@ impl Library {
         }
         Ok(())
     }
+    pub fn move_mark(
+        &mut self,
+        url: &str,
+        from_folder: &Folder,
+        dest_folder: Folder,
+        target: Option<(&str, &Folder)>,
+        after: bool,
+    ) -> Result<()> {
+        if !self.valid_parent(&dest_folder) {
+            return Err("Select an existing destination folder.".into());
+        }
+        let src_idx = self
+            .marks
+            .iter()
+            .position(|m| m.url == url && &m.folder == from_folder)
+            .ok_or("Bookmark no longer exists.")?;
+        if let Some((t_url, t_folder)) = target
+            && t_url == url
+            && t_folder == from_folder
+            && from_folder == &dest_folder
+        {
+            return Ok(());
+        }
+        if from_folder != &dest_folder
+            && self
+                .marks
+                .iter()
+                .enumerate()
+                .any(|(i, m)| i != src_idx && m.url == url && m.folder == dest_folder)
+        {
+            return Err("That address is already in this folder.".into());
+        }
+        let mut mark = self.marks.remove(src_idx);
+        mark.folder = dest_folder.clone();
+        let insert_at = if let Some((t_url, t_folder)) = target
+            && let Some(t_idx) = self
+                .marks
+                .iter()
+                .position(|m| m.url == t_url && &m.folder == t_folder)
+        {
+            t_idx + usize::from(after)
+        } else if let Some(last) = self
+            .marks
+            .iter()
+            .rposition(|m| m.folder == dest_folder)
+        {
+            last + 1
+        } else {
+            self.marks.len()
+        };
+        self.marks.insert(insert_at.min(self.marks.len()), mark);
+        Ok(())
+    }
+    pub fn move_folder(&mut self, source: Folder, dest_parent: Folder) -> Result<Folder> {
+        let name = source
+            .last()
+            .cloned()
+            .ok_or("Cannot move the root folder.")?;
+        let current_parent = &source[..source.len() - 1];
+        if current_parent == dest_parent.as_slice() {
+            return Ok(source);
+        }
+        self.folder_change(Some(source), dest_parent.clone(), &name)?;
+        let mut next = dest_parent;
+        next.push(name);
+        Ok(next)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -122,5 +189,60 @@ mod tests {
         assert!(l.remove_empty(path.clone()).is_err());
         l.folder_change(Some(path), vec![], "Songs").unwrap();
         assert_eq!(l.marks[0].folder, ["Songs", "Live"]);
+    }
+    #[test]
+    fn drag_reorder_and_move_marks_into_folders() {
+        let mut l = Library::default();
+        l.folder_change(None, vec![], "Work").unwrap();
+        l.folder_change(None, vec!["Work".into()], "Sub").unwrap();
+        for (title, url) in [
+            ("One", "https://one.example/"),
+            ("Two", "https://two.example/"),
+            ("Three", "https://three.example/"),
+        ] {
+            l.edit_mark(
+                None,
+                Bookmark {
+                    title: title.into(),
+                    url: url.into(),
+                    folder: vec![],
+                },
+            )
+            .unwrap();
+        }
+        // Reorder Three before One on root toolbar
+        l.move_mark(
+            "https://three.example/",
+            &vec![],
+            vec![],
+            Some(("https://one.example/", &vec![])),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            l.marks.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
+            ["Three", "One", "Two"]
+        );
+        // Move One into Work folder, then move Two into Work before One
+        l.move_mark("https://one.example/", &vec![], vec!["Work".into()], None, false)
+            .unwrap();
+        l.move_mark(
+            "https://two.example/",
+            &vec![],
+            vec!["Work".into()],
+            Some(("https://one.example/", &vec!["Work".into()])),
+            false,
+        )
+        .unwrap();
+        let in_work: Vec<&str> = l
+            .marks
+            .iter()
+            .filter(|m| m.folder == ["Work"])
+            .map(|m| m.title.as_str())
+            .collect();
+        assert_eq!(in_work, ["Two", "One"]);
+        // Move folder Sub to root
+        let moved = l.move_folder(vec!["Work".into(), "Sub".into()], vec![]).unwrap();
+        assert_eq!(moved, ["Sub"]);
     }
 }

@@ -25,6 +25,7 @@ mod scene;
 mod settings;
 mod tor;
 mod tray;
+mod updater;
 use import::Library;
 mod icons;
 mod instance;
@@ -116,6 +117,8 @@ enum Msg {
     Title(u64, String),
     Loading(u64, bool),
     TorChanged,
+    UpdateState(updater::Info),
+    UpdateReady(PathBuf),
 }
 fn send(p: &Proxy, action: &str, arg: &str) {
     let _ = p.send_event(Msg::Command(action.into(), arg.into()));
@@ -317,7 +320,6 @@ struct Browser {
     shortcut_origins: std::collections::HashSet<String>,
     deferred_icons: std::collections::HashSet<String>,
     icon_worker: icons::Worker,
-    pending_icons: Option<PathBuf>,
     active: usize,
     counter: u64,
     panel: String,
@@ -340,6 +342,7 @@ struct Browser {
     prefs: Settings,
     policy: privacy::Policy,
     tor: tor::Service,
+    update: updater::Info,
     tor_scripts: std::collections::HashMap<u64, String>,
     tor_user_agent: Option<String>,
     devices: devices::Queue,
@@ -360,11 +363,12 @@ struct Browser {
     library: Library,
     bookmarks: bookmarks::Index,
     recent: history::Recent,
-    pending: Library,
+    pending: import::PendingImport,
     import_status: String,
     detected: Vec<detection::Source>,
     scan_id: u64,
     login_exports: Vec<detection::LoginExport>,
+    login_count: usize,
     revision: u64,
     path: PathBuf,
     proxy: Proxy,
@@ -376,6 +380,7 @@ struct Browser {
     window: std::rc::Rc<Window>,
     tray: Option<tray::Tray>,
     park_at: Option<Instant>,
+    restore_wake_at: Option<Instant>,
     launch_url: Option<String>,
     ui_ready: bool,
     pending_external_urls: Vec<String>,
@@ -1367,6 +1372,21 @@ impl Browser {
                 || self.prefs.auto_clear_history_days > 0)
                 .then(|| now + Duration::from_secs(900));
         }
+        if self.restore_wake_at.is_some_and(|at| at <= now) {
+            self.restore_wake_at = None;
+            if self.tray.is_none() {
+                wake(&self.ui);
+                let _ = self.ui.set_visible(true);
+                if let Some(p) = self.page() {
+                    if is_suspended(p) {
+                        wake(p);
+                    }
+                    let _ = p.set_visible(true);
+                }
+                self.layout();
+                self.render();
+            }
+        }
         let hidden = self.tray.is_some();
         if hidden {
             self.prepare_at = None;
@@ -1550,6 +1570,7 @@ impl Browser {
             .chain(self.prepare_at)
             .chain(self.listening.deadline())
             .chain(self.park_at)
+            .chain(self.restore_wake_at)
             .chain(self.prune_at)
             .chain(self.startup_cleanup)
             .chain(self.resident_trim_at)
@@ -2000,6 +2021,111 @@ impl Browser {
             _ => &self.library.marks,
         }
     }
+    fn commit_pending_import(&mut self, selection: [bool; 5]) -> Result<()> {
+        let logins_target = self.path.with_file_name(logins::NAME);
+        self.pending.dedup(&self.library, &logins_target);
+        let mut parts = Vec::new();
+        let mut lib = self.library.clone();
+        let before_counts = lib.counts();
+        if selection[0] && !self.pending.library.marks.is_empty() {
+            let mut merged_icons = icons::Icons::new();
+            for dir in &self.pending.icon_sources {
+                merged_icons.extend(icons::from_profile(dir, &self.pending.library.marks));
+            }
+            if !merged_icons.is_empty() {
+                self.ui.evaluate_script(&format!(
+                    "setIcons({})",
+                    serde_json::to_string(&merged_icons)?
+                ))?;
+                self.icons.extend(merged_icons);
+            }
+        }
+        lib.merge(&self.pending.library, [selection[0], selection[1], selection[2]]);
+        let after_counts = lib.counts();
+        let added_marks = after_counts[0] - before_counts[0];
+        let added_hist = after_counts[1] - before_counts[1];
+        let added_tabs = after_counts[2] - before_counts[2];
+        if added_marks > 0 || added_hist > 0 || added_tabs > 0 {
+            self.store_library(lib)?;
+        }
+        if added_marks > 0 {
+            parts.push(format!("{added_marks} bookmarks"));
+        }
+        if added_hist > 0 {
+            parts.push(format!("{added_hist} history"));
+        }
+        if added_tabs > 0 {
+            parts.push(format!("{added_tabs} saved tabs"));
+        }
+        let mut imported_cookies = 0usize;
+        let mut persisted_for_restart = false;
+        if selection[3] && !self.pending.cookies.is_empty() {
+            match import::inject_cookies(self.blocker.anchor(), &self.pending.cookies) {
+                Ok((ok, _)) if ok > 0 => {
+                    imported_cookies = ok;
+                    parts.push(format!("{ok} cookies"));
+                    if !self.saved_profile && !self.incognito {
+                        if import::save_pending_cookies(
+                            &self.path.with_file_name(import::PENDING_COOKIES),
+                            &self.pending.cookies,
+                        )
+                        .is_ok()
+                        {
+                            persisted_for_restart = true;
+                        }
+                        if !self.prefs.remember_sites {
+                            self.prefs.remember_sites = true;
+                            let _ = self.save_settings();
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.warning = format!("Could not import cookies. {e}");
+                }
+            }
+        }
+        if selection[4] && !self.pending.logins.is_empty() {
+            match logins::merge_entries(&self.pending.logins, &logins_target) {
+                Ok((added, _)) => {
+                    if added > 0 {
+                        parts.push(format!("{added} logins"));
+                    }
+                    let (count, sites) = logins::summary(&logins_target);
+                    self.login_count = count;
+                    self.ui
+                        .evaluate_script(&format!("setLoginSites({})", json!(sites)))?;
+                }
+                Err(e) => {
+                    self.warning = format!("Could not save logins. {e}");
+                }
+            }
+        }
+        let from = if self.pending.sources.is_empty() {
+            String::new()
+        } else {
+            format!(" from {}", self.pending.sources.join(" + "))
+        };
+        let app_bound_note = if self.pending.app_bound_cookies > 0 {
+            " (Chrome/Edge/Brave cookies are locked by Windows App-Bound Encryption — use Paste cookies or cookies.txt for those.)"
+        } else {
+            ""
+        };
+        self.pending.clear();
+        self.import_status = if parts.is_empty() {
+            format!("Nothing new was imported{from}.{app_bound_note}")
+        } else {
+            let mut msg = format!("Imported {}{from}.", parts.join(", "));
+            if imported_cookies > 0 && persisted_for_restart {
+                msg.push_str(" Active now and saved for future launches (\"Keep me signed in\" turned on).");
+            } else if imported_cookies > 0 && !self.saved_profile && !self.incognito {
+                msg.push_str(" Turn on \"Keep me signed in\" and reopen Naut to keep imported sessions permanently.");
+            }
+            msg.push_str(app_bound_note);
+            msg
+        };
+        Ok(())
+    }
     fn save_settings(&self) -> Result<()> {
         let target = self.path.with_file_name("settings.json");
         let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
@@ -2073,11 +2199,14 @@ impl Browser {
                 if id == self.scan_id {
                     self.detected = profiles;
                     self.login_exports = exports;
+                    let (count, sites) = logins::summary(&self.path.with_file_name(logins::NAME));
+                    self.login_count = count;
                     self.ui.evaluate_script(&format!(
-                        "showProfiles({},{},{})",
+                        "showProfiles({},{},{},{})",
                         json!(self.detected),
                         json!(self.login_exports),
-                        id
+                        id,
+                        json!(sites)
                     ))?;
                 }
             }
@@ -2168,6 +2297,20 @@ impl Browser {
             Msg::InspectorNetwork(token) => self.flush_inspector(token),
             Msg::DownloadBlocked => {
                 self.warning = "Download blocked. This file type could run software or scripts.".into();
+            }
+            Msg::UpdateState(info) => {
+                let was_dismissed = self.update.dismissed && self.update.version == info.version;
+                self.update = info;
+                if was_dismissed && self.update.phase == "available" {
+                    self.update.dismissed = true;
+                }
+            }
+            Msg::UpdateReady(exe) => {
+                if !self.incognito && (self.prefs.recover_tabs || self.prefs.startup_restore) {
+                    let _ = self.recovery.save(&self.tabs, self.active, true);
+                }
+                updater::relaunch(&exe)?;
+                return Ok(true);
             }
             Msg::DownloadUpdated => {
                 self.downloads.release_finished();
@@ -2481,6 +2624,8 @@ impl Browser {
                             | "suggest"
                             | "catalog"
                             | "rows"
+                            | "moveBookmark"
+                            | "moveFolder"
                             | "masterVolume"
                             | "mute"
                             | "downloads"
@@ -2720,23 +2865,36 @@ impl Browser {
                             Some(selected.to_owned())
                         };
                         if let Some(path) = path {
-                            let status=logins::import(&path,&self.path.with_file_name(logins::NAME))
+                            let target = self.path.with_file_name(logins::NAME);
+                            let status = logins::import(&path, &target)
                                 .unwrap_or_else(|_|"Could not import. Choose a valid password CSV under 8 MB. Existing logins were kept.".into());
-                            self.ui
-                                .evaluate_script(&format!("loginStatus({})", json!(status)))?;
+                            let (count, sites) = logins::summary(&target);
+                            self.login_count = count;
+                            self.ui.evaluate_script(&format!(
+                                "setLoginSites({});loginStatus({})",
+                                json!(sites),
+                                json!(status)
+                            ))?;
                         }
                     }
                     "showLogin" if self.tabs[current].is_settings() => {
-                        let url = self
-                            .settings_source()
-                            .and_then(|t| {
-                                let live = t.page.as_ref()?.url().ok()?;
-                                (live == t.url).then_some(live)
-                            })
-                            .unwrap_or_default();
-                        match logins::show(&self.path.with_file_name(logins::NAME),&url,arg.parse()?){
-                            Ok(script)=>self.ui.evaluate_script(&script)?,
-                            Err(_)=>self.ui.evaluate_script("loginStatus('No accessible login for this exact site. Open the saved sign-in address first.')")?
+                        let (url, index) = if let Ok((site, idx)) =
+                            serde_json::from_str::<(String, usize)>(&arg)
+                        {
+                            (site, idx)
+                        } else {
+                            let url = self
+                                .settings_source()
+                                .and_then(|t| {
+                                    let live = t.page.as_ref()?.url().ok()?;
+                                    (live == t.url).then_some(live)
+                                })
+                                .unwrap_or_default();
+                            (url, arg.parse()?)
+                        };
+                        match logins::show(&self.path.with_file_name(logins::NAME), &url, index) {
+                            Ok(script) => self.ui.evaluate_script(&script)?,
+                            Err(_) => self.ui.evaluate_script("loginStatus('No accessible login for this exact site. Choose a saved site or open the sign-in address first.')")?,
                         }
                     }
                     "clearLogins" if self.tabs[current].is_settings() => {
@@ -2744,8 +2902,10 @@ impl Browser {
                         if target.try_exists()? {
                             fs::remove_file(target)?;
                         }
-                        self.ui
-                            .evaluate_script("loginStatus('Imported logins removed from Naut.')")?;
+                        self.login_count = 0;
+                        self.ui.evaluate_script(
+                            "setLoginSites([]);loginStatus('Imported logins removed from Naut.')",
+                        )?;
                     }
                     "detectProfiles" if self.tabs[current].is_settings() => {
                         let folder = if arg == "custom" {
@@ -2775,66 +2935,165 @@ impl Browser {
                         });
                     }
                     "pick" if self.tabs[current].is_settings() => {
-                        let dialog = rfd::FileDialog::new().set_parent(&self.window);
-                        let picked = if let Some(index) = arg.strip_prefix("detected:") {
-                            let profile = self
-                                .detected
-                                .get(index.parse::<usize>()?)
-                                .ok_or("Please refresh detected profiles.")?;
-                            Some(profile.path.clone())
-                        } else if arg == "folder" {
-                            dialog
-                                .set_title("Choose a browser profile folder")
-                                .pick_folder()
-                        } else {
-                            dialog
-                                .set_title("Choose a bookmarks, history or tabs export")
-                                .pick_file()
-                        };
-                        if let Some(path) = picked {
-                            self.pending = Library::default();
-                            self.pending_icons =
-                                Some(path.join("favicons.sqlite")).filter(|f| f.is_file());
-                            let label = self
-                                .detected
-                                .iter()
-                                .find(|p| p.path == path)
-                                .map(|p| format!("{} - {} / ", p.browser, p.name))
-                                .unwrap_or_default();
-                            match import::preview(&path, &self.library) {
-                                Ok((items, message)) => {
-                                    self.pending = items;
-                                    self.import_status = label + &message
+                        let logins_target = self.path.with_file_name(logins::NAME);
+                        if let Some(password) = arg.strip_prefix("unlock:") {
+                            let existing_sources = self.pending.source_paths.clone();
+                            self.pending.clear();
+                            for (label, path) in existing_sources {
+                                if let Err(e) = self.pending.stage(
+                                    Some(&label),
+                                    &path,
+                                    &self.library,
+                                    &logins_target,
+                                    password,
+                                ) {
+                                    self.pending.notes.push(format!("{label}: {e}"));
                                 }
-                                Err(e) => self.import_status = format!("Import failed. {e}"),
+                            }
+                            if !self.pending.needs_password && !self.pending.is_empty() {
+                                self.commit_pending_import([true, true, true, true, true])?;
+                            } else {
+                                self.import_status = self.pending.status_message();
+                            }
+                        } else {
+                            let stack = arg.starts_with("add_");
+                            let mode = arg.strip_prefix("add_").unwrap_or(&arg);
+                            let dialog = rfd::FileDialog::new().set_parent(&self.window);
+                            let mut batch: Vec<(Option<String>, PathBuf)> = Vec::new();
+                            if let Some(rest) = mode.strip_prefix("detected:") {
+                                let indices: Vec<usize> = if rest.starts_with('[') {
+                                    serde_json::from_str(rest)?
+                                } else {
+                                    vec![rest.parse::<usize>()?]
+                                };
+                                for idx in indices {
+                                    let profile = self
+                                        .detected
+                                        .get(idx)
+                                        .ok_or("Please refresh detected profiles.")?;
+                                    batch.push((
+                                        Some(format!("{} · {}", profile.browser, profile.name)),
+                                        profile.path.clone(),
+                                    ));
+                                }
+                            } else if mode == "folder" {
+                                if let Some(path) = dialog
+                                    .set_title("Choose a browser profile folder")
+                                    .pick_folder()
+                                {
+                                    let label = self
+                                        .detected
+                                        .iter()
+                                        .find(|p| p.path == path)
+                                        .map(|p| format!("{} · {}", p.browser, p.name));
+                                    batch.push((label, path));
+                                }
+                            } else if let Some(path) = dialog
+                                .set_title("Choose a bookmarks, history, tabs, cookies or passwords export")
+                                .add_filter(
+                                    "Browser exports",
+                                    &["html", "htm", "json", "jsonlz4", "csv", "txt", "sqlite"],
+                                )
+                                .add_filter("All files", &["*"])
+                                .pick_file()
+                            {
+                                batch.push((None, path));
+                            }
+                            if !batch.is_empty() {
+                                if !stack {
+                                    self.pending.clear();
+                                }
+                                let mut last_err = None;
+                                for (label, path) in batch {
+                                    if let Err(e) = self.pending.stage(
+                                        label.as_deref(),
+                                        &path,
+                                        &self.library,
+                                        &logins_target,
+                                        "",
+                                    ) {
+                                        last_err = Some(e.to_string());
+                                    }
+                                }
+                                self.import_status = if let Some(err) = last_err
+                                    && self.pending.is_empty()
+                                {
+                                    format!("Import failed. {err}")
+                                } else {
+                                    self.pending.status_message()
+                                };
                             }
                         }
                     }
+                    "quickImport" if self.tabs[current].is_settings() => {
+                        #[derive(Deserialize)]
+                        struct QuickReq {
+                            indices: Vec<usize>,
+                            selection: [bool; 5],
+                        }
+                        let req: QuickReq = serde_json::from_str(&arg)?;
+                        if req.indices.is_empty() || !req.selection.iter().any(|&b| b) {
+                            return Ok(false);
+                        }
+                        let logins_target = self.path.with_file_name(logins::NAME);
+                        self.pending.clear();
+                        let mut last_err = None;
+                        for idx in req.indices {
+                            let profile = self
+                                .detected
+                                .get(idx)
+                                .ok_or("Please refresh the browser list.")?;
+                            let label = format!("{} · {}", profile.browser, profile.name);
+                            let path = profile.path.clone();
+                            if let Err(e) = self.pending.stage(
+                                Some(&label),
+                                &path,
+                                &self.library,
+                                &logins_target,
+                                "",
+                            ) {
+                                last_err = Some(e.to_string());
+                            }
+                        }
+                        if self.pending.needs_password && req.selection[4] {
+                            self.import_status = self.pending.status_message();
+                        } else if self.pending.is_empty() {
+                            self.import_status = if let Some(err) = last_err {
+                                format!("Import failed. {err}")
+                            } else {
+                                self.pending.status_message()
+                            };
+                        } else {
+                            self.commit_pending_import(req.selection)?;
+                        }
+                    }
+                    "pasteCookies" if self.tabs[current].is_settings() => {
+                        if arg.len() > 16 * 1024 * 1024 {
+                            return Err("Pasted cookie data exceeds 16 MB.".into());
+                        }
+                        let logins_target = self.path.with_file_name(logins::NAME);
+                        self.pending.clear();
+                        match self
+                            .pending
+                            .stage_cookie_text(&arg, &self.library, &logins_target)
+                        {
+                            Ok(_) => self.commit_pending_import([false, false, false, true, false])?,
+                            Err(e) => self.import_status = format!("Import failed. {e}"),
+                        }
+                    }
                     "cancel_import" => {
-                        self.pending = Library::default();
+                        self.pending.clear();
                         self.import_status.clear();
                     }
                     "import" => {
-                        let selection: [bool; 3] = serde_json::from_str(&arg)?;
-                        self.pending.unique(&self.library);
-                        let mut lib = self.library.clone();
-                        let before = lib.counts().iter().sum::<usize>();
-                        if selection[0]
-                            && let Some(path) = self.pending_icons.take()
-                            && let Ok(found) = icons::firefox(&path, &self.pending.marks)
-                        {
-                            self.ui.evaluate_script(&format!(
-                                "setIcons({})",
-                                serde_json::to_string(&found)?
-                            ))?;
-                            self.icons.extend(found);
-                        }
-                        lib.merge(&self.pending, selection);
-                        let added = lib.counts().iter().sum::<usize>() - before;
-                        self.store_library(lib)?;
-                        self.pending = Library::default();
-                        self.import_status =
-                            format!("Imported {added} links. Open the library to view them.");
+                        let selection: [bool; 5] =
+                            if let Ok(sel5) = serde_json::from_str::<[bool; 5]>(&arg) {
+                                sel5
+                            } else {
+                                let sel3: [bool; 3] = serde_json::from_str(&arg)?;
+                                [sel3[0], sel3[1], sel3[2], false, false]
+                            };
+                        self.commit_pending_import(selection)?;
                     }
                     "library" => {
                         self.panel = "bookmarks".into();
@@ -3630,7 +3889,27 @@ impl Browser {
                             self.prepare_for_input();
                         }
                         if !self.incognito && !self.tabs[current].private {
-                            let rows = self.recent.suggestions(&q, &self.library.marks);
+                            let open_tabs: Vec<(&str, &str)> = self
+                                .tabs
+                                .iter()
+                                .filter(|t| !t.private && privacy::is_web(&t.url))
+                                .map(|t| (t.title.as_str(), t.url.as_str()))
+                                .collect();
+                            let quick: Vec<(&str, &str)> = self
+                                .prefs
+                                .quick_links
+                                .iter()
+                                .flatten()
+                                .map(|l| (l.name.as_str(), l.url.as_str()))
+                                .collect();
+                            let rows = self.recent.suggestions_full(
+                                &q,
+                                &self.library.marks,
+                                &self.library.history,
+                                &self.library.tabs,
+                                &open_tabs,
+                                &quick,
+                            );
                             self.ui.evaluate_script(&format!(
                                 "suggestions({seq},{},{})",
                                 json!(id),
@@ -3641,19 +3920,115 @@ impl Browser {
                     }
                     "folderLinks" => {
                         let (depth, folder): (usize, Folder) = serde_json::from_str(&arg)?;
-                        let (links, children) = self.bookmarks.menu(&self.library, &folder);
+                        let order: Vec<Folder> =
+                            fs::read(self.path.with_file_name("toolbar-order.json"))
+                                .ok()
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                                .unwrap_or_default();
+                        let (links, children) =
+                            self.bookmarks.menu_ordered(&self.library, &folder, &order);
                         let response = serde_json::to_string(&(depth, folder, links, children))?;
                         self.ui
                             .evaluate_script(&format!("folderLinks({response})"))?;
                         return Ok(false);
                     }
+                    "moveBookmark" => {
+                        #[derive(Deserialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct MoveMark {
+                            url: String,
+                            from: Folder,
+                            dest: Folder,
+                            target_url: Option<String>,
+                            target_folder: Option<Folder>,
+                            #[serde(default)]
+                            after: bool,
+                        }
+                        let req: MoveMark = serde_json::from_str(&arg)?;
+                        let mut lib = self.library.clone();
+                        let target = req
+                            .target_url
+                            .as_deref()
+                            .zip(req.target_folder.as_ref());
+                        lib.move_mark(&req.url, &req.from, req.dest, target, req.after)?;
+                        self.store_library(lib)?;
+                    }
+                    "moveFolder" => {
+                        #[derive(Deserialize)]
+                        #[serde(rename_all = "camelCase")]
+                        struct MoveFolder {
+                            source: Folder,
+                            dest_parent: Folder,
+                            target_folder: Option<Folder>,
+                            #[serde(default)]
+                            after: bool,
+                        }
+                        let req: MoveFolder = serde_json::from_str(&arg)?;
+                        let mut lib = self.library.clone();
+                        let old_source = req.source.clone();
+                        let moved = lib.move_folder(req.source, req.dest_parent.clone())?;
+                        let order_path = self.path.with_file_name("toolbar-order.json");
+                        let mut order: Vec<Folder> = fs::read(&order_path)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice(&b).ok())
+                            .unwrap_or_default();
+                        if old_source != moved {
+                            for p in &mut order {
+                                if p.starts_with(&old_source) {
+                                    p.splice(..old_source.len(), moved.iter().cloned());
+                                }
+                            }
+                        }
+                        lib.rebuild_paths();
+                        // Ensure all sibling folders under dest_parent exist in order in their current relative sequence.
+                        let siblings: Vec<Folder> = lib
+                            .folders
+                            .iter()
+                            .filter(|f| {
+                                f.len() == req.dest_parent.len() + 1
+                                    && f[..req.dest_parent.len()] == req.dest_parent[..]
+                            })
+                            .cloned()
+                            .collect();
+                        let mut sib_order: Vec<Folder> = order
+                            .iter()
+                            .filter(|f| siblings.contains(f))
+                            .cloned()
+                            .collect();
+                        for s in siblings {
+                            if !sib_order.contains(&s) {
+                                sib_order.push(s);
+                            }
+                        }
+                        sib_order.retain(|f| f != &moved);
+                        if let Some(ref target) = req.target_folder
+                            && let Some(pos) = sib_order.iter().position(|f| f == target)
+                        {
+                            sib_order.insert(pos + usize::from(req.after), moved.clone());
+                        } else {
+                            sib_order.push(moved.clone());
+                        }
+                        order.retain(|f| {
+                            !(f.len() == req.dest_parent.len() + 1
+                                && f[..req.dest_parent.len()] == req.dest_parent[..])
+                        });
+                        order.extend(sib_order);
+                        order.retain(|p| lib.folders.contains(p));
+                        let _ = fs::write(&order_path, serde_json::to_vec(&order)?);
+                        self.store_library(lib)?;
+                    }
                     "order" => {
                         let order: Vec<Folder> = serde_json::from_str(&arg)?;
                         if order.iter().all(|path| self.library.folders.contains(path)) {
-                            fs::write(
-                                self.path.with_file_name("toolbar-order.json"),
-                                serde_json::to_vec(&order)?,
-                            )?;
+                            let order_path = self.path.with_file_name("toolbar-order.json");
+                            let mut existing: Vec<Folder> = fs::read(&order_path)
+                                .ok()
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                                .unwrap_or_default();
+                            existing.retain(|p| !order.contains(p) && self.library.folders.contains(p));
+                            let mut combined = order;
+                            combined.extend(existing);
+                            fs::write(order_path, serde_json::to_vec(&combined)?)?;
                             self.revision += 1;
                         }
                     }
@@ -3694,6 +4069,82 @@ impl Browser {
                         lib.edit_mark(index, m)?;
                         self.store_library(lib)?;
                         self.ui.evaluate_script("editorDone()")?;
+                    }
+                    "clear" => {
+                        self.warning.clear();
+                    }
+                    "checkUpdate" if !self.incognito => {
+                        if self.prefs.tor || self.prefs.tor_kill_switch {
+                            self.update = updater::Info {
+                                current: updater::CURRENT_VERSION.into(),
+                                phase: "error".into(),
+                                message: "Turn off Tor network to check GitHub for updates.".into(),
+                                ..Default::default()
+                            };
+                        } else if self.update.phase != "checking"
+                            && self.update.phase != "downloading"
+                        {
+                            self.update = updater::Info {
+                                current: updater::CURRENT_VERSION.into(),
+                                phase: "checking".into(),
+                                message: "Checking GitHub Releases…".into(),
+                                ..Default::default()
+                            };
+                            let proxy = self.proxy.clone();
+                            std::thread::spawn(move || {
+                                let next = match updater::check_latest() {
+                                    Ok(Some(info)) => info,
+                                    Ok(None) => updater::Info {
+                                        current: updater::CURRENT_VERSION.into(),
+                                        phase: "upToDate".into(),
+                                        message: format!(
+                                            "Naut v{} is up to date.",
+                                            updater::CURRENT_VERSION
+                                        ),
+                                        ..Default::default()
+                                    },
+                                    Err(e) => updater::Info {
+                                        current: updater::CURRENT_VERSION.into(),
+                                        phase: "error".into(),
+                                        message: format!("{e}"),
+                                        ..Default::default()
+                                    },
+                                };
+                                let _ = proxy.send_event(Msg::UpdateState(next));
+                            });
+                        }
+                    }
+                    "installUpdate" if !self.incognito => {
+                        if self.update.phase == "available" && !self.update.asset_url.is_empty() {
+                            self.update.phase = "downloading".into();
+                            self.update.progress = 0;
+                            self.update.dismissed = false;
+                            let info = self.update.clone();
+                            let proxy = self.proxy.clone();
+                            std::thread::spawn(move || {
+                                let p_cb = proxy.clone();
+                                let base = info.clone();
+                                match updater::download_and_replace(&info, move |pct| {
+                                    let mut prog = base.clone();
+                                    prog.phase = "downloading".into();
+                                    prog.progress = pct;
+                                    let _ = p_cb.send_event(Msg::UpdateState(prog));
+                                }) {
+                                    Ok(exe) => {
+                                        let _ = proxy.send_event(Msg::UpdateReady(exe));
+                                    }
+                                    Err(e) => {
+                                        let mut err = info;
+                                        err.phase = "error".into();
+                                        err.message = format!("{e}");
+                                        let _ = proxy.send_event(Msg::UpdateState(err));
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    "dismissUpdate" => {
+                        self.update.dismissed = true;
                     }
                     "togglebar" => {
                         let mut prefs = self.prefs.clone();
@@ -3951,21 +4402,31 @@ fn browser_arguments(prefs: &Settings) -> String {
     browser_args
 }
 fn run() -> Result<()> {
+    updater::handle_startup_args();
     default_browser::set_app_id();
     let first = std::env::args_os().nth(1);
     if first.as_deref() == Some(std::ffi::OsStr::new("--register-browser")) {
         return default_browser::register();
     }
     let launch_url = instance::parse_launch_url(std::env::args_os().skip(1));
-    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?);
-    let legacy = data.join("Vesper");
-    let data = if legacy.join("settings.json").exists()
-        || legacy.join("library.json").exists()
-        || legacy.join("SavedProfile").is_dir()
-    {
-        legacy
+    let custom_data = std::env::args_os().find_map(|s| {
+        let text = s.to_str()?;
+        let rest = text.strip_prefix("--data-dir=")?.trim();
+        (!rest.is_empty()).then(|| PathBuf::from(rest))
+    });
+    let data = if let Some(dir) = custom_data.clone() {
+        dir
     } else {
-        data.join("Naut")
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?);
+        let legacy = base.join("Vesper");
+        if legacy.join("settings.json").exists()
+            || legacy.join("library.json").exists()
+            || legacy.join("SavedProfile").is_dir()
+        {
+            legacy
+        } else {
+            base.join("Naut")
+        }
     };
     let incognito = std::env::args_os().any(|a| a == "--incognito");
     let new_window = std::env::args_os().any(|a| a == "--new-window");
@@ -4177,6 +4638,12 @@ fn run() -> Result<()> {
         init_error = format!("IDM integration unavailable. {e}");
         prefs.idm = false;
     }
+    if !incognito && prefs.remember_sites {
+        let queued = import::take_pending_cookies(&data.join(import::PENDING_COOKIES));
+        if !queued.is_empty() {
+            let _ = import::inject_cookies(blocker.anchor(), &queued);
+        }
+    }
     // The extension profile host is permanently hidden and displays no page.
     let _ = blocker
         .anchor()
@@ -4234,7 +4701,6 @@ fn run() -> Result<()> {
         icon_worker: icons::worker(proxy.clone()),
         icons: icons::load(&data.join(icons::FILE)),
         deferred_icons: Default::default(),
-        pending_icons: None,
         active: 0,
         counter: 1,
         panel: String::new(),
@@ -4267,6 +4733,7 @@ fn run() -> Result<()> {
         inspector_height: 320,
         policy,
         tor,
+        update: updater::Info::idle(),
         tor_scripts: Default::default(),
         tor_user_agent: None,
         devices: Default::default(),
@@ -4277,11 +4744,12 @@ fn run() -> Result<()> {
         bookmarks: bookmarks::Index::new(&library),
         library,
         recent: Default::default(),
-        pending: Library::default(),
+        pending: import::PendingImport::default(),
         import_status: String::new(),
         detected: Vec::new(),
         scan_id: 0,
         login_exports: Vec::new(),
+        login_count: logins::summary(&data.join(logins::NAME)).0,
         revision: 0,
         path,
         proxy,
@@ -4293,6 +4761,7 @@ fn run() -> Result<()> {
         window: std::rc::Rc::new(window),
         tray: None,
         park_at: None,
+        restore_wake_at: None,
         launch_url,
         ui_ready: false,
         pending_external_urls: Vec::new(),
@@ -4312,6 +4781,15 @@ fn run() -> Result<()> {
     app.layout();
     app.window.set_visible(true);
     app.schedule_prewarm(Duration::from_millis(700));
+    if !incognito && app.prefs.auto_update && !app.prefs.tor && !app.prefs.tor_kill_switch {
+        let proxy = app.proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Ok(Some(info)) = updater::check_latest() {
+                let _ = proxy.send_event(Msg::UpdateState(info));
+            }
+        });
+    }
     let mut was_maximised = app.window.is_maximized();
     let mut was_minimised = app.window.is_minimized();
     let mut wallpaper_monitor = app.window.current_monitor();
@@ -4425,7 +4903,19 @@ fn run() -> Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::Focused(true),
                 ..
-            } => app.render(),
+            } => {
+                if app.tray.is_none() {
+                    wake(&app.ui);
+                    let _ = app.ui.set_visible(true);
+                    if let Some(p) = app.page() {
+                        if is_suspended(p) {
+                            wake(p);
+                        }
+                        let _ = p.set_visible(true);
+                    }
+                }
+                app.render();
+            }
             Event::UserEvent(msg) => {
                 let quiet=matches!(&msg,Msg::Desktop(..)|Msg::Privacy(..)|Msg::Icon(..)|Msg::Shortcut(..)|Msg::DownloadUpdated|Msg::InspectorAction(..)|Msg::InspectorReport(..)|Msg::InspectorNetwork(..)|Msg::ExternalProtocol(..)|Msg::VideoProgress(..)|Msg::VideoActivity(..)|Msg::PipProbe(_,_,false)) ||
                     matches!(&msg,Msg::Player(_,op) if matches!(op.as_str(),"drag-start"|"drag-move"|"drag-end"|"size-move"|"size-end") || op.starts_with("size-start:")) ||
@@ -4495,7 +4985,14 @@ fn run() -> Result<()> {
     saved_volume?;
     saved_video?;
     if let Some((window, tray, token)) = idle {
-        background::wait_in_tray(&mut events, window, tray, receiver.take(), token)?;
+        background::wait_in_tray(
+            &mut events,
+            window,
+            tray,
+            receiver.take(),
+            token,
+            custom_data.as_deref(),
+        )?;
     } else {
         drop(receiver);
     }

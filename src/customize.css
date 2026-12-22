@@ -4,7 +4,7 @@ body.withTitle{--header:100px}
 body.withTitle.touch{--header:112px}
 body.withTitle.compact{--header:90px}
 .withTitle #toolbar{height:calc(var(--header) - var(--tab-row) - 29px)}
-.withTitle #warning{top:calc(var(--tab-row) + 29px);height:calc(var(--header) - var(--tab-row) - 31px)}
+.withTitle #warning,.withTitle #updateBanner{top:calc(var(--tab-row) + 29px);height:calc(var(--header) - var(--tab-row) - 31px)}
 #titleRow{height:28px;justify-content:space-between;padding-left:12px;font-size:12px;background:var(--strip);color:var(--sub)}
 #titleRow span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 #titleRow .caption{height:100%}

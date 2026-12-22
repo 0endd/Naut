@@ -64,13 +64,13 @@ impl Browser {
         self.tray = Some(tray);
         self.window.set_visible(false);
         self.panel.clear();
-        // Tell the controls to release the wallpaper before freezing their renderer.
+        // Tell the controls to release the wallpaper canvas and lower priority,
+        // without suspending the UI WebView itself (avoids blank-screen races on reopen).
         let _ = self
             .ui
             .evaluate_script("window.closeMenu?.();window.setMinimised?.(true)");
         let _ = self.ui.set_visible(false);
         self.set_ui_low(true);
-        sleep_silent(&self.ui);
         let _ = self.blocker.anchor().set_memory_usage_level(wry::MemoryUsageLevel::Low);
         let _ = sleep_silent(self.blocker.anchor());
         // The live resize hook otherwise retains a controller for the active page.
@@ -108,13 +108,17 @@ impl Browser {
         }
         self.park_at = None;
         self.painting.borrow_mut().clear();
+        self.window.set_visible(true);
+        self.window.set_minimized(false);
+        unsafe {
+            let _ = ShowWindow(self.hwnd(), SW_RESTORE);
+            let _ = SetForegroundWindow(self.hwnd());
+        }
         self.ui_low.set(false);
         wake(&self.ui);
         let _ = self.ui.set_visible(true);
-        self.window.set_visible(true);
-        self.window.set_minimized(false);
         for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if i != self.active && !self.prefs.saver {
+            if i == self.active || !self.prefs.saver {
                 if let Some(page) = &tab.page {
                     wake(page);
                 }
@@ -132,12 +136,15 @@ impl Browser {
                 let _ = self.ui.evaluate_script(&format!("setIcons({json})"));
             }
         }
+        self.sync_border();
         self.select_tab(self.active, false);
+        self.layout();
         self.render();
         self.set_minimised(false);
-        unsafe {
-            let _ = SetForegroundWindow(self.hwnd());
-        }
+        let _ = self.ui.evaluate_script(
+            "requestAnimationFrame(()=>{document.body.style.opacity='.999';requestAnimationFrame(()=>document.body.style.opacity='')})",
+        );
+        self.restore_wake_at = Some(Instant::now() + Duration::from_millis(350));
     }
     pub fn can_park(&mut self) -> bool {
         if self.tray.is_none() || self.park_at.is_none_or(|t| t > Instant::now()) {
@@ -147,7 +154,7 @@ impl Browser {
         if self.player.is_some() {
             return false;
         }
-        if self.pending.counts() != [0, 0, 0] {
+        if !self.pending.is_empty() {
             return false;
         }
         if self.processing || self.downloads.busy() {
@@ -184,6 +191,7 @@ pub fn wait_in_tray(
     tray: tray::Tray,
     receiver: Option<crate::instance::Receiver>,
     token: Option<String>,
+    data_dir: Option<&std::path::Path>,
 ) -> Result<()> {
     let mut restore = false;
     let mut open_url: Option<String> = None;
@@ -212,6 +220,9 @@ pub fn wait_in_tray(
     drop(window);
     if restore {
         let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        if let Some(dir) = data_dir {
+            cmd.arg(format!("--data-dir={}", dir.display()));
+        }
         if let Some(token) = token {
             cmd.arg(format!("--resume-naut={token}"));
         }

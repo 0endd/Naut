@@ -147,6 +147,68 @@ pub fn firefox(path: &Path, marks: &[Bookmark]) -> Result<Icons> {
     Ok(icons)
 }
 
+pub fn chromium(path: &Path, marks: &[Bookmark]) -> Result<Icons> {
+    let (db, _tmp) = crate::import::open_db_snapshot(path)?;
+    let wanted: HashSet<_> = marks.iter().filter_map(|m| origin(&m.url)).collect();
+    let exact: HashSet<_> = marks.iter().map(|m| m.url.as_str()).collect();
+    if wanted.is_empty() {
+        return Ok(Icons::new());
+    }
+    let mut candidates = BTreeMap::new();
+    let mut q = db.prepare(
+        "SELECT m.page_url, f.url, b.width, b.id
+        FROM icon_mapping m
+        JOIN favicons f ON m.icon_id = f.id
+        JOIN favicon_bitmaps b ON b.icon_id = f.id
+        WHERE length(b.image_data) BETWEEN 1 AND 524288 AND b.width BETWEEN 1 AND 512
+        LIMIT 250000",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        let page = row.get::<_, String>(0).unwrap_or_default();
+        let url = row.get::<_, String>(1).unwrap_or_default();
+        let width = row.get::<_, i64>(2).unwrap_or(0);
+        let id = row.get::<_, i64>(3)?;
+        for (key, rank) in [
+            (&page, if exact.contains(page.as_str()) { 0 } else { 1 }),
+            (&url, 2),
+        ] {
+            let Some(host) = origin(key).filter(|v| wanted.contains(v)) else {
+                continue;
+            };
+            let rank = (rank, (i64::from(EDGE) - width).max(0), width, id);
+            let best = candidates.entry(host).or_insert(rank);
+            *best = rank.min(*best);
+        }
+    }
+    let mut fetch =
+        db.prepare("SELECT image_data FROM favicon_bitmaps WHERE id=? AND length(image_data)<=524288")?;
+    let mut icons = Icons::new();
+    for (key, (_, _, _, id)) in candidates {
+        let bytes: Vec<u8> = fetch.query_row([id], |r| r.get(0))?;
+        if let Some(icon) = normalise(&bytes) {
+            icons.insert(key, icon);
+        }
+    }
+    Ok(icons)
+}
+
+pub fn from_profile(path: &Path, marks: &[Bookmark]) -> Icons {
+    let ff = path.join("favicons.sqlite");
+    if ff.is_file()
+        && let Ok(found) = firefox(&ff, marks)
+    {
+        return found;
+    }
+    let cr = path.join("Favicons");
+    if cr.is_file()
+        && let Ok(found) = chromium(&cr, marks)
+    {
+        return found;
+    }
+    Icons::new()
+}
+
 // Bound the queue so sites rapidly cycling icons cannot stall the UI thread.
 pub type Worker = std::sync::mpsc::SyncSender<(u64, String, Vec<u8>)>;
 pub fn worker(proxy: Proxy) -> Worker {

@@ -28,7 +28,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
         .with_html(ui_html())
         .build_as_child(&parent)?;
     let state = json!({"prefs":Settings::default(),"bar":true,"active":0,"tabs":[Tab::new(1)],"panel":"bookmarks","revision":0,"muted":true,
- "counts":[1,0,0],"preview":[0,0,0],"status":"","stream":true,"ubo":true,"warning":""});
+ "counts":[1,0,0],"preview":[0,0,0,0,0],"loginCount":0,"needsImportPassword":false,"importNotes":[],"appBoundCookies":0,"status":"","stream":true,"ubo":true,"warning":"","update":updater::Info::idle()});
     let script=r#"
  try {
    const s=STATE
@@ -137,9 +137,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    updateDownloads([{...file,bytes:1024,pending:'Cancelling'}])
    if($('[data-action="cancel:7"]')||!$('.downloadInfo small').textContent.includes('Cancelling'))throw Error('duplicate cancellation')
    updateDownloads([{...file,status:'Saved on disk',bytes:1024}])
-   if(!$('[data-action="show:7"]')||$('[data-action="cancel:7"]')||downloadsBtn.classList.contains('downloading'))throw Error('saved file still active')
+   if(!$('[data-action="show:7"]')||!$('[data-action="delete:7"]')||$('[data-action="cancel:7"]')||downloadsBtn.classList.contains('downloading'))throw Error('saved file still active')
    updateDownloads([{...file,status:'Complete',bytes:1024}])
-   if(!$('[data-action="show:7"]')||$('[data-action="cancel:7"]')||$('#downloadsMenu .clearDownloads').hidden)throw Error('finished download')
+   if(!$('[data-action="show:7"]')||!$('[data-action="delete:7"]')||$('[data-action="cancel:7"]')||$('#downloadsMenu .clearDownloads').hidden)throw Error('finished download')
    $('.downloadItem').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))
    if(!$('.markMenu')?.textContent.includes('Remove from list'))throw Error('download context')
    $('.markMenu button').click()
@@ -153,8 +153,39 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     closeMenu()
    }
    $('#bar .enginePicker').click()
-   if(!$('.toolMenu')?.textContent.includes('DuckDuckGo')||all('.toolMenu button').length!==6)throw Error('engine picker')
+   if(!$('.toolMenu .menuHeader')?.textContent.includes('Search engine')||!$('.toolMenu')?.textContent.includes('DuckDuckGo')||all('.toolMenu button').length!==6)throw Error('engine picker')
+   if($('#search .enginePicker'))throw Error('home search bar should not have engine picker')
    closeMenu()
+   catalog([[['Work']],[{title:'Site A',url:'https://a.example/'},{title:'Site B',url:'https://b.example/'}],[0],null])
+   const bmBtns=[...$('#bookmarkBar').children].filter(b=>b.dataset.bmDrag)
+   const fRect=bmBtns[0].getBoundingClientRect(),mRect=bmBtns[1].getBoundingClientRect()
+   bmBtns[1].dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:9,clientX:mRect.left+8,clientY:mRect.top+8}))
+   window.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:9,clientX:fRect.left+fRect.width/2,clientY:fRect.top+fRect.height/2}))
+   if(!$('.bmGhost')||!bmBtns[0].classList.contains('dropInto'))throw Error('bookmark drag onto folder')
+   window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:9,clientX:fRect.left+fRect.width/2,clientY:fRect.top+fRect.height/2}))
+   if($('.bmGhost'))throw Error('bookmark drag ghost stuck')
+   suppressBmClick=false
+   bmBtns[0].click()
+   folderLinks([0,['Work'],[{title:'B1',url:'https://b1.example/',folder:['Work']},{title:'B2',url:'https://b2.example/',folder:['Work']}],[]])
+   const popBtns=[...$('.bookmarkPopup').querySelectorAll('button')]
+   if(popBtns.length!==2)throw Error('folder popup items')
+   const p1=popBtns[0].getBoundingClientRect(),p2=popBtns[1].getBoundingClientRect()
+   popBtns[1].dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:10,clientX:p2.left+12,clientY:p2.top+12}))
+   window.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:10,clientX:p1.left+12,clientY:p1.top+3}))
+   if(!$('.bmGhost')||!popBtns[0].classList.contains('dropTop'))throw Error('folder popup reorder indicator')
+   window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:10,clientX:p1.left+12,clientY:p1.top+3}))
+   if($('.bmGhost'))throw Error('folder popup drag ghost stuck')
+   suppressBmClick=false
+   closeMenu()
+   update({...s,warning:'Test warning banner'})
+   if($('#warning').hidden||!$('#warningText').textContent.includes('Test warning'))throw Error('warning show')
+   $('#warningClose').click()
+   if(!$('#warning').hidden)throw Error('warning close button')
+   update({...s,update:{current:'0.2.3',phase:'available',version:'0.2.4',title:'Naut 0.2.4',notes:'',url:'https://github.com/0endd/Naut/releases/tag/v0.2.4',progress:0,message:'',dismissed:false}})
+   if($('#updateBanner').hidden||!$('#updateBannerText').textContent.includes('0.2.4'))throw Error('update banner show')
+   $('#updateBannerClose').click()
+   if(!$('#updateBanner').hidden)throw Error('update banner close')
+   update(s)
    $('#toolEditor button').click()
    renderCustomTools($('#toolEditor textarea').value)
    $('#customTools button').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))
@@ -447,17 +478,18 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(!$('#settingResults').hidden||$('[data-pref=saver]').closest('section').hidden)throw Error('settings jump')
    search.value='';search.dispatchEvent(new Event('input'))
    showGroup(groups.findIndex(g=>g[1]==='import'))
-   showProfiles([{browser:'LibreWolf',name:'example',data:['Bookmarks','History'],logins:true},{browser:'Edge',name:'Default',data:[],logins:true}])
-   if($('#sourceProfile').options.length!==2||$('#previewProfile').disabled||!$('#profileSummary').textContent.includes('History'))throw Error('detected profiles')
-   $('#sourceProfile').selectedIndex=1
-   $('#sourceProfile').onchange()
-   if(!$('#previewProfile').disabled)throw Error('login only profile')
+   showProfiles([{browser:'LibreWolf',name:'example',data:['Bookmarks','History','Cookies','Logins'],logins:true,cookies:true},{browser:'Opera GX',name:'Default',data:['Logins'],logins:true,cookies:false}])
+   const pBoxes=all('#profileRows input[type=checkbox]')
+   if(pBoxes.length!==2||$('#quickImportBtn').disabled||!$('#profileRows').textContent.includes('Cookies'))throw Error('detected profiles')
+   pBoxes[1].checked=true
+   pBoxes[1].onchange()
+   if(!$('#quickImportBtn').textContent.includes('2 browsers'))throw Error('multi-browser stacking select')
    showProfiles([],[{name:'logins.csv',folder:'Downloads',modified:1}],81)
    if($('#exportRow').hidden||!$('#loginExport').textContent.includes('logins.csv'))throw Error('export choice')
    $('#useExport').click()
    showProfiles([])
    if(!$('#exportRow').hidden)throw Error('stale export')
-   if(!$('#profileChoice').hidden)throw Error('profile fallback')
+   if(!$('#profileRows').hidden||!$('#profileChoice').hidden||$('#profileEmpty').hidden)throw Error('profile fallback')
    $('nav .history').closest('button').click()
    if($('#historyPage').hidden)throw Error('history navigation button')
    $('#visitQuery').value='EXAMPLE'
@@ -521,7 +553,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if($('#quick .addShortcut'))throw Error('add shortcut should hide at max 10')
    update(preferences)
    if(all('#quick .shortcut:not(.addShortcut)').length!==2||!$('#quick .addShortcut'))throw Error('default shortcuts')
-   if(all('#quick .bundledIcon').length!==2||!$('#quick .shortcut').title.startsWith('https://discord.com/channels/@me')||!$('#quick .shortcut:nth-child(2)').title.startsWith('https://fmhy.net/storage'))throw Error('bundled shortcut icons')
+   if(all('#quick .bundledIcon').length!==2||!$('#quick .shortcut').title.startsWith('https://discord.com/channels/@me')||!$('#quick .shortcut:nth-child(2)').title.startsWith('https://fmhy.net/'))throw Error('bundled shortcut icons')
    editLink(0)
    $('#quickName').value='New name'
    $('#quickUrl').value='example.org'
@@ -532,7 +564,14 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if($('#account').hidden)throw Error('login viewer')
    hideAccount()
    if($('#loginSecret').value)throw Error('login not hidden')
-   if(!$('#folder')||!$('#settings')||!$('#pages section:not([hidden]) #file'))throw Error('import controls')
+   if(!$('#folder')||!$('#settings')||!$('#pages section:not([hidden]) #file')||!$('#togglePasteCookies')||!$('#importNotice')||!$('#quickImportBtn'))throw Error('import controls')
+   update({...preferences,appBoundCookies:12,importNotes:['Chrome: 12 cookies use Windows App-Bound Encryption.'],status:'Chrome — Choose what to import.',preview:[0,10,0,0,0]})
+   if($('#appBoundBox').hidden||$('#importNotes').hidden)throw Error('app bound import helper')
+   $('#openPasteFromPending').click()
+   if($('#pasteCookieBox').hidden)throw Error('paste cookie box open')
+   $('#cancelPasteCookies').click()
+   if(!$('#pasteCookieBox').hidden)throw Error('paste cookie box cancel')
+   update(preferences)
    showGroup(groups.findIndex(g=>g[1]==='puzzle'))
    if(!$('#extArchive')||!$('#extFolder')||!$('#extList'))throw Error('extensions settings')
    update({...preferences,extensions:[{id:'demo-1',name:'Demo Ext',version:'1.0',description:'Test ext',options:'options.html',enabled:true,runtime_id:'abc'}]})
@@ -638,6 +677,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                         .ok()
                         .and_then(|p| p.quick_links)
                 }
+                "moveBookmark" => quick_commands.push(op),
                 "loginImport" => picked_export = Some(arg),
                 "volume" => volume = arg,
                 "toggleMedia" => toggled_media = arg,
@@ -683,6 +723,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
             "idm",
             "pause:7",
             "copy:7",
+            "moveBookmark",
+            "moveBookmark",
             "saver",
             "zoomin",
             "privacy",
@@ -718,6 +760,21 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     resize::detach(frame);
     downloads::verify(&web, &ui, events.create_proxy(), temp.path())?;
     downloads::verify_popup_redirect(&ui, &parent, events.create_proxy(), temp.path())?;
+    let (injected, failed) = import::inject_cookies(
+        &web,
+        &[import::ImportedCookie {
+            host: ".example.invalid".into(),
+            name: "naut_session".into(),
+            value: "verified_live".into(),
+            path: "/".into(),
+            expires_unix: Some(4_102_444_800.0),
+            is_secure: true,
+            is_httponly: true,
+            same_site: 1,
+            updated_us: 1,
+        }],
+    )?;
+    assert_eq!((injected, failed), (1, 0));
     popups::verify_post(&web, &ui, &parent, events.create_proxy(), temp.path())?;
     drop(web);
     verify_incognito(&ui, &parent, &mut events)?;
@@ -816,8 +873,12 @@ fn verify_reopen(parent: &Window, root: &std::path::Path) -> Result<()> {
             if step == 0 {
                 let mut manager = extensions::Manager::load(root);
                 manager.bundled(&page)?;
-                assert_eq!(manager.runtime_ids().len(), 1);
+                assert_eq!(manager.list().len(), 1);
+                assert!(!manager.list()[0].enabled);
+                assert!(manager.runtime_ids().is_empty());
                 let vc = manager.list()[0].id.clone();
+                manager.set_enabled(&page, &vc, true)?;
+                assert_eq!(manager.runtime_ids().len(), 1);
                 manager.set_enabled(&page, &vc, false)?;
                 manager.bundled(&page)?;
                 assert!(manager.runtime_ids().is_empty());

@@ -31,7 +31,9 @@ function folderRows(){
   const el=document.createElement('div');el.className='row'
   el.innerHTML='<button class="subfolder">'+icon('folder')+'<span></span></button><button class="x" aria-label="Edit folder" title="Edit folder">'+icon('pencil')+'</button>'
   el.querySelector('span').textContent=path.at(-1);el.firstChild.onclick=()=>openFolder(path)
-  el.lastChild.onclick=()=>editFolder(path);$('#list').append(el);n++
+  el.lastChild.onclick=()=>editFolder(path)
+  if(typeof attachSidebarFolderDrag==='function')attachSidebarFolderDrag(el,path)
+  $('#list').append(el);n++
  }
  return n
 }

@@ -869,8 +869,36 @@ impl Downloads {
                     || e.summary()["resume"] == true
             });
         }
+        if let Some(id) = action.strip_prefix("delete:") {
+            let id: u64 = id.parse()?;
+            let target = {
+                let items = self.items.borrow();
+                let e = items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or("Download no longer available.")?;
+                if !matches!(
+                    e.status(),
+                    "Complete" | "Saved on disk" | "Extracted" | "Extract failed"
+                ) {
+                    return Err("Only finished downloads can be deleted.".into());
+                }
+                e.path()?
+            };
+            if !target.is_absolute() || target.to_string_lossy().starts_with(r"\\") {
+                return Err("Could not delete this download path.".into());
+            }
+            if target.is_file() {
+                std::fs::remove_file(&target)
+                    .map_err(|_| "Could not delete file (it may be open in another app).")?;
+            }
+            self.items.borrow_mut().retain(|e| e.id != id);
+        }
         let items = self.items.borrow();
-        if let Some((cmd, s)) = action.split_once(':').filter(|(cmd, _)| *cmd != "forget") {
+        if let Some((cmd, s)) = action
+            .split_once(':')
+            .filter(|(cmd, _)| !matches!(*cmd, "forget" | "delete"))
+        {
             let id: u64 = s.parse()?;
             let e = items
                 .iter()
@@ -1029,6 +1057,13 @@ pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path)
     assert!(
         text.contains("naut-test.txt") && text.contains("Complete"),
         "{text}"
+    );
+    // Verify the Delete file button removes the downloaded file from disk and from the list.
+    downloads.update(ui, &format!("delete:{id}"))?;
+    assert!(!path.exists(), "delete action must remove downloaded file from disk");
+    assert!(
+        downloads.items.borrow().iter().all(|e| e.id != id),
+        "delete action must remove entry from downloads list"
     );
     // Also verify a risky download is cancelled without opening the default dialog
     // and still appears cleanly in Naut's own Downloads menu as Blocked.

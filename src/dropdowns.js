@@ -81,38 +81,79 @@ function markActions(token,entry){
  draw()
 }
 
-let suggestionId=0,suggestTimer
+let suggestionId=0,suggestTimer,suggestInline=false,suggestTyped=''
 function initSuggestions(input){
- const ask=()=>{
+ const ask=(e)=>{
   clearTimeout(suggestTimer)
   const n=++suggestionId
   if($('.suggestions'))closeMenu()
   if(!state||state.incognito||state.tabs[state.active].private)return
-  const q=input.value===state.tabs[state.active].url?'':input.value.trim()
+  const isInput=e&&e.type==='input'
+  const isDelete=isInput&&(e.inputType?.startsWith('delete')||e.inputType==='historyUndo')
+  const raw=input.value
+  const q=raw===state.tabs[state.active].url?'':raw.trim()
+  suggestTyped=q
+  suggestInline=isInput&&!isDelete&&q.length>=2&&!q.includes(' ')&&input.selectionStart===raw.length&&input.selectionEnd===raw.length
   suggestTimer=setTimeout(()=>{
    if(document.activeElement===input&&n===suggestionId)send('suggest',JSON.stringify([n,input.id,q.slice(0,160)]))
-  },85)
+  },45)
  }
  input.addEventListener('input',ask)
  input.addEventListener('click',ask)
  input.addEventListener('keydown',e=>{
   const box=$('.suggestions')
+  if(e.key==='Escape'&&box){
+   e.preventDefault();e.stopPropagation()
+   closeMenu()
+   if(suggestTyped)input.value=suggestTyped
+   return
+  }
   if(!box){if(e.key==='ArrowDown')ask();return}
   const items=[...box.children]
-  if(e.key==='Enter'&&box.selected>=0){e.preventDefault();items[box.selected].click()}
+  if(e.key==='Enter'&&box.selected>=0){e.preventDefault();items[box.selected].click();return}
+  if(e.key==='Tab'&&items.length){
+   e.preventDefault()
+   const pick=items[box.selected>=0?box.selected:0]
+   if(pick?.dataset.url){
+    input.value=pick.dataset.url
+    input.setSelectionRange(input.value.length,input.value.length)
+   }
+   return
+  }
   if(e.key==='ArrowDown'||e.key==='ArrowUp'){
    e.preventDefault()
    const delta=e.key==='ArrowUp'?-1:1
    box.selected=box.selected<0?(delta===1?0:items.length-1):(box.selected+delta+items.length)%items.length
    items.forEach((v,i)=>v.classList.toggle('picked',i===box.selected))
-   items[box.selected].scrollIntoView({block:'nearest'})
+   const chosen=items[box.selected]
+   if(chosen){
+    chosen.scrollIntoView({block:'nearest'})
+    if(chosen.dataset.url){
+     input.value=chosen.dataset.kind==='search'?chosen.dataset.name:chosen.dataset.url
+    }
+   }
   }
  })
- input.addEventListener('blur',()=>{++suggestionId;if($('.suggestions'))closeMenu()})
+ input.addEventListener('blur',()=>{++suggestionId;suggestInline=false;if($('.suggestions'))closeMenu()})
 }
 function suggestions(n,id,rows){
  const input=document.getElementById(id)
  if(!input||document.activeElement!==input||n!==suggestionId||!rows.length||state.incognito||state.tabs[state.active].private)return
+ // Inline host completion (like Chrome/Firefox) when typing forward into a host prefix match.
+ if(suggestInline&&suggestTyped&&input.value===suggestTyped){
+  const top=rows[0]
+  if(top&&top[2]!=='search'){
+   try{
+    const host=new URL(top[1]).hostname.replace(/^www\./,'')
+    const typedLower=suggestTyped.toLowerCase()
+    if(host.startsWith(typedLower)&&host.length>typedLower.length){
+     input.value=suggestTyped+host.slice(typedLower.length)
+     input.setSelectionRange(suggestTyped.length,input.value.length)
+    }
+   }catch{}
+  }
+  suggestInline=false
+ }
  const r=input.form.getBoundingClientRect()
  const box=smallMenu(input,r.left,r.bottom+4,r.width,'suggestions')
  box.selected=-1
@@ -120,9 +161,24 @@ function suggestions(n,id,rows){
  box.onmousedown=e=>e.preventDefault()
  for(const [name,url,kind] of rows){
   const item=box.action('',()=>{closeMenu();input.value=url;input.blur();send('go',url)})
-  item.innerHTML=icon(kind==='search'?'search':kind==='bookmark'?'star':'globe')+'<span></span><small></small>'
-  item.querySelector('span').textContent=name
-  item.lastChild.textContent=kind==='search'?'Recent search':new URL(url).hostname
+  item.dataset.url=url
+  item.dataset.name=name
+  item.dataset.kind=kind
+  const lead=kind==='search'?(()=>{const s=document.createElement('span');s.innerHTML=icon('search');return s.firstChild})():siteIcon(url)
+  const label=document.createElement('span')
+  label.textContent=name
+  const hint=document.createElement('small')
+  if(kind==='search')hint.textContent='Recent search'
+  else{
+   try{
+    const u=new URL(url)
+    const host=u.hostname.replace(/^www\./,'')
+    const path=u.pathname&&u.pathname!=='/'?u.pathname:''
+    const suffix=kind==='bookmark'?' · Bookmark':kind==='tab'?' · Open tab':''
+    hint.textContent=host+path.slice(0,32)+suffix
+   }catch{hint.textContent=url}
+  }
+  item.replaceChildren(lead,label,hint)
  }
  box.place()
 }

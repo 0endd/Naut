@@ -21,6 +21,7 @@ struct Configuration<'a> {
     stream: bool,
     panel: &'a str,
     tor: crate::tor::Info,
+    update: crate::updater::Info,
 }
 
 #[derive(Serialize)]
@@ -35,8 +36,12 @@ struct Activity<'a> {
     recent_revision: u64,
     sessions: serde_json::Value,
     star: bool,
-    preview: [usize; 3],
+    preview: [usize; 5],
     status: &'a str,
+    import_notes: &'a [String],
+    app_bound_cookies: usize,
+    needs_import_password: bool,
+    login_count: usize,
     revision: u64,
     counts: [usize; 3],
     warning: &'a str,
@@ -100,6 +105,7 @@ impl Browser {
             stream: privacy::protected(self.hwnd()),
             panel: &self.panel,
             tor: self.tor.info(),
+            update: self.update.clone(),
         };
         serde_json::to_string(&config).expect("serializable settings")
     }
@@ -121,6 +127,10 @@ impl Browser {
             star: self.bookmarks.find(&self.library, &active.url).is_some(),
             preview: self.pending.counts(),
             status: &self.import_status,
+            import_notes: &self.pending.notes,
+            app_bound_cookies: self.pending.app_bound_cookies,
+            needs_import_password: self.pending.needs_password,
+            login_count: self.login_count,
             revision: self.revision,
             counts: self.library.counts(),
             warning: &self.warning,

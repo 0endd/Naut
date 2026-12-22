@@ -1,40 +1,65 @@
 const engineIcons=/*ENGINE_ICONS*/
-function toolMenu(button,items){
+const engineDomains={DuckDuckGo:'duckduckgo.com',Brave:'search.brave.com',Google:'google.com',Bing:'bing.com',Startpage:'startpage.com',Wikipedia:'wikipedia.org'}
+function engineLogoSrc(name){
+ return 'data:image/'+(name==='Startpage'?'png':'x-icon')+';base64,'+engineIcons[name]
+}
+function toolMenu(button,items,opts={}){
  if(menuAnchor===button){closeMenu();return}
  const r=button.getBoundingClientRect()
- const box=smallMenu(button,r.left,r.bottom+5,202,'toolMenu')
+ const box=smallMenu(button,r.left,r.bottom+5,opts.width||202,'toolMenu'+(opts.className?' '+opts.className:''))
  button.setAttribute('aria-expanded','true')
  box.setAttribute('role','menu')
+ if(opts.heading){
+  const head=document.createElement('div')
+  head.className='menuHeader'
+  head.textContent=opts.heading
+  box.append(head)
+ }
  for(const item of items){
-  const b=box.action(item.label,()=>{closeMenu();item.run()})
+  const b=box.action('',()=>{closeMenu();item.run()})
   b.setAttribute('role','menuitem')
   if(item.logo){
+   const badge=document.createElement('span')
+   badge.className='engineBadge'
    const img=document.createElement('img')
    img.alt=''
    img.width=img.height=16
    img.className='engineLogo'
-   img.src='data:image/'+(item.label==='Startpage'?'png':'x-icon')+';base64,'+item.logo
-   b.prepend(img)
+   img.src=engineLogoSrc(item.label)
+   badge.append(img)
+   b.append(badge)
   }
+  const text=document.createElement('span')
+  text.className='engineMeta'
+  const name=document.createElement('b')
+  name.textContent=item.label
+  text.append(name)
+  if(item.sub){
+   const sub=document.createElement('small')
+   sub.textContent=item.sub
+   text.append(sub)
+  }
+  b.append(text)
   if(item.selected)b.setAttribute('aria-current','true')
  }
  box.onkeydown=e=>{
   if(!['ArrowDown','ArrowUp'].includes(e.key))return
   e.preventDefault()
-  const b=e.target
-  if(e.key==='ArrowDown')(b.nextElementSibling||box.firstChild).focus()
-  else (b.previousElementSibling||box.lastChild).focus()
+  const btns=[...box.querySelectorAll('button')]
+  const idx=btns.indexOf(e.target)
+  if(e.key==='ArrowDown')btns[(idx+1)%btns.length]?.focus()
+  else btns[(idx-1+btns.length)%btns.length]?.focus()
  }
  box.place()
- ;(box.querySelector('[aria-current]')||box.firstChild).focus({preventScroll:true})
+ if(opts.focus){(box.querySelector('[aria-current]')||box.querySelector('button'))?.focus({preventScroll:true})}
 }
 for(const picker of all('.enginePicker')){
- picker.onclick=()=>{
+ picker.onclick=e=>{
   const input=picker.form.querySelector('input')
   toolMenu(picker,Array.from($('[data-pref=engine]').options,o=>({
-   label:o.value,logo:engineIcons[o.value],selected:state.prefs.engine===o.value,
+   label:o.value,sub:engineDomains[o.value]||'',logo:engineIcons[o.value],selected:state.prefs.engine===o.value,
    run(){if(o.value!==state.prefs.engine)change('engine',o.value);input.focus()}
-  })))
+  })),{heading:'Search engine',width:236,className:'engineMenu',focus:e.detail===0})
  }
 }
 

@@ -47,6 +47,7 @@ pub fn parse_launch_url<I: IntoIterator<Item = OsString>>(args: I) -> Option<Str
                     | "--"
             )
             || s.starts_with("--resume-naut=")
+            || s.starts_with("--data-dir=")
         {
             continue;
         }

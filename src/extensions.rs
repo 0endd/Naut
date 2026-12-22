@@ -403,7 +403,8 @@ impl Manager {
             if !self.items.iter().any(|e| e.name == "Vencord Web") {
                 let tmp = tempfile::tempdir()?;
                 unpack_archive(include_bytes!("../vendor/Vencord-1.15.22.zip"), tmp.path())?;
-                self.install(anchor, tmp.path())?;
+                let info = self.install(anchor, tmp.path())?;
+                self.set_enabled(anchor, &info.id, false)?;
             }
             fs::write(marker, b"1.15.22")?;
         }

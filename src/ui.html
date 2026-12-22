@@ -59,8 +59,11 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 .switch:before{content:'';width:16px;height:16px;border-radius:100%;background:white}
 .switch.checked{justify-content:flex-end;background:#8a69d7}.switch:hover{filter:brightness(1.18)}
 #list{padding-top:12px}.mark{flex:1;min-width:0;display:block;text-align:left;padding:10px}.mark div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.host{font-size:12px;color:#b4accb;margin-top:4px}
-#warning{position:absolute;z-index:2;top:calc(var(--tab-row) + 1px);left:8px;right:8px;height:calc(var(--header) - var(--tab-row) - 3px);padding:0 16px;border:1px solid #ffb89055;color:#ffcca0;background:#362530;text-align:left}
-#warning span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#warning{position:absolute;z-index:30;top:calc(var(--tab-row) + 1px);left:8px;right:8px;height:calc(var(--header) - var(--tab-row) - 3px);display:flex;align-items:center;gap:10px;padding:0 8px 0 14px;border-radius:9px;border:1px solid #ffb89066;color:#ffd5b5;background:#3a2430f2;box-shadow:0 6px 20px #0006;text-align:left;cursor:pointer}
+#warning span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+#warningClose{width:26px;height:26px;border-radius:6px;color:#ffd5b5;flex:none}
+#warningClose:hover{background:#ffffff22;color:#fff}
+#warningClose svg{width:15px;height:15px}
 @keyframes spin{to{transform:rotate(360deg)}}.spin{animation:spin .85s linear infinite;color:var(--accent)}
 @media(max-height:610px){.center{bottom:0}.brand{margin-bottom:16px;font-size:42px}#quick{margin-top:12px}}
 /*APPEARANCE*/
@@ -105,7 +108,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <img id="picture" alt="" hidden><img id="desktopImage" alt="" hidden><video id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas></canvas><div class="sky"></div><div id="clock" hidden></div>
 <div class="center">
 <div class="brand"><span class="row" data-icon="logo"></span>Naut</div>
-<form id="search"><button type="button" class="enginePicker" aria-label="Change search engine" aria-haspopup="menu"><span class="row" data-icon="search"></span><span class="row" data-icon="chevron"></span></button><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
+<form id="search"><span class="row searchLead" data-icon="search" aria-hidden="true"></span><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
 <button data-icon="forward" title="Go"></button></form>
 <div class="row" id="quick"></div>
 </div>
@@ -134,7 +137,8 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <button type="button" id="deleteItem"></button>
 </form>
 </aside>
-<button hidden id="warning" data-op="clear"><span></span><i class="row" data-icon="x"></i></button>
+<div hidden id="warning" role="alert"><span id="warningText"></span><button type="button" id="warningClose" data-icon="x" title="Dismiss" aria-label="Dismiss"></button></div>
+<div hidden id="updateBanner" role="status"><span id="updateBannerText"></span><button type="button" id="updateBannerGo" class="outline primary">Update &amp; restart</button><button type="button" id="updateBannerClose" data-icon="x" title="Dismiss" aria-label="Dismiss update"></button></div>
 <div id="streamOutline" aria-hidden="true"></div>
 <script>
 const $=s=>document.querySelector(s),all=s=>document.querySelectorAll(s)
@@ -154,7 +158,7 @@ pencil:'m4 16 13-13 4 4-13 13-5 1ZM14 6l4 4',
 min:'M4 12h16',max:'M5 5h14v14H5Z',restore:'M5 8h11v11H5ZM8 8V5h11v11h-3',
 palette:'M20 15c-2 2-5-1-6 1s2 5-3 5A9 9 0 1120 15ZM7 10h.2M10 7h.2M15 8h.2M17 11h.2',
 keyboard:'M2 5h20v14H2ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M7 12h.1M11 12h.1M15 12h.1M8 15h8',
-back:'M20 12H4m7-7-7 7 7 7',forward:'M4 12h16m-7-7 7 7-7 7',plus:'M5 12h14M12 5v14',x:'M5 5l14 14M5 19 19 5',
+back:'M20 12H4m7-7-7 7 7 7',forward:'M4 12h16m-7-7 7 7-7 7',plus:'M5 12h14M12 5v14',x:'M5 5l14 14M5 19 19 5',trash:'M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6',
 reload:'M20 11a8 8 0 10-2 6M20 4v7h-7',stop:'M6 6l12 12m0-12L6 18',
 import:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',speed:'M3 18a10 10 0 1118 0ZM12 15l5-7',menu:'M4 6h16M4 12h16M4 18h16',search:'M17 10.5a6.8 6.8 0 11-13.6 0 6.8 6.8 0 1113.6 0ZM15 16l6 6',
 star:'M12 2l3 6.5 7 1-5 5 1 7-6-3.3-6 3.3 1-7-5-5 7-1Z',
@@ -192,7 +196,26 @@ $('#url').onfocus=()=>$('#url').select()
 for(const [form,id] of [['bar','url'],['search','query']]){
  $('#'+form).onsubmit=e=>{e.preventDefault();let input=$('#'+id);if(!input.value.trim())return;send('go',input.value);input.blur()}
 }
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!menuAnchor){$('#url').value=state.tabs[state.active].url;send('dismiss')}})
+let warningTimer
+function dismissWarning(quiet=false){
+ clearTimeout(warningTimer)
+ warningTimer=null
+ const el=$('#warning')
+ if(el&&!el.hidden){
+  el.hidden=true
+  if(state)state.warning=''
+  if(!quiet)send('clear')
+ }
+}
+$('#warningClose').onclick=$('#warning').onclick=e=>{e.stopPropagation();e.preventDefault();dismissWarning();note('tap')}
+$('#updateBannerGo').onclick=()=>{send('installUpdate');note('tap')}
+$('#updateBannerClose').onclick=()=>{$('#updateBanner').hidden=true;send('dismissUpdate');note('tap')}
+$('#warning').onmouseenter=()=>clearTimeout(warningTimer)
+$('#warning').onmouseleave=()=>{if(!$('#warning').hidden)warningTimer=setTimeout(()=>dismissWarning(),6000)}
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&!$('#warning').hidden){dismissWarning();e.preventDefault();return}
+ if(e.key==='Escape'&&!menuAnchor){$('#url').value=state.tabs[state.active].url;send('dismiss')}
+})
 $('#tabs').onwheel=wheelVolume
 // Rust compares the configuration separately. A tab update reuses the existing settings.
 function receiveFrame(config,activity,prefs,extensions){
@@ -245,7 +268,7 @@ function update(s){
  if(s.bar!==state?.bar)fitBookmarks()
  if(s.panel!=='bookmarks'&&editing)leaveEditor()
  if(!state||s.revision!==state.revision)send('catalog')
- if(!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.sound!==state.sound||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.prefs!==state.prefs)appearance(s)
+ if(!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.sound!==state.sound||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.update!==state.update||s.prefs!==state.prefs)appearance(s)
  const box=$('#tabs')
  const orderChanged=!state||state.tabs.length!==s.tabs.length||s.tabs.some((t,i)=>t.id!==state.tabs[i]?.id)
  const replaceLast=s.tabs.length===1&&state?.tabs.length===1&&changed
@@ -371,10 +394,15 @@ function update(s){
  if(modeChanged||s.prefs!==state?.prefs)syncQuick(s)
  if(menuAnchor){$('#quickSettings')?.refresh(s);$('#downloadsMenu')?.refresh(s)}
  tintHeader(s)
- if(settings||settingsActive(state)||s.status!==state?.status||!state||s.counts.some((n,i)=>n!==state.counts[i])||s.preview.some((n,i)=>n!==state.preview[i]))refreshImport(s)
+ if(settings||settingsActive(state)||s.status!==state?.status||!state||s.loginCount!==state.loginCount||s.needsImportPassword!==state.needsImportPassword||s.appBoundCookies!==state.appBoundCookies||(s.importNotes?.length||0)!==(state.importNotes?.length||0)||s.savedProfile!==state.savedProfile||s.counts.some((n,i)=>n!==state.counts[i])||s.preview.some((n,i)=>n!==state.preview[i]))refreshImport(s)
  syncHistory(s)
  syncSessions(s)
- if(!state||s.warning!==state.warning){$('#warning').hidden=!s.warning;$('#warning span').textContent=s.warning}
+ if(!state||s.warning!==state.warning){
+  clearTimeout(warningTimer)
+  $('#warning').hidden=!s.warning
+  $('#warningText').textContent=s.warning||''
+  if(s.warning)warningTimer=setTimeout(()=>dismissWarning(),9000)
+ }
  const checkDesktop=!state||changed||state.prefs.desktop_source!==s.prefs.desktop_source||state.prefs.wallpaper!==s.prefs.wallpaper||prev?.url!==tab.url
  const privacyVisible=settings&&!$('#dashboardPage').hidden
  const checkPrivacy=privacyVisible&&(!settingsActive(state)||s.loginOrigin!==state?.loginOrigin)

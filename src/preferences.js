@@ -11,6 +11,7 @@ const groups=[
   ['Search & default browser',[['engine','Search engine','Used in both search fields.',['DuckDuckGo','Brave','Google','Bing','Startpage','Wikipedia']]]],
   ['Startup & sessions',[['startup_restore','Continue where you left off','Automatically reopen your last regular tabs when Naut starts.'],['recover_tabs','Session recovery','Offer to restore regular web tabs after a restart or crash. Addresses are encrypted on this PC. Turning this off clears saved sessions.']]],
   ['Tabs',[['new_foreground','Switch to links opened in new tabs'],['close_last','Close window with last tab','Turn off to stay on a fresh new tab.']]],
+  ['Updates',[['auto_update','Check for GitHub updates automatically','Quietly checks 0endd/Naut Releases on startup (paused while Tor or Incognito is active).']]],
   ['Advanced',[['devtools','Developer Tools','Press F12 on a web page to inspect HTML and CSS, debug JavaScript, and monitor network requests, performance and memory.'],['reset','Restore defaults','Keeps bookmarks and the current capture setting.']]]
  ]],
  ['Appearance','palette',[
@@ -323,6 +324,13 @@ function buildSettings(){
    defRow.className='row'
    defRow.innerHTML='<div><h3>Default browser</h3><p>Choose Naut for HTTP and HTTPS links in Windows.</p></div><button type="button" class="outline" data-op="defaultBrowser">Open default apps</button>'
    page.querySelector('[data-pref=engine]').closest('.group').append(defRow)
+   const updRow=document.createElement('div')
+   updRow.className='row'
+   updRow.innerHTML='<div><h3 id="updateHeading">Naut</h3><p id="updateNote">Checks GitHub Releases for new builds.</p></div><div class="linkTools"><button type="button" class="outline" id="checkUpdate">Check for updates</button><button type="button" class="outline" id="viewRelease" hidden>Release notes</button><button type="button" class="outline primary" id="installUpdate" hidden>Update &amp; restart</button></div>'
+   page.querySelector('[data-pref=auto_update]').closest('.group').append(updRow)
+   $('#checkUpdate').onclick=()=>send('checkUpdate')
+   $('#installUpdate').onclick=()=>send('installUpdate')
+   $('#viewRelease').onclick=()=>{if(state?.update?.url)send('open',state.update.url)}
    sessionControls(page)
 
   }
@@ -449,7 +457,22 @@ function streamBorderColours(){
 function appearance(s){
  const p=s.prefs,b=document.body
  renderCustomTools(p.toolbar_config||'')
- for(const picker of all('.enginePicker'))picker.title='Change search engine · '+p.engine
+ for(const picker of all('.enginePicker')){
+  picker.title='Search engine: '+p.engine+' (click to switch)'
+  if(engineIcons[p.engine]){
+   const badge=picker.querySelector('.pickerLogo')||document.createElement('span')
+   badge.className='pickerLogo'
+   let img=badge.querySelector('img')
+   if(!img){img=document.createElement('img');img.alt='';img.width=img.height=14;badge.append(img)}
+   const src=engineLogoSrc(p.engine)
+   if(img.src!==src)img.src=src
+   if(!badge.isConnected){
+    const searchSpan=picker.querySelector('span:first-child')
+    if(searchSpan&&picker.closest('#search'))searchSpan.replaceWith(badge)
+    else picker.prepend(badge)
+   }
+  }
+ }
  applyToolbar(p)
  applyQuickEditor(p)
  updateShortcutEditor(p)
@@ -497,7 +520,7 @@ function appearance(s){
   if(k==='save_previews'||k==='unload_idle'||k==='music_memory'||k==='video_low_memory'||k==='popout_quality')c.disabled=!p.saver
   if(k==='steady_playback')c.disabled=!p.saver||(!p.video_low_memory&&!p.music_memory)
   if(k==='tone')c.querySelector('option[value=Custom]').disabled=!s.sound
-  if(k==='remember_sites'||k==='recover_tabs'||k==='startup_restore'||k==='background'||k==='auto_clear_downloads_days'||k==='auto_clear_history_days')c.disabled=!!s.incognito
+  if(k==='remember_sites'||k==='recover_tabs'||k==='startup_restore'||k==='background'||k==='auto_clear_downloads_days'||k==='auto_clear_history_days'||k==='auto_update')c.disabled=!!s.incognito
   if(k==='idm_min_mb')c.disabled=!!s.incognito
   if(k==='winrar_extract')c.disabled=!s.winrarAvailable||!!s.incognito||p.protect_downloads
   if(k==='winrar_delete')c.disabled=!s.winrarAvailable||!!s.incognito||!p.winrar_extract||p.protect_downloads
@@ -507,7 +530,40 @@ function appearance(s){
  const wrNote=$('[data-pref=winrar_extract]')?.closest('.row')?.querySelector('p')
  if(wrNote)wrNote.textContent=s.incognito?'Auto-extraction is off in Incognito.':s.winrarAvailable?'Using '+(s.extractorName||'WinRAR')+'. Silently extracts .rar, .zip and .7z downloads (non-IDM) into a dedicated subfolder in the background.':'Neither WinRAR nor 7-Zip was detected on this PC. Install one to enable background extraction.'
  if(!state||state.extensions!==s.extensions)refreshExtensions(s)
+ if(s.update)syncUpdateUI(s)
  if(state?.prefs.compact!==p.compact)landscape()
+}
+function syncUpdateUI(s){
+ const u=s.update||{}
+ const head=$('#updateHeading'),noteEl=$('#updateNote'),checkBtn=$('#checkUpdate'),instBtn=$('#installUpdate'),relBtn=$('#viewRelease')
+ if(head)head.textContent='Naut v'+(u.current||'0.2.3')
+ if(noteEl){
+  if(u.phase==='checking')noteEl.textContent='Checking GitHub Releases…'
+  else if(u.phase==='downloading')noteEl.textContent='Downloading Naut v'+u.version+'… '+(u.progress||0)+'%'
+  else if(u.phase==='available')noteEl.textContent=(u.title||('Naut v'+u.version))+' is ready to install.'
+  else if(u.phase==='upToDate')noteEl.textContent=u.message||'You are on the latest release.'
+  else if(u.phase==='error')noteEl.textContent=u.message||'Could not check for updates.'
+  else noteEl.textContent='Automatic updates pull verified builds from github.com/0endd/Naut.'
+ }
+ if(checkBtn)checkBtn.disabled=!!s.incognito||u.phase==='checking'||u.phase==='downloading'
+ if(instBtn){
+  instBtn.hidden=u.phase!=='available'&&u.phase!=='downloading'
+  instBtn.disabled=u.phase==='downloading'
+  instBtn.textContent=u.phase==='downloading'?'Updating… '+(u.progress||0)+'%':'Update & restart'
+ }
+ if(relBtn)relBtn.hidden=!u.url
+ const banner=$('#updateBanner')
+ if(banner){
+  const show=!s.incognito&&!u.dismissed&&(u.phase==='available'||u.phase==='downloading')
+  banner.hidden=!show
+  if(show){
+   $('#updateBannerText').textContent=u.phase==='downloading'
+    ?'Downloading Naut v'+u.version+'… '+(u.progress||0)+'%'
+    :'Naut v'+u.version+' is available on GitHub.'
+   $('#updateBannerGo').disabled=u.phase==='downloading'
+   $('#updateBannerGo').textContent=u.phase==='downloading'?(u.progress||0)+'%':'Update & restart'
+  }
+ }
 }
 let clockTimer
 function syncClock(){

@@ -1,5 +1,5 @@
 function quickLinks(p){
- return p.quick_links??[{name:'Vencord',url:'https://discord.com/channels/@me'},{name:'FMHY',url:'https://fmhy.net/storage'}]
+ return p.quick_links??[{name:'Vencord',url:'https://discord.com/channels/@me'},{name:'FMHY',url:'https://fmhy.net/'}]
 }
 function saveLinks(links){
  change('quick_links',links)

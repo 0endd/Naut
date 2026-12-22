@@ -117,7 +117,11 @@ function fillDownloads(menu,place){
      row.append(b)
      return b
     }
-    if(r.status==='Complete'||r.status==='Saved on disk'||r.status==='Extracted'||r.status==='Extract failed')add('show','folder',r.status==='Extracted'?'Open extracted folder':'Show in folder')
+    if(r.status==='Complete'||r.status==='Saved on disk'||r.status==='Extracted'||r.status==='Extract failed'){
+     add('show','folder',r.status==='Extracted'?'Open extracted folder':'Show in folder')
+     const del=add('delete','trash','Delete file')
+     del.className='deleteBtn'
+    }
     if(r.status==='Blocked'){
      const cfg=document.createElement('button')
      cfg.type='button'

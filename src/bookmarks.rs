@@ -114,6 +114,31 @@ impl Index {
         )
     }
 
+    pub fn menu_ordered<'a>(
+        &'a self,
+        lib: &'a Library,
+        folder: &Folder,
+        order: &[Folder],
+    ) -> (Vec<&'a Bookmark>, Vec<usize>) {
+        let (links, raw_children) = self.menu(lib, folder);
+        let mut children = raw_children.to_vec();
+        if !order.is_empty() && children.len() > 1 {
+            let priority: HashMap<_, _> = order
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, path)| (path, i))
+                .collect();
+            children.sort_by_key(|&id| {
+                priority
+                    .get(&lib.folders[id])
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        (links, children)
+    }
+
     pub fn catalog<'a>(
         &self,
         lib: &'a Library,
