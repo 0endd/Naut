@@ -7,7 +7,7 @@ edition = "2024"
 bcdec_rs = "0.2.1"
 winreg = "0.56"
 rfd = "0.16"
-rusqlite = {version = "0.32", features=["bundled"]}
+rusqlite = {version="0.42", features=["bundled"]}
 html5ever = "0.40"
 csv = "1.4"
 tempfile = "3"
@@ -28,6 +28,10 @@ zeroize = "1.9.2"
 ring = "0.17"
 prost = "0.14"
 spki = "0.7"
+arti-client = { version = "0.49", features = ["onion-service-client"] }
+tor-rtcompat = "0.49"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
 [build-dependencies]
 image = {version="0.25.10",default-features=false,features=["png"]}
 ico = "0.6"
