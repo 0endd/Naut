@@ -20,6 +20,7 @@ struct Configuration<'a> {
     muted: bool,
     stream: bool,
     panel: &'a str,
+    tor: crate::tor::Info,
 }
 
 #[derive(Serialize)]
@@ -98,6 +99,7 @@ impl Browser {
             muted: self.muted,
             stream: privacy::protected(self.hwnd()),
             panel: &self.panel,
+            tor: self.tor.info(),
         };
         serde_json::to_string(&config).expect("serializable settings")
     }
