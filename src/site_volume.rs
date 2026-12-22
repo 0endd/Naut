@@ -66,10 +66,7 @@ impl Levels {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        serde_json::to_writer(&mut file, &self.saved)?;
-        file.persist(path)?;
-        Ok(())
+        crate::save_json(path, &self.saved, false)
     }
 }
 

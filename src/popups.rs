@@ -189,8 +189,10 @@ impl Browser {
         tab.volume = self.site_volume.get(&url, tab.private);
         tab.url = url;
         tab.loading = true;
+        let now = Instant::now();
+        tab.last_active = now;
         if !foreground && self.prefs.saver {
-            tab.sleep_at = Some(Instant::now() + MEMORY_DELAY)
+            tab.sleep_at = Some(now + MEMORY_DELAY)
         }
         self.tabs.push(tab);
         if foreground {

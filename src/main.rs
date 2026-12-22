@@ -78,6 +78,25 @@ use wry::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Proxy = EventLoopProxy<Msg>;
+
+// Serde emits many small writes per entry. Batch them on the window thread,
+// and surface flush errors before replacing the last good file.
+fn save_json(path: &std::path::Path, value: &impl Serialize, pretty: bool) -> Result<()> {
+    use std::io::{BufWriter, Write};
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing data directory")?)?;
+    {
+        let mut out = BufWriter::with_capacity(64 * 1024, &mut file);
+        if pretty {
+            serde_json::to_writer_pretty(&mut out, value)?;
+        } else {
+            serde_json::to_writer(&mut out, value)?;
+        }
+        out.flush()?;
+    }
+    file.persist(path)?;
+    Ok(())
+}
+
 #[derive(Debug)]
 enum Msg {
     StoreReady(std::result::Result<extensions::store::Package, String>),
@@ -112,7 +131,7 @@ enum Msg {
     MediaResult(u64, String),
     VideoActivity(u64),
     VideoProgress(String, f64, f64, bool),
-    IdleCheck(u64, Instant, Option<[i32; 2]>),
+    IdleCheck(u64, Instant, Option<[i32; 2]>, bool),
     Changed(u64, bool), // true for same-document navigation
     Title(u64, String),
     Loading(u64, bool),
@@ -216,6 +235,10 @@ struct Tab {
     direct_navigation: bool,
     #[serde(skip)]
     suspend_after: Option<Instant>,
+    #[serde(skip)]
+    idle_unload_at: Option<Instant>,
+    #[serde(skip)]
+    last_active: Instant,
 }
 impl Tab {
     fn playback_cache_active(&self, prefs: &Settings, now: Instant) -> bool {
@@ -233,14 +256,18 @@ impl Tab {
         !self.private
             && self.page.is_some()
             && !self.loading
-            && (self.video_active(now) || (self.playing && !self.music_site()))
-            && privacy::is_web(&self.url)
+            && (self.video_active(now) || self.playing)
+            && video_progress::supports_url(&self.url)
+    }
+    fn heap_scope(&self) -> Option<(bool, url::Origin)> {
+        privacy::web_url(&self.url).map(|url| (self.private, url.origin()))
     }
     fn music_site(&self) -> bool {
         self.url.starts_with("https://music.youtube.com/")
             || self.url.starts_with("https://open.spotify.com/")
     }
     fn resume_foreground(&mut self) {
+        self.idle_unload_at = None;
         if let Some(page) = &self.page {
             if self.reduced {
                 wake(page);
@@ -299,6 +326,8 @@ impl Tab {
             restore_scroll: None,
             direct_navigation: false,
             suspend_after: None,
+            idle_unload_at: None,
+            last_active: Instant::now(),
         }
     }
 }
@@ -393,7 +422,10 @@ struct Browser {
     prune_at: Option<Instant>,
     startup_cleanup: Option<Instant>,
     resident_trim_at: Option<Instant>,
+    unloaded_origin: Option<(bool, url::Origin)>,
+    last_shared_cleanup: Option<Instant>,
     last_resident_trim: Option<Instant>,
+    memory_watch_at: Option<Instant>,
 }
 
 fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
@@ -405,10 +437,27 @@ fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
 
 const MEMORY_DELAY: Duration = Duration::from_secs(3);
 const WARM_RENDERER_LIFETIME: Duration = Duration::from_secs(8);
-const RESIDENT_SETTLE_TIME: Duration = Duration::from_secs(20);
-const RESIDENT_TRIM_COOLDOWN: Duration = Duration::from_secs(60);
+const RESIDENT_SETTLE_TIME: Duration = Duration::from_secs(10);
+const RESIDENT_TRIM_COOLDOWN: Duration = Duration::from_secs(30);
+const MEMORY_WATCH_INTERVAL: Duration = Duration::from_secs(15);
+const WATCHDOG_SOFT_MB: u64 = 520;
+const WATCHDOG_HARD_MB: u64 = 780;
 const VIDEO_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const VIDEO_ACTIVITY_LIFETIME: Duration = Duration::from_secs(24);
+
+fn memory_watch_due(deadline: &mut Option<Instant>, eligible: bool, now: Instant) -> bool {
+    // Never feed an expired deadline back to WaitUntil when saver is off.
+    if !eligible {
+        *deadline = None;
+        return false;
+    }
+    let at = deadline.get_or_insert(now + MEMORY_WATCH_INTERVAL);
+    if *at > now {
+        return false;
+    }
+    *at = now + MEMORY_WATCH_INTERVAL;
+    true
+}
 fn has_memory_headroom() -> bool {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX {
@@ -459,13 +508,8 @@ fn sleep_silent(p: &WebView) -> bool {
         let Ok(idle) = p.webview().cast::<ICoreWebView2_3>() else {
             return false;
         };
-        // Compact the inactive page once, just before suspending it. Eligible
-        // pages that are discarded directly never go through this path.
-        let _ = p.webview().CallDevToolsProtocolMethod(
-            windows::core::w!("HeapProfiler.collectGarbage"),
-            windows::core::w!("{}"),
-            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
-        );
+        // TrySuspend lets the runtime release page resources without forcing
+        // another full heap collection on a potentially shared renderer.
         idle.TrySuspend(&webview2_com::TrySuspendCompletedHandler::create(Box::new(
             |_, _| Ok(()),
         )))
@@ -535,7 +579,7 @@ impl Browser {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        if tab.private || tab.loading || !privacy::is_web(&tab.url) {
+        if tab.private || tab.loading || !video_progress::supports_url(&tab.url) {
             return;
         }
         let Some(page) = &tab.page else {
@@ -595,15 +639,16 @@ impl Browser {
             if is_suspended(page) {
                 continue;
             }
-            let has_web = privacy::is_web(&tab.url)
-                || page.url().ok().is_some_and(|u| privacy::is_web(&u));
-            if !has_web {
+            if !video_progress::supports_url(&tab.url)
+                && (privacy::is_web(&tab.url)
+                    || !page.url().ok().is_some_and(|u| video_progress::supports_url(&u)))
+            {
                 continue;
             }
             let tx = tx.clone();
             if page
                 .evaluate_script_with_callback(
-                    "window[Symbol.for('naut.vpRead')]?.()||null",
+                    "window[Symbol.for('naut.vpRead')]?.(true)||null",
                     move |value| {
                         let _ = tx.send(value);
                     },
@@ -896,7 +941,7 @@ impl Browser {
     }
     fn set_ui_low(&self, low: bool) {
         let low = low || self.tray.is_some();
-        if self.ui_low.replace(low) == low {
+        if self.ui_low.get() == low {
             return;
         }
         let level = if low {
@@ -904,7 +949,9 @@ impl Browser {
         } else {
             wry::MemoryUsageLevel::Normal
         };
-        let _ = self.ui.set_memory_usage_level(level);
+        if self.ui.set_memory_usage_level(level).is_ok() {
+            self.ui_low.set(low);
+        }
     }
     fn sync_ui_memory(&self) {
         // When every visible WebView requests Low, WebView2 can evict the
@@ -1120,13 +1167,15 @@ impl Browser {
             self.capture_video_progress_tab(self.active);
             // A speculative blank view holds no navigation or page state.
             // Don't keep it behind the next tab while its media starts up.
+            let now = Instant::now();
             let old = &mut self.tabs[self.active];
+            old.last_active = now;
             if self.prefs.saver && old.url.is_empty() && old.warm_until.take().is_some() {
                 old.page = None;
                 old.reduced = false;
                 old.sleep_at = None;
             }
-            self.schedule_resident_trim(Instant::now());
+            self.schedule_resident_trim(now);
         }
         if self.active != i
             && let Some(p) = self.page()
@@ -1172,6 +1221,8 @@ impl Browser {
         }
         self.tabs[i].sleep_at = None;
         self.tabs[i].suspend_after = None;
+        self.tabs[i].idle_unload_at = None;
+        self.tabs[i].last_active = Instant::now();
         self.active = i;
         if self.tabs[i].unloaded {
             let url = self.tabs[i].url.clone();
@@ -1204,6 +1255,11 @@ impl Browser {
         }
         if let Ok(page) = self.create_page(tab.id, false) {
             self.prepare_at = None;
+            if self.prefs.saver {
+                // This speculative page is still blank. navigate_at restores
+                // the normal level before the first real navigation.
+                let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Low);
+            }
             let tab = &mut self.tabs[self.active];
             tab.page = Some(page);
             tab.warm_until = Some(Instant::now() + WARM_RENDERER_LIFETIME);
@@ -1312,6 +1368,29 @@ impl Browser {
             self.sync_ui_memory();
         }
     }
+    // Only a page that passed the idle check can be discarded early.
+    // Let the standard discard path recheck playback, visibility and downloads.
+    fn check_memory_watch(&mut self, now: Instant) {
+        let eligible = self.prefs.saver && self.prefs.unload_idle
+            && self.tabs.iter().any(|t| t.idle_unload_at.is_some());
+        if !memory_watch_due(&mut self.memory_watch_at, eligible, now)
+            || !self.can_trim_profile()
+        {
+            return;
+        }
+        let mb = self.total_working_set_mb();
+        if mb < WATCHDOG_SOFT_MB {
+            return;
+        }
+        let keep = usize::from(mb < WATCHDOG_HARD_MB);
+        let mut candidates: Vec<_> = self.tabs.iter_mut()
+            .filter(|t| t.idle_unload_at.is_some() && !t.playing && !t.loading && !t.video_active(now))
+            .collect();
+        candidates.sort_unstable_by_key(|t| std::cmp::Reverse(t.last_active));
+        for tab in candidates.into_iter().skip(keep) {
+            tab.idle_unload_at = Some(now);
+        }
+    }
     fn schedule_resident_trim(&mut self, now: Instant) {
         if self.prefs.saver && self.tray.is_none() && !self.window.is_minimized() {
             let settled = now + RESIDENT_SETTLE_TIME;
@@ -1334,34 +1413,22 @@ impl Browser {
         }
         self.resident_trim_at = None;
         if self.can_reclaim_memory() {
-            // Active browser, GPU and playback pages refault immediately after
-            // a working-set trim. Only reclaim exclusively suspended renderers.
-            self.trim_suspended_renderers(now);
+            let hidden_or_min = self.tray.is_some() || self.window.is_minimized();
+            self.trim_idle_processes(now, hidden_or_min);
             self.last_resident_trim = Some(now);
         }
+        self.unloaded_origin = None;
     }
     fn check_background(&mut self) -> ControlFlow {
         let now = Instant::now();
         self.popups.expire(now);
         self.check_listening(now);
-        // Release transient first-run allocations only on an idle blank window.
-        // Never evict live site caches or touch a shared profile during playback.
+        // Release unused first-run allocations after loading has settled.
         if self.startup_cleanup.is_some_and(|at| at <= now) {
             self.startup_cleanup = None;
-            if self.prefs.saver && self.player.is_none() && self.tray.is_none()
-                && self.prepared.is_none() && self.private.is_none()
-                && self.tabs.iter().all(|t| t.url.is_empty() && t.page.is_none())
-                && self.can_reclaim_memory()
-            {
-                unsafe {
-                    let _ = self.ui.webview().CallDevToolsProtocolMethod(
-                        windows::core::w!("Memory.simulatePressureNotification"),
-                        windows::core::w!(r#"{"level":"critical"}"#),
-                        &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(
-                            Box::new(|_, _| Ok(())),
-                        ),
-                    );
-                }
+            if self.can_reclaim_memory() {
+                self.trim_idle_processes(now, self.tray.is_some() || self.window.is_minimized());
+                self.last_resident_trim = Some(now);
             }
         }
         if self.prune_at.is_some_and(|t| t <= now) {
@@ -1375,7 +1442,7 @@ impl Browser {
         if self.restore_wake_at.is_some_and(|at| at <= now) {
             self.restore_wake_at = None;
             if self.tray.is_none() {
-                wake(&self.ui);
+                self.resume_controls();
                 let _ = self.ui.set_visible(true);
                 if let Some(p) = self.page() {
                     if is_suspended(p) {
@@ -1473,13 +1540,45 @@ impl Browser {
         }
         // Count allocated site pages, excluding spare renderers and discarded tabs.
         let live = self.tabs.iter().filter(|t| t.page.is_some() && !t.url.is_empty()).count();
+        let mut unloaded_any = false;
         for tab in &mut self.tabs {
             if (!hidden && !minimized && tab.id == active_id)
                 || self.player.as_ref().is_some_and(|p| p.source == tab.id)
                 || self.probe.is_some_and(|(id, _)| id == tab.id)
             {
                 tab.sleep_at = None;
+                tab.idle_unload_at = None;
                 continue;
+            }
+            if tab.idle_unload_at.is_some_and(|at| at <= now) {
+                tab.idle_unload_at = None;
+                let transferring = if tab.private {
+                    self.private.as_ref().is_some_and(|p| p.downloads.transferring(tab.id))
+                } else {
+                    self.downloads.transferring(tab.id)
+                };
+                if (hidden || self.prefs.saver)
+                    && self.prefs.unload_idle
+                    && !tab.loading
+                    && !tab.playing
+                    && !tab.video_active(now)
+                    && !transferring
+                    && privacy::is_web(&tab.url)
+                    && tab.page.as_ref().is_some_and(|p| silent(p))
+                {
+                    tab.page = None;
+                    tab.unloaded = true;
+                    tab.playing = false;
+                    tab.has_media = false;
+                    tab.reduced = false;
+                    tab.sleep_at = None;
+                    self.unloaded_origin = tab.heap_scope();
+                    unloaded_any = true;
+                    if hidden && self.park_at.is_none() {
+                        self.park_at = Some(now + Duration::from_secs(1));
+                    }
+                    continue;
+                }
             }
             if let Some(deadline) = tab.sleep_at
                 && deadline <= now
@@ -1508,6 +1607,9 @@ impl Browser {
                         }
                         let _ = p.set_memory_usage_level(wry::MemoryUsageLevel::Low);
                         tab.reduced = true;
+                        if !tab.loading && !tab.has_media && tab.id != active_id {
+                            listening::release_caches(p);
+                        }
                         // Loading may finish before the probe. Recheck eligibility at that time.
                         let early = !hidden && self.prefs.saver && self.prefs.unload_idle
                             && tab.direct_navigation && !tab.has_media;
@@ -1520,24 +1622,29 @@ impl Browser {
                         Some(now+Duration::from_secs(delay))
                     } else if (hidden || self.prefs.saver && tab.id != active_id)
                         && self.prefs.unload_idle
-                        && tab.direct_navigation
                         && !tab.loading
+                        && privacy::is_web(&tab.url)
                         && silent(p)
-                        && matches!(p.can_go_back(), Ok(false))
-                        && matches!(p.can_go_forward(), Ok(false))
                     {
                         let proxy = self.proxy.clone();
                         let id = tab.id;
                         let token = now + Duration::from_secs(60);
                         // A stale reply must never unload a reselected tab.
+                        let script = if hidden {
+                            "(()=>{if(navigator.mediaSession?.playbackState==='playing'||[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended))return true;const s=document[Symbol.for('naut.idlePage')]?.();if(Array.isArray(s))return [1,s[0],s[1]];const d=document[Symbol.for('naut.discardSafe')]?.();return Array.isArray(d)?[0,d[0],d[1]]:null})()"
+                        } else {
+                            "(()=>{const s=document[Symbol.for('naut.idlePage')]?.();if(Array.isArray(s))return [1,s[0],s[1]];const d=document[Symbol.for('naut.discardSafe')]?.();return Array.isArray(d)?[0,d[0],d[1]]:null})()"
+                        };
                         let _ = p.evaluate_script_with_callback(
-                            if hidden {
-                                "navigator.mediaSession?.playbackState==='playing'||[...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended)||document[Symbol.for('naut.idlePage')]?.()"
-                            }else{"document[Symbol.for('naut.idlePage')]?.()"},
+                            script,
                             move |value| {
-                                if value=="true"{return}
-                                let pos = serde_json::from_str::<[i32; 2]>(&value).ok();
-                                let _ = proxy.send_event(Msg::IdleCheck(id, token, pos));
+                                if value == "true" { return; }
+                                let parsed = serde_json::from_str::<[i32; 3]>(&value).ok();
+                                let (pos, strict) = match parsed {
+                                    Some([flag, x, y]) => (Some([x, y]), flag != 0),
+                                    None => (None, false),
+                                };
+                                let _ = proxy.send_event(Msg::IdleCheck(id, token, pos, strict));
                             },
                         );
                         Some(token)
@@ -1549,14 +1656,21 @@ impl Browser {
                         if minimized && !tab.loading {
                             let _ = p.set_visible(false);
                         }
-                        if !tab.loading && sleep_silent(p) {
+                        if tab.loading {
+                            Some(now + Duration::from_secs(5))
+                        } else if sleep_silent(p) {
                             None
                         } else {
-                            Some(now + Duration::from_secs(60))
+                            Some(now + Duration::from_secs(30))
                         }
                     }
                 });
             }
+        }
+        self.check_memory_watch(now);
+        if unloaded_any {
+            self.resident_trim_at = Some(now + Duration::from_secs(2));
+            self.render();
         }
         self.release_idle_resident_memory(now);
         self.update_video_cache(now);
@@ -1565,7 +1679,7 @@ impl Browser {
         let snap_tick = self.step_dock_snap();
         self.tabs
             .iter()
-            .flat_map(|t| [t.sleep_at, t.warm_until].into_iter().flatten())
+            .flat_map(|t| [t.sleep_at, t.warm_until, t.idle_unload_at].into_iter().flatten())
             .chain(self.popups.deadline())
             .chain(self.prepare_at)
             .chain(self.listening.deadline())
@@ -1574,6 +1688,7 @@ impl Browser {
             .chain(self.prune_at)
             .chain(self.startup_cleanup)
             .chain(self.resident_trim_at)
+            .chain(self.memory_watch_at)
             .chain(video_hint)
             .chain(audio_grace)
             .chain(self.site_volume.deadline)
@@ -1587,6 +1702,7 @@ impl Browser {
             .unwrap_or(ControlFlow::Wait)
     }
     fn install_link_menu(&self, page: &WebView) -> Result<()> {
+        let owner = self.hwnd();
         let env = page.environment().cast::<ICoreWebView2Environment9>()?;
         let mut token = 0;
         unsafe {
@@ -1624,7 +1740,7 @@ impl Browser {
                             clean_cmd.add_CustomItemSelected(
                                 &webview2_com::CustomItemSelectedEventHandler::create(Box::new(
                                     move |_, _| {
-                                        let _ = privacy::copy_to_clipboard(&clean);
+                                        let _ = privacy::copy_to_clipboard(owner, &clean);
                                         Ok(())
                                     },
                                 )),
@@ -1954,16 +2070,19 @@ impl Browser {
             tab.audio_grace_until = None;
         }
         tab.unloaded = false;
+        tab.idle_unload_at = None;
         tab.direct_navigation = true;
         tab.volume = level;
         tab.url = url;
         tab.colour = colour;
         tab.loading = true;
+        let now = Instant::now();
+        tab.last_active = now;
         if foreground {
             self.layout();
             self.focus();
         } else if self.prefs.saver {
-            tab.sleep_at = Some(Instant::now() + MEMORY_DELAY);
+            tab.sleep_at = Some(now + MEMORY_DELAY);
         }
         Ok(())
     }
@@ -1992,18 +2111,21 @@ impl Browser {
         self.select(idx);
         self.navigate(url)
     }
-    fn store_library(&mut self, mut library: Library) -> Result<()> {
-        library.rebuild_paths();
+    fn save_library_in_place(&mut self) -> Result<()> {
+        self.library.rebuild_paths();
+        self.library.folders.shrink_to_fit();
+        self.library.marks.shrink_to_fit();
+        self.library.history.shrink_to_fit();
+        self.library.tabs.shrink_to_fit();
         let tmp = self.path.with_extension("tmp");
         {
             use std::io::Write;
             let mut out = std::io::BufWriter::with_capacity(65536, fs::File::create(&tmp)?);
-            serde_json::to_writer(&mut out, &library)?;
+            serde_json::to_writer(&mut out, &self.library)?;
             out.flush()?;
         }
         fs::rename(tmp, &self.path)?;
-        self.bookmarks = bookmarks::Index::new(&library);
-        self.library = library;
+        self.bookmarks = bookmarks::Index::new(&self.library);
         let _ = icons::save(
             &self.path.with_file_name(icons::FILE),
             &self.icons,
@@ -2013,6 +2135,28 @@ impl Browser {
         self.revision += 1;
         self.layout();
         Ok(())
+    }
+    fn mutate_marks_and_folders<T, F>(&mut self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut Library) -> Result<T>,
+    {
+        // Only clone bookmarks and folder paths — never duplicate tens of thousands of
+        // imported history entries on every bookmark edit or drag.
+        let mut scratch = Library {
+            folders: self.library.folders.clone(),
+            marks: self.library.marks.clone(),
+            history: Vec::new(),
+            tabs: Vec::new(),
+        };
+        let out = f(&mut scratch)?;
+        self.library.folders = scratch.folders;
+        self.library.marks = scratch.marks;
+        self.save_library_in_place()?;
+        Ok(out)
+    }
+    fn store_library(&mut self, library: Library) -> Result<()> {
+        self.library = library;
+        self.save_library_in_place()
     }
     fn library_rows(&self, kind: &str) -> &[Bookmark] {
         match kind {
@@ -2084,6 +2228,11 @@ impl Browser {
                     self.warning = format!("Could not import cookies. {e}");
                 }
             }
+            let _ = self
+                .blocker
+                .anchor()
+                .set_memory_usage_level(wry::MemoryUsageLevel::Low);
+            let _ = sleep_silent(self.blocker.anchor());
         }
         if selection[4] && !self.pending.logins.is_empty() {
             match logins::merge_entries(&self.pending.logins, &logins_target) {
@@ -2128,10 +2277,7 @@ impl Browser {
     }
     fn save_settings(&self) -> Result<()> {
         let target = self.path.with_file_name("settings.json");
-        let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap())?;
-        serde_json::to_writer_pretty(&mut tmp, &self.prefs)?;
-        tmp.persist(target)?;
-        Ok(())
+        save_json(&target, &self.prefs, true)
     }
     fn handle(&mut self, msg: Msg) -> Result<bool> {
         match msg {
@@ -2228,7 +2374,7 @@ impl Browser {
                     self.hide_inactive_tab(tab_id);
                 }
             }
-            Msg::IdleCheck(id, token, scroll) => {
+            Msg::IdleCheck(id, token, scroll, strict) => {
                 if (!self.prefs.saver && self.tray.is_none())
                     || !self.prefs.unload_idle
                     || (self.tray.is_none() && self.tabs[self.active].id == id)
@@ -2237,6 +2383,13 @@ impl Browser {
                 {
                     return Ok(false);
                 }
+                let live_count = self
+                    .tabs
+                    .iter()
+                    .filter(|t| t.page.is_some() && !t.url.is_empty())
+                    .count();
+                let in_tray = self.tray.is_some();
+                let mut unloaded_now = false;
                 if let Some(tab) = self
                     .tabs
                     .iter_mut()
@@ -2255,7 +2408,7 @@ impl Browser {
                         tab.sleep_at = tab.video_active_until;
                         return Ok(false);
                     }
-                    if self.tray.is_none()
+                    if !in_tray
                         && scroll.is_none()
                         && tab.suspend_after.is_some_and(|d| d > Instant::now())
                     {
@@ -2264,7 +2417,8 @@ impl Browser {
                         tab.sleep_at = tab.suspend_after.take();
                         return Ok(false);
                     }
-                    if scroll.is_some()
+                    if strict
+                        && scroll.is_some()
                         && tab.direct_navigation
                         && privacy::is_web(&tab.url)
                         && page.url().is_ok_and(|url| url == tab.url)
@@ -2274,16 +2428,35 @@ impl Browser {
                         tab.restore_scroll = scroll;
                         tab.page = None;
                         tab.unloaded = true;
-                        if self.tray.is_some() && self.park_at.is_none() {
+                        self.unloaded_origin = tab.heap_scope();
+                        unloaded_now = true;
+                        if in_tray && self.park_at.is_none() {
                             self.park_at = Some(Instant::now() + Duration::from_secs(1));
                         }
                         tab.playing = false;
                         tab.has_media = false;
                         tab.reduced = false;
                         tab.sleep_at = None;
-                    } else if self.tray.is_some() && tab.has_media || sleep_silent(page) {
+                        tab.idle_unload_at = None;
+                    } else if in_tray && tab.has_media || sleep_silent(page) {
                         tab.sleep_at = None;
+                        if scroll.is_some() && privacy::is_web(&tab.url) && !(in_tray && tab.has_media) {
+                            tab.restore_scroll = scroll;
+                            let grace = if in_tray {
+                                15
+                            } else if live_count >= 4 {
+                                6
+                            } else if live_count == 3 {
+                                12
+                            } else {
+                                40
+                            };
+                            tab.idle_unload_at = Some(Instant::now() + Duration::from_secs(grace));
+                        }
                     }
+                }
+                if unloaded_now {
+                    self.resident_trim_at = Some(Instant::now() + Duration::from_secs(2));
                 }
             }
             Msg::FullScreen(id, true) => self.enter_page_fullscreen(id),
@@ -2455,6 +2628,11 @@ impl Browser {
             }
             Msg::Shortcut(id, op) => {
                 if self.tabs[self.active].id == id {
+                    // Focus the address bar before the next keystroke. A second
+                    // queued command can put a fast Ctrl+V back in the site.
+                    if op == "address" {
+                        return self.handle(Msg::Command(op.into(), String::new()));
+                    }
                     send(&self.proxy, op, "");
                 }
             }
@@ -3232,6 +3410,14 @@ impl Browser {
                                 }
                             }
                         }
+                        if (self.prefs.saver && !prefs.saver)
+                            || (self.prefs.unload_idle && !prefs.unload_idle)
+                        {
+                            for tab in &mut self.tabs {
+                                tab.idle_unload_at = None;
+                                tab.suspend_after = None;
+                            }
+                        }
                         if self.prefs.saver != prefs.saver || self.prefs.signals != prefs.signals {
                             for (i, t) in self.tabs.iter_mut().enumerate() {
                                 if let Some(p) = &t.page {
@@ -3348,6 +3534,7 @@ impl Browser {
                         if saver_changed {
                             let now = Instant::now();
                             self.resident_trim_at = None;
+                            self.unloaded_origin = None;
                             self.schedule_resident_trim(now);
                         }
                         if self.prefs.resume_video && !self.incognito {
@@ -3945,13 +4132,13 @@ impl Browser {
                             after: bool,
                         }
                         let req: MoveMark = serde_json::from_str(&arg)?;
-                        let mut lib = self.library.clone();
-                        let target = req
-                            .target_url
-                            .as_deref()
-                            .zip(req.target_folder.as_ref());
-                        lib.move_mark(&req.url, &req.from, req.dest, target, req.after)?;
-                        self.store_library(lib)?;
+                        self.mutate_marks_and_folders(|lib| {
+                            let target = req
+                                .target_url
+                                .as_deref()
+                                .zip(req.target_folder.as_ref());
+                            lib.move_mark(&req.url, &req.from, req.dest, target, req.after)
+                        })?;
                     }
                     "moveFolder" => {
                         #[derive(Deserialize)]
@@ -3964,58 +4151,58 @@ impl Browser {
                             after: bool,
                         }
                         let req: MoveFolder = serde_json::from_str(&arg)?;
-                        let mut lib = self.library.clone();
-                        let old_source = req.source.clone();
-                        let moved = lib.move_folder(req.source, req.dest_parent.clone())?;
                         let order_path = self.path.with_file_name("toolbar-order.json");
-                        let mut order: Vec<Folder> = fs::read(&order_path)
-                            .ok()
-                            .and_then(|b| serde_json::from_slice(&b).ok())
-                            .unwrap_or_default();
-                        if old_source != moved {
-                            for p in &mut order {
-                                if p.starts_with(&old_source) {
-                                    p.splice(..old_source.len(), moved.iter().cloned());
+                        self.mutate_marks_and_folders(|lib| {
+                            let old_source = req.source.clone();
+                            let moved = lib.move_folder(req.source, req.dest_parent.clone())?;
+                            let mut order: Vec<Folder> = fs::read(&order_path)
+                                .ok()
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                                .unwrap_or_default();
+                            if old_source != moved {
+                                for p in &mut order {
+                                    if p.starts_with(&old_source) {
+                                        p.splice(..old_source.len(), moved.iter().cloned());
+                                    }
                                 }
                             }
-                        }
-                        lib.rebuild_paths();
-                        // Ensure all sibling folders under dest_parent exist in order in their current relative sequence.
-                        let siblings: Vec<Folder> = lib
-                            .folders
-                            .iter()
-                            .filter(|f| {
-                                f.len() == req.dest_parent.len() + 1
-                                    && f[..req.dest_parent.len()] == req.dest_parent[..]
-                            })
-                            .cloned()
-                            .collect();
-                        let mut sib_order: Vec<Folder> = order
-                            .iter()
-                            .filter(|f| siblings.contains(f))
-                            .cloned()
-                            .collect();
-                        for s in siblings {
-                            if !sib_order.contains(&s) {
-                                sib_order.push(s);
+                            lib.rebuild_paths();
+                            let siblings: Vec<Folder> = lib
+                                .folders
+                                .iter()
+                                .filter(|f| {
+                                    f.len() == req.dest_parent.len() + 1
+                                        && f[..req.dest_parent.len()] == req.dest_parent[..]
+                                })
+                                .cloned()
+                                .collect();
+                            let mut sib_order: Vec<Folder> = order
+                                .iter()
+                                .filter(|f| siblings.contains(f))
+                                .cloned()
+                                .collect();
+                            for s in siblings {
+                                if !sib_order.contains(&s) {
+                                    sib_order.push(s);
+                                }
                             }
-                        }
-                        sib_order.retain(|f| f != &moved);
-                        if let Some(ref target) = req.target_folder
-                            && let Some(pos) = sib_order.iter().position(|f| f == target)
-                        {
-                            sib_order.insert(pos + usize::from(req.after), moved.clone());
-                        } else {
-                            sib_order.push(moved.clone());
-                        }
-                        order.retain(|f| {
-                            !(f.len() == req.dest_parent.len() + 1
-                                && f[..req.dest_parent.len()] == req.dest_parent[..])
-                        });
-                        order.extend(sib_order);
-                        order.retain(|p| lib.folders.contains(p));
-                        let _ = fs::write(&order_path, serde_json::to_vec(&order)?);
-                        self.store_library(lib)?;
+                            sib_order.retain(|f| f != &moved);
+                            if let Some(ref target) = req.target_folder
+                                && let Some(pos) = sib_order.iter().position(|f| f == target)
+                            {
+                                sib_order.insert(pos + usize::from(req.after), moved.clone());
+                            } else {
+                                sib_order.push(moved.clone());
+                            }
+                            order.retain(|f| {
+                                !(f.len() == req.dest_parent.len() + 1
+                                    && f[..req.dest_parent.len()] == req.dest_parent[..])
+                            });
+                            order.extend(sib_order);
+                            order.retain(|p| lib.folders.contains(p));
+                            let _ = fs::write(&order_path, serde_json::to_vec(&order)?);
+                            Ok(())
+                        })?;
                     }
                     "order" => {
                         let order: Vec<Folder> = serde_json::from_str(&arg)?;
@@ -4048,26 +4235,23 @@ impl Browser {
                     "folder" => {
                         let (old, dest, title): (Option<Folder>, Folder, String) =
                             serde_json::from_str(&arg)?;
-                        let mut lib = self.library.clone();
-                        lib.folder_change(old, dest, &title)?;
-                        self.store_library(lib)?;
+                        self.mutate_marks_and_folders(|lib| lib.folder_change(old, dest, &title))?;
                         self.ui.evaluate_script("editorDone()")?;
                     }
                     "dropfolder" => {
-                        let mut lib = self.library.clone();
-                        lib.remove_empty(serde_json::from_str(&arg)?)?;
-                        self.store_library(lib)?;
+                        let path: Folder = serde_json::from_str(&arg)?;
+                        self.mutate_marks_and_folders(|lib| lib.remove_empty(path))?;
                         self.ui.evaluate_script("editorDone()")?;
                     }
                     "edit" => {
                         let (index, m, create): (Option<usize>, Bookmark, bool) =
                             serde_json::from_str(&arg)?;
-                        let mut lib = self.library.clone();
-                        if create && let Some((name, parent)) = m.folder.split_last() {
-                            lib.folder_change(None, parent.to_vec(), name)?;
-                        }
-                        lib.edit_mark(index, m)?;
-                        self.store_library(lib)?;
+                        self.mutate_marks_and_folders(|lib| {
+                            if create && let Some((name, parent)) = m.folder.split_last() {
+                                lib.folder_change(None, parent.to_vec(), name)?;
+                            }
+                            lib.edit_mark(index, m)
+                        })?;
                         self.ui.evaluate_script("editorDone()")?;
                     }
                     "clear" => {
@@ -4209,8 +4393,15 @@ impl Browser {
                             if !value && self.tray.is_some() && !tab.playing {
                                 tab.sleep_at = Some(Instant::now() + Duration::from_secs(2));
                             }
-                            if !value && foreground && self.prefs.saver && !tab.url.is_empty() {
-                                settled = true;
+                            if !value && self.prefs.saver && !tab.url.is_empty() {
+                                if foreground {
+                                    settled = true;
+                                } else {
+                                    let soon = Instant::now() + MEMORY_DELAY;
+                                    if tab.sleep_at.is_none_or(|at| at > soon) {
+                                        tab.sleep_at = Some(soon);
+                                    }
+                                }
                             }
                             sample = !value;
                             // Install before the first interaction, then refresh on load completion.
@@ -4365,14 +4556,14 @@ fn restore_tor_page(
 
 fn browser_arguments(prefs: &Settings) -> String {
     let mut disabled = String::from(
-        "msWebOOUI,msPdfOOUI,msEdgeMouseGestureDefaultEnabled,msEdgeShoppingAssistant,msEdgeSidebarV2,msEdgeCollections,msEdgeWorkspaces,msEdgeDiscover,msEdgeSplitScreen,msEdgeDrop,msEdgeHubApps,msEdgeMiniMenu,msEdgeWebSelect,msEdgeImageEditor,msEdgeVisualSearch,msEdgeCopilot,msEdgePerformanceDetector,msEdgeReadingView,AutofillServerCommunication,InterestFeedContentSuggestions,LiveCaption,Spellcheck,ReadingList,SidePanel,GlobalMediaControls,TabSearch,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,Translate",
+        "msWebOOUI,msPdfOOUI,msEdgeMouseGestureDefaultEnabled,msEdgeShoppingAssistant,msEdgeSidebarV2,msEdgeCollections,msEdgeWorkspaces,msEdgeDiscover,msEdgeSplitScreen,msEdgeDrop,msEdgeHubApps,msEdgeMiniMenu,msEdgeWebSelect,msEdgeImageEditor,msEdgeVisualSearch,msEdgeCopilot,msEdgePerformanceDetector,msEdgeReadingView,msEdgeReadAloud,msEdgeWebCapture,msEdgeSuperDragDrop,msEdgeTranslate,AutofillServerCommunication,AutofillEnableAccountWalletStorage,InterestFeedContentSuggestions,LiveCaption,Spellcheck,ReadingList,SidePanel,GlobalMediaControls,TabSearch,MediaRouter,OptimizationHints,OptimizationGuideModelDownloading,Translate,MediaEngagementBypassAutoplayPolicies,PreloadMediaEngagementData,LensOverlay,PrivacySandboxSettings4",
     );
     let mut enabled = String::from(
-        "ParallelDownloading,QuickIntensiveWakeUpThrottlingAfterLoading,UseDnsHttpsSvcbAlpn,PreconnectToSearch,PartitionAllocMemoryReclaimer",
+        "ParallelDownloading,QuickIntensiveWakeUpThrottlingAfterLoading,UseDnsHttpsSvcbAlpn,PreconnectToSearch,PartitionAllocMemoryReclaimer,UseEcoQoSForBackgroundProcess",
     );
     if prefs.saver {
-        // BFCache keeps multiple full previous DOMs and GPU tile textures resident in RAM.
-        disabled.push_str(",BackForwardCache,SpareRendererForSitePerProcess");
+        // BFCache and Prerender2 keep extra full DOMs, JS heaps, and GPU tile textures resident in RAM.
+        disabled.push_str(",BackForwardCache,SpareRendererForSitePerProcess,Prerender2,NoStatePrefetch");
     } else {
         enabled.push_str(",BackForwardCache");
     }
@@ -4380,7 +4571,7 @@ fn browser_arguments(prefs: &Settings) -> String {
         "--disable-features={disabled} --enable-features={enabled} --disable-domain-reliability --disable-breakpad --disable-crash-reporter --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-speech-api"
     );
     if prefs.saver {
-        browser_args.push_str(" --process-per-site --renderer-process-limit=4 --js-flags=--heap-growing-percent=30 --gpu-program-cache-size-kb=4096");
+        browser_args.push_str(" --process-per-site --renderer-process-limit=3 --num-raster-threads=1 --js-flags=\"--heap-growing-percent=15 --max-semi-space-size=8 --max-old-space-size=512\" --gpu-program-cache-size-kb=2048 --force-gpu-mem-available-mb=64 --max-tiles-for-interest-area=64 --disk-cache-size=67108864 --media-cache-size=33554432");
         if prefs.video_low_memory {
             browser_args.push_str(" --mse-video-buffer-size=64 --mse-audio-buffer-size=8");
         }
@@ -4524,6 +4715,32 @@ fn run() -> Result<()> {
         prefs.wallpaper = Settings::default().wallpaper;
     }
     let session = profile::Profile::open(&data, prefs.remember_sites)?;
+    if !incognito {
+        let sweep_root = data.clone();
+        let active_session = session.path().to_path_buf();
+        std::thread::spawn(move || {
+            let Ok(entries) = fs::read_dir(&sweep_root) else {
+                return;
+            };
+            let cutoff = std::time::SystemTime::now()
+                .checked_sub(Duration::from_secs(3600))
+                .unwrap_or(std::time::UNIX_EPOCH);
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path == active_session {
+                    continue;
+                }
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("Session-")
+                    && entry.metadata().is_ok_and(|m| {
+                        m.is_dir() && m.modified().is_ok_and(|t| t < cutoff)
+                    })
+                {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        });
+    }
     let prepare = (!incognito && prefs.ublock
         && !session
             .path()
@@ -4578,7 +4795,7 @@ fn run() -> Result<()> {
         .with_incognito(true)
         .with_devtools(false)
         .with_browser_accelerator_keys(false)
-        .with_default_context_menus(false)
+        .with_default_context_menus(true)
         .with_background_color((18, 17, 29, 255))
         .with_navigation_handler(move |s| {
             first.replace(false) && (s == "about:blank" || s.starts_with("data:text/html"))
@@ -4605,6 +4822,7 @@ fn run() -> Result<()> {
             .SetAllowExternalDrop(false)?;
     }
     let bindings = bindings::Bindings::new(prefs.key_bindings.clone());
+    controls::install_edit_menu(&ui)?;
     shortcuts(&ui, proxy.clone(), 0, bindings.clone())?;
     let anchor = WebViewBuilder::new()
         .with_environment(ui.environment())
@@ -4774,7 +4992,10 @@ fn run() -> Result<()> {
         prune_at,
         startup_cleanup: Some(Instant::now() + Duration::from_secs(12)),
         resident_trim_at: None,
+        unloaded_origin: None,
+        last_shared_cleanup: None,
         last_resident_trim: None,
+        memory_watch_at: None,
     };
     resize::install(hwnd, Some(app.proxy.clone()));
     app.sync_border();
@@ -4905,7 +5126,7 @@ fn run() -> Result<()> {
                 ..
             } => {
                 if app.tray.is_none() {
-                    wake(&app.ui);
+                    app.resume_controls();
                     let _ = app.ui.set_visible(true);
                     if let Some(p) = app.page() {
                         if is_suspended(p) {
@@ -5017,6 +5238,34 @@ mod ui_test;
 mod perf_tests {
     use super::*;
     #[test]
+    fn memory_watch_cancels_even_an_overdue_wakeup() {
+        let start = Instant::now();
+        let mut deadline = None;
+        assert!(!memory_watch_due(&mut deadline, true, start));
+        assert_eq!(deadline, Some(start + MEMORY_WATCH_INTERVAL));
+        let later = start + MEMORY_WATCH_INTERVAL * 2;
+        assert!(!memory_watch_due(&mut deadline, false, later));
+        assert_eq!(deadline, None);
+        assert!(!memory_watch_due(&mut deadline, true, later));
+        assert!(memory_watch_due(&mut deadline, true, later + MEMORY_WATCH_INTERVAL));
+        assert_eq!(deadline, Some(later + MEMORY_WATCH_INTERVAL * 2));
+    }
+    #[test]
+    fn shared_heap_cleanup_requires_matching_origin_and_profile() {
+        let mut a = Tab::new(1);
+        let mut b = Tab::new(2);
+        assert!(a.heap_scope().is_none());
+        a.url = "https://example.org:443/a".into();
+        b.url = "https://example.org/b".into();
+        assert!(a.heap_scope().is_some());
+        assert_eq!(a.heap_scope(), b.heap_scope());
+        b.private = true;
+        assert_ne!(a.heap_scope(), b.heap_scope());
+        b.private = false;
+        b.url = "https://example.org:444/b".into();
+        assert_ne!(a.heap_scope(), b.heap_scope());
+    }
+    #[test]
     fn playback_cache_grace_respects_expiry_and_settings() {
         let now = Instant::now();
         let mut tab = Tab::new(1);
@@ -5039,7 +5288,15 @@ mod perf_tests {
         let saver_args = browser_arguments(&s);
         assert!(saver_args.contains("UseDnsHttpsSvcbAlpn"));
         assert!(saver_args.contains("PartitionAllocMemoryReclaimer"));
-        assert!(saver_args.contains("--renderer-process-limit=4"));
+        assert!(saver_args.contains("UseEcoQoSForBackgroundProcess"));
+        assert!(saver_args.contains("Prerender2"));
+        assert!(saver_args.contains("--renderer-process-limit=3"));
+        assert!(saver_args.contains("--num-raster-threads=1"));
+        assert!(saver_args.contains("--max-old-space-size=512"));
+        assert!(saver_args.contains("--max-semi-space-size=8"));
+        assert!(saver_args.contains("--force-gpu-mem-available-mb=64"));
+        assert!(saver_args.contains("--max-tiles-for-interest-area=64"));
+        assert!(saver_args.contains("--disk-cache-size=67108864"));
         assert!(saver_args.contains("--mse-video-buffer-size=64"));
         s.video_low_memory=false;
         assert!(!browser_arguments(&s).contains("--mse-"));

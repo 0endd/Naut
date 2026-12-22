@@ -96,10 +96,7 @@ pub fn save(
         .iter()
         .filter(|(k, _)| origins.contains(*k) || shortcuts.contains(*k))
         .collect();
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer(&mut tmp, &kept)?;
-    tmp.persist(path)?;
-    Ok(())
+    crate::save_json(path, &kept, false)
 }
 
 // Read icons only for bookmarked origins. No network lookups or provider API.

@@ -1,7 +1,7 @@
 //! Detect standard profile folders on demand using file names and safe profile metadata.
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -15,6 +15,14 @@ pub struct Source {
     pub data: Vec<&'static str>,
     pub logins: bool,
     pub cookies: bool,
+    pub protected: bool,
+}
+
+#[derive(Default)]
+struct Discovery {
+    roots: HashSet<String>,
+    paths: HashSet<String>,
+    items: Vec<Source>,
 }
 
 pub fn discover() -> Vec<Source> {
@@ -115,7 +123,7 @@ fn is_backup_dir_name(name: &str) -> bool {
         || lower.ends_with(".tmp")
 }
 
-fn is_app_bound_chromium(profile: &Path) -> bool {
+pub(crate) fn is_app_bound_chromium(profile: &Path) -> bool {
     let candidates = [
         Some(profile.join("Local State")),
         profile.parent().map(|p| p.join("Local State")),
@@ -151,8 +159,7 @@ fn identify(
     path: &Path,
     browser: &str,
     names: &HashMap<String, String>,
-    profiles: &mut Vec<Source>,
-    skip_app_bound: bool,
+    profiles: &mut Discovery,
 ) {
     let raw_name = path.file_name().unwrap_or_default().to_string_lossy();
     if matches!(
@@ -164,38 +171,33 @@ fn identify(
     }
     let has = |file: &str| path.join(file).is_file();
     let places = has("places.sqlite");
-    let is_chromium = !places
-        && (has("Bookmarks")
-            || has("History")
-            || has("Network/Cookies")
-            || has("Cookies")
-            || has("Login Data")
-            || has("Login Data For Account"));
-    if skip_app_bound && is_chromium && is_app_bound_chromium(path) {
-        return;
-    }
+    let marks = has("Bookmarks");
+    let history = has("History");
+    let chromium_cookies = has("Network/Cookies") || has("Cookies");
+    let chromium_logins = has("Login Data") || has("Login Data For Account");
+    let is_chromium = !places && (marks || history || chromium_cookies || chromium_logins);
+    let protected = is_chromium && is_app_bound_chromium(path);
     let mut data = vec![];
-    if places || has("Bookmarks") {
+    if places || marks {
         data.push("Bookmarks")
     }
-    if places || has("History") {
+    if places || history {
         data.push("History")
     }
     if crate::import::SESSION_FILES.iter().any(|p| has(p)) || has_chromium_sessions(path) {
         data.push("Saved tabs")
     }
-    let cookies = has("cookies.sqlite") || has("Network/Cookies") || has("Cookies");
+    let cookies = !protected && (has("cookies.sqlite") || chromium_cookies);
     if cookies {
         data.push("Cookies")
     }
-    let logins = has("logins.json") || has("Login Data") || has("Login Data For Account");
+    let logins = !protected && (has("logins.json") || chromium_logins);
     if logins {
         data.push("Logins")
     }
-    let key = normalized_path_key(path);
-    let dup = profiles.iter().any(|s| normalized_path_key(&s.path) == key);
-    if !data.is_empty() && !dup {
-        profiles.push(Source {
+    if (!data.is_empty() || protected) && profiles.paths.insert(normalized_path_key(path)) {
+        profiles.items.push(Source {
+            protected,
             path: path.to_owned(),
             browser: browser.into(),
             name: friendly_name(path, names),
@@ -208,19 +210,19 @@ fn identify(
 
 // Recognise the data format independently of the browser name. Some browsers
 // keep files in the root itself, others have one subdirectory per profile.
-fn collect(root: &Path, browser: &str, profiles: &mut Vec<Source>, skip_app_bound: bool) {
-    if !root.is_dir() {
+fn collect(root: &Path, browser: &str, profiles: &mut Discovery) {
+    if !root.is_dir() || !profiles.roots.insert(normalized_path_key(root)) {
         return;
     }
     let names = chromium_profile_names(root);
-    identify(root, browser, &names, profiles, skip_app_bound);
+    identify(root, browser, &names, profiles);
     for path in children(root) {
-        identify(&path, browser, &names, profiles, skip_app_bound)
+        identify(&path, browser, &names, profiles)
     }
 }
 
 pub fn custom(root: &Path) -> Vec<Source> {
-    let mut profiles = Vec::new();
+    let mut profiles = Discovery::default();
     let browser = root.file_name().unwrap_or_default().to_string_lossy();
     for sub in [
         "",
@@ -233,12 +235,12 @@ pub fn custom(root: &Path) -> Vec<Source> {
         "Browser/TorBrowser/Data/Browser",
         "Application/User Data",
     ] {
-        collect(&root.join(sub), &browser, &mut profiles, false)
+        collect(&root.join(sub), &browser, &mut profiles)
     }
-    profiles
+    profiles.items
 }
 
-fn scan_generic_vendor(vendor: &Path, profiles: &mut Vec<Source>) {
+fn scan_generic_vendor(vendor: &Path, profiles: &mut Discovery) {
     let name = vendor.file_name().unwrap_or_default().to_string_lossy();
     // Skip Naut's own data folders and backup/restore temp directories.
     if matches!(name.as_ref(), "Vesper" | "Naut") || is_backup_dir_name(&name) {
@@ -246,10 +248,10 @@ fn scan_generic_vendor(vendor: &Path, profiles: &mut Vec<Source>) {
     }
     let chromium = vendor.join("User Data");
     if chromium.join("Local State").is_file() {
-        collect(&chromium, &name, profiles, true);
+        collect(&chromium, &name, profiles);
     }
     if vendor.join("profiles.ini").is_file() {
-        collect(&vendor.join("Profiles"), &name, profiles, true);
+        collect(&vendor.join("Profiles"), &name, profiles);
     }
     // Check one level deeper for <Vendor>/<Product>/User Data or profiles.ini
     for child in children(vendor) {
@@ -259,16 +261,16 @@ fn scan_generic_vendor(vendor: &Path, profiles: &mut Vec<Source>) {
         }
         let nested_chromium = child.join("User Data");
         if nested_chromium.join("Local State").is_file() {
-            collect(&nested_chromium, &cname, profiles, true);
+            collect(&nested_chromium, &cname, profiles);
         }
         if child.join("profiles.ini").is_file() {
-            collect(&child.join("Profiles"), &cname, profiles, true);
+            collect(&child.join("Profiles"), &cname, profiles);
         }
     }
 }
 
 fn scan(roaming: Option<&Path>, local: Option<&Path>) -> Vec<Source> {
-    let mut profiles = Vec::new();
+    let mut profiles = Discovery::default();
     for (base, roots) in [
         (
             roaming,
@@ -340,10 +342,11 @@ fn scan(roaming: Option<&Path>, local: Option<&Path>) -> Vec<Source> {
     ] {
         let Some(base) = base else { continue };
         for &(browser, path) in roots {
-            collect(&base.join(path), browser, &mut profiles, true)
+            collect(&base.join(path), browser, &mut profiles)
         }
-        // Check standard browser layouts for other brands without recursively
-        // searching personal documents.
+    }
+    // Prefer branded names when the same folder also matches a generic layout.
+    for base in [roaming, local].into_iter().flatten() {
         for vendor in children(base) {
             scan_generic_vendor(&vendor, &mut profiles);
         }
@@ -356,27 +359,24 @@ fn scan(roaming: Option<&Path>, local: Option<&Path>) -> Vec<Source> {
                     &pkg.join("LocalCache/Roaming/Mozilla/Firefox/Profiles"),
                     "Firefox (Store)",
                     &mut profiles,
-                    true,
                 )
             } else if name.starts_with("TheBrowserCompany.Arc") {
                 collect(
                     &pkg.join("LocalCache/Local/Arc/User Data"),
                     "Arc",
                     &mut profiles,
-                    true,
                 )
             } else if name.starts_with("TheBrowserCompany.Dia") {
                 collect(
                     &pkg.join("LocalCache/Local/Dia/User Data"),
                     "Dia",
                     &mut profiles,
-                    true,
                 )
             }
         }
     }
-    profiles.sort_by(|a, b| (&a.browser, &a.name).cmp(&(&b.browser, &b.name)));
-    profiles
+    profiles.items.sort_by(|a, b| (&a.browser, &a.name).cmp(&(&b.browser, &b.name)));
+    profiles.items
 }
 
 #[derive(Debug, Serialize)]
@@ -533,6 +533,30 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn protected_chromium_profiles_remain_visible_and_import_bookmarks() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        for sub in ["Google/Chrome", "Microsoft/Edge", "BraveSoftware/Brave-Browser"] {
+            let root = temp.path().join(sub).join("User Data");
+            let profile = root.join("Default");
+            fs::create_dir_all(&profile)?;
+            fs::write(root.join("Local State"), r#"{"os_crypt":{"app_bound_encrypted_key":"test"},"profile":{"info_cache":{"Default":{"name":"Work"}}}}"#)?;
+            fs::write(profile.join("Bookmarks"), r#"{"roots":{"bookmark_bar":{"children":[{"url":"https://example.org","name":"Test"}]}}}"#)?;
+            fs::write(profile.join("Login Data"), "synthetic")?;
+        }
+        let sources = scan(None, Some(temp.path()));
+        assert_eq!(sources.iter().map(|s| s.browser.as_str()).collect::<Vec<_>>(), ["Brave", "Chrome", "Edge"]);
+        for source in sources {
+            assert_eq!(source.name, "Work (Default)");
+            assert!(source.protected);
+            assert_eq!(source.data, ["Bookmarks"]);
+            let mut pending = crate::import::PendingImport::default();
+            pending.stage(None, &source.path, &crate::Library::default(), &temp.path().join("unused"), "")?;
+            assert_eq!(pending.library.marks.len(), 1);
+            assert!(pending.logins.is_empty() && pending.cookies.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
     fn only_supported_profiles_and_no_paths_in_ui() -> crate::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -547,6 +571,8 @@ mod tests {
             "Google/Chrome/User Data/Profile 2/Bookmarks",
             "Microsoft/Edge/User Data/Default/Login Data",
             "BraveSoftware/Brave-Browser/User Data/Default/Bookmarks",
+            "BraveSoftware/Brave-Browser/User Data/Default/Network/Cookies",
+            "BraveSoftware/Brave-Browser/User Data/Default/Login Data",
             "Google/Chrome/User Data/System Profile/History",
             "unrelated/places.sqlite",
         ] {
@@ -554,23 +580,27 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, "synthetic")?;
         }
-        // Brave uses Windows App-Bound Encryption -> must be excluded from direct-import list.
+        // Protection applies to secrets, not to the profile's bookmarks.
         fs::write(
             root.join("BraveSoftware/Brave-Browser/User Data/Local State"),
             r#"{"os_crypt":{"app_bound_encrypted_key":"QVBQQg=="}}"#,
         )?;
         let profiles = scan(Some(root), Some(root));
-        assert_eq!(profiles.len(), 3);
-        assert!(profiles.iter().all(|p| p.browser != "Brave" && !p.browser.contains("before-restore")));
+        assert_eq!(profiles.len(), 4);
+        assert!(profiles.iter().all(|p| !p.browser.contains("before-restore")));
+        let brave = &profiles[0];
+        assert_eq!(brave.browser, "Brave");
+        assert!(brave.protected && !brave.cookies && !brave.logins);
+        assert_eq!(brave.data, ["Bookmarks"]);
         assert_eq!(profiles.iter().filter(|p| p.browser.eq_ignore_ascii_case("librewolf")).count(), 1);
         assert_eq!(
-            profiles[2].data,
+            profiles[3].data,
             ["Bookmarks", "History", "Saved tabs", "Cookies", "Logins"]
         );
-        assert!(profiles[2].logins && profiles[2].cookies);
-        assert_eq!(profiles[0].data, ["Bookmarks"]);
-        assert!(!profiles[0].logins && !profiles[0].cookies);
-        assert!(profiles[1].logins && profiles[1].data == ["Logins"]);
+        assert!(profiles[3].logins && profiles[3].cookies);
+        assert_eq!(profiles[1].data, ["Bookmarks"]);
+        assert!(!profiles[1].logins && !profiles[1].cookies);
+        assert!(profiles[2].logins && profiles[2].data == ["Logins"]);
         let json = serde_json::to_string(&profiles)?;
         assert!(!json.contains("path") && !json.contains("synthetic"));
         assert!(scan(None, None).is_empty());

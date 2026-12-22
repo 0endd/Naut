@@ -146,32 +146,47 @@ fn primary_label(host: &str) -> &str {
 
 /// Bounded Damerau-Levenshtein distance (handles insertions, deletions, substitutions, and adjacent transpositions).
 fn edit_distance_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (m, n) = (a.len(), b.len());
+    // Most title words are nowhere near the query length. Reject them
+    // before allocating, and keep the three short edit rows on the stack.
+    let (m, n) = (a.chars().count(), b.chars().count());
     if m.abs_diff(n) > max_dist {
         return None;
     }
-    let mut prev2 = vec![0usize; n + 1];
-    let mut prev = (0..=n).collect::<Vec<_>>();
-    let mut curr = vec![0usize; n + 1];
-    for i in 1..=m {
+    let width = n + 1;
+    let mut local = [0usize; 3 * 33];
+    let mut long;
+    let rows = if width <= 33 {
+        &mut local[..3 * width]
+    } else {
+        long = vec![0usize; 3 * width];
+        &mut long[..]
+    };
+    let (mut prev2, rest) = rows.split_at_mut(width);
+    let (mut prev, mut curr) = rest.split_at_mut(width);
+    for (j, cell) in prev.iter_mut().enumerate() {
+        *cell = j;
+    }
+    let mut last_a = None;
+    for (index, ca) in a.chars().enumerate() {
+        let i = index + 1;
         curr[0] = i;
         let mut row_min = i;
-        for j in 1..=n {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
+        let mut last_b = None;
+        for (index, cb) in b.chars().enumerate() {
+            let j = index + 1;
+            let cost = usize::from(ca != cb);
             let mut val = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+            if last_b == Some(ca) && last_a == Some(cb) {
                 val = val.min(prev2[j - 2] + 1);
             }
             curr[j] = val;
-            if val < row_min {
-                row_min = val;
-            }
+            row_min = row_min.min(val);
+            last_b = Some(cb);
         }
         if row_min > max_dist {
             return None;
         }
+        last_a = Some(ca);
         std::mem::swap(&mut prev2, &mut prev);
         std::mem::swap(&mut prev, &mut curr);
     }
@@ -215,12 +230,10 @@ fn fuzzy_match_score(q: &str, host_clean: &str, label: &str, title_lower: &str) 
         return Some(440 - (d as i32) * 55);
     }
     let q_chars = q.chars().count();
-    let label_chars = label.chars().count();
-    if label_chars > q_chars {
-        let prefix: String = label.chars().take(q_chars).collect();
-        if let Some(d) = edit_distance_bounded(q, &prefix, 1) {
-            return Some(415 - (d as i32) * 55);
-        }
+    if let Some((end, _)) = label.char_indices().nth(q_chars)
+        && let Some(d) = edit_distance_bounded(q, &label[..end], 1)
+    {
+        return Some(415 - (d as i32) * 55);
     }
     if host_clean.contains('.')
         && q.contains('.')
@@ -241,19 +254,24 @@ fn fuzzy_match_score(q: &str, host_clean: &str, label: &str, title_lower: &str) 
     None
 }
 
-fn score_candidate(q_raw: &str, terms: &[&str], title: &str, url: &str, is_root: bool) -> Option<i32> {
+fn score_candidate(
+    q_raw: &str,
+    terms: &[&str],
+    title: &str,
+    url: &str,
+    parsed: &url::Url,
+    force_root: bool,
+) -> Option<i32> {
+    let is_root = force_root || (parsed.path() == "/" && parsed.query().is_none());
     let q_host = q_raw
         .strip_prefix("https://")
         .or_else(|| q_raw.strip_prefix("http://"))
         .unwrap_or(q_raw);
     let q_host = q_host.strip_prefix("www.").unwrap_or(q_host);
 
-    let parsed = privacy::web_url(url)?;
-    let host_full = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let host = clean_host(&host_full);
+    let host = clean_host(parsed.host_str()?);
     let label = primary_label(host);
     let title_lower = title.to_lowercase();
-    let url_lower = url.to_lowercase();
 
     if terms.len() == 1 {
         let q = q_host;
@@ -272,7 +290,7 @@ fn score_candidate(q_raw: &str, terms: &[&str], title: &str, url: &str, is_root:
             610
         } else if title_lower.contains(q) {
             520
-        } else if url_lower.contains(q) {
+        } else if url.to_lowercase().contains(q) {
             460
         } else {
             fuzzy_match_score(q, host, label, &title_lower)?
@@ -284,6 +302,7 @@ fn score_candidate(q_raw: &str, terms: &[&str], title: &str, url: &str, is_root:
         base -= (url.len().min(120) as i32) / 6;
         Some(base)
     } else {
+        let url_lower = url.to_lowercase();
         let mut total = 0i32;
         for &term in terms {
             if host.starts_with(term) || label == term {
@@ -303,6 +322,29 @@ fn score_candidate(q_raw: &str, terms: &[&str], title: &str, url: &str, is_root:
         }
         Some(total)
     }
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    for i in 0..=hb.len() - nb.len() {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + nb.len()]
+                .iter()
+                .zip(&nb[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl Recent {
@@ -362,25 +404,16 @@ impl Recent {
         // Track domain frequency across recent visits, bookmarks, and imported history so we can
         // synthesize high-priority homepage suggestions (e.g. typing "git" -> https://github.com/).
         let mut host_hits: HashMap<String, (usize, String)> = HashMap::new();
-        let mut note_host = |url: &str, weight: usize| {
-            if let Some(parsed) = privacy::web_url(url)
-                && let Some(h) = parsed.host_str()
-            {
-                let key = clean_host(&h.to_ascii_lowercase()).to_owned();
-                let root_url = format!("{}://{}/", parsed.scheme(), h);
-                let entry = host_hits.entry(key).or_insert((0, root_url));
-                entry.0 = entry.0.saturating_add(weight);
+        let mut note_host = |parsed: &url::Url, weight: usize| {
+            if let Some(h) = parsed.host_str() {
+                let key = clean_host(h);
+                if let Some((count, _)) = host_hits.get_mut(key) {
+                    *count = count.saturating_add(weight);
+                } else {
+                    host_hits.insert(key.to_owned(), (weight, format!("{}://{h}/", parsed.scheme())));
+                }
             }
         };
-        for v in &self.visits {
-            note_host(&v.url, 3);
-        }
-        for m in marks {
-            note_host(&m.url, 3);
-        }
-        for h in imported_history.iter().take(4000) {
-            note_host(&h.url, 1);
-        }
 
         let mut scored: Vec<(i32, String, String, &'static str)> = Vec::new();
         let push_if = |out: &mut Vec<(i32, String, String, &'static str)>,
@@ -388,8 +421,9 @@ impl Recent {
                        url: &str,
                        kind: &'static str,
                        bonus: i32,
+                       page: &url::Url,
                        is_root: bool| {
-            if let Some(s) = score_candidate(&q, &terms, title, url, is_root) {
+            if let Some(s) = score_candidate(&q, &terms, title, url, page, is_root) {
                 let display = if title.trim().is_empty() {
                     url.to_owned()
                 } else {
@@ -405,6 +439,7 @@ impl Recent {
             let Some(page) = privacy::web_url(&v.url) else {
                 continue;
             };
+            note_host(&page, 3);
             let search = match clean_host(page.host_str().unwrap_or("")) {
                 "duckduckgo.com" | "google.com" | "bing.com" | "search.brave.com"
                 | "startpage.com" | "en.wikipedia.org" => page
@@ -418,53 +453,75 @@ impl Recent {
                     scored.push((780 + recency, term, v.url.clone(), "search"));
                 }
             } else {
-                let root = page.path() == "/" && page.query().is_none();
-                push_if(&mut scored, &v.title, &v.url, "history", 125 + recency, root);
+                push_if(&mut scored, &v.title, &v.url, "history", 125 + recency, &page, false);
             }
         }
 
         // 2. Currently open tabs
         for &(title, url) in open_tabs {
-            let root = privacy::web_url(url).is_some_and(|u| u.path() == "/" && u.query().is_none());
-            push_if(&mut scored, title, url, "tab", 145, root);
+            if let Some(page) = privacy::web_url(url) {
+                push_if(&mut scored, title, url, "tab", 145, &page, false);
+            }
         }
 
         // 3. Bookmarks
         for m in marks {
-            let root = privacy::web_url(&m.url)
-                .is_some_and(|u| u.path() == "/" && u.query().is_none());
-            push_if(&mut scored, &m.title, &m.url, "bookmark", 135, root);
+            if let Some(page) = privacy::web_url(&m.url) {
+                note_host(&page, 3);
+                push_if(&mut scored, &m.title, &m.url, "bookmark", 135, &page, false);
+            }
         }
 
         // 4. Home quick links
         for &(name, url) in quick_links {
-            push_if(&mut scored, name, url, "bookmark", 110, true);
+            if let Some(page) = privacy::web_url(url) {
+                push_if(&mut scored, name, url, "bookmark", 110, &page, true);
+            }
+        }
+        for h in imported_history.iter().take(2000) {
+            if let Some(page) = privacy::web_url(&h.url) {
+                note_host(&page, 1);
+            }
         }
 
         // 5. Synthesized root domains from user's own visited/imported/bookmarked sites
         for (host_clean, (hits, root_url)) in &host_hits {
             let freq_bonus = ((*hits as i32) * 8).min(90);
-            push_if(&mut scored, host_clean, root_url, "history", 95 + freq_bonus, true);
+            if let Some(page) = privacy::web_url(root_url) {
+                push_if(&mut scored, host_clean, root_url, "history", 95 + freq_bonus, &page, true);
+            }
         }
 
-        // 6. Imported / saved history (scan up to 5000 most recent entries for instant latency)
-        for (idx, h) in imported_history.iter().take(5000).enumerate() {
+        // 6. Imported / saved history (scan up to 2000 most recent entries with zero-alloc pre-filter)
+        let ascii_terms = terms.iter().all(|t| t.is_ascii());
+        for (idx, h) in imported_history.iter().take(2000).enumerate() {
+            if ascii_terms
+                && terms.iter().all(|t| {
+                    t.len() >= 3
+                        && !contains_ascii_icase(&h.url, t)
+                        && !contains_ascii_icase(&h.title, t)
+                })
+            {
+                continue;
+            }
             let recency = (30 - (idx as i32 / 100).min(30)).max(0);
-            let root = privacy::web_url(&h.url)
-                .is_some_and(|u| u.path() == "/" && u.query().is_none());
-            push_if(&mut scored, &h.title, &h.url, "history", 60 + recency, root);
+            if let Some(page) = privacy::web_url(&h.url) {
+                push_if(&mut scored, &h.title, &h.url, "history", 60 + recency, &page, false);
+            }
         }
 
         // 7. Saved tabs
         for t in saved_tabs.iter().take(500) {
-            let root = privacy::web_url(&t.url)
-                .is_some_and(|u| u.path() == "/" && u.query().is_none());
-            push_if(&mut scored, &t.title, &t.url, "tab", 45, root);
+            if let Some(page) = privacy::web_url(&t.url) {
+                push_if(&mut scored, &t.title, &t.url, "tab", 45, &page, false);
+            }
         }
 
         // 8. Built-in popular sites catalog (ensures great suggestions even on a fresh install)
         for &(name, url) in POPULAR_SITES {
-            push_if(&mut scored, name, url, "site", 20, true);
+            if let Some(page) = privacy::web_url(url) {
+                push_if(&mut scored, name, url, "site", 20, &page, true);
+            }
         }
 
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.len().cmp(&b.2.len())));
@@ -576,6 +633,35 @@ impl Recent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "manual suggestion benchmark"]
+    fn profile_suggestions() {
+        let recent = Recent::default();
+        let marks: Vec<_> = (0..2500).map(|i| Bookmark {
+            title: format!("Sample bookmark {i} in the library"),
+            url: format!("https://site{i}.invalid/article/{i}"),
+            folder: vec![],
+        }).collect();
+        let mut samples = Vec::new();
+        for _ in 0..6 {
+            let start = std::time::Instant::now();
+            for query in ["e", "ex", "exa", "exam", "example", "github", "book", "site", "site1000", "site1000.invalid"] {
+                std::hint::black_box(recent.suggestions(query, &marks));
+            }
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+        eprintln!("10 suggestion queries with 2,500 bookmarks {:?}", samples[3]);
+    }
+    #[test]
+    fn suggestions_keep_unicode_transpositions_and_long_labels() {
+        assert_eq!(edit_distance_bounded("naut", "nuat", 1), Some(1));
+        assert_eq!(edit_distance_bounded("café", "cafe", 1), Some(1));
+        assert_eq!(edit_distance_bounded("文書", "書文", 1), Some(1));
+        assert_eq!(edit_distance_bounded(&"a".repeat(48), &"a".repeat(49), 1), Some(1));
+        assert_eq!(edit_distance_bounded("abc", "aed", 1), None);
+        assert_eq!(edit_distance_bounded("abc", "aed", 2), Some(2));
+    }
     #[test]
     fn search_terms_are_local() {
         let mut recent = Recent::default();

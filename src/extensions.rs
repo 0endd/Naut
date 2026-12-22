@@ -384,27 +384,47 @@ impl Manager {
                 item.action = meta.action;
                 item.options = meta.options;
             }
-            let loaded = if let Some(found) = existing.remove(&item.name) {
-                Ok(found)
-            } else {
-                add_to_profile(anchor, &dir)
-            };
-            if let Ok((ext, rid)) = loaded {
+            if let Some((ext, rid)) = existing.remove(&item.name) {
                 let _ = set_ext_enabled(&ext, item.enabled);
+                item.runtime_id = Some(rid);
+                self.handles.insert(item.id.clone(), ext);
+            } else if item.enabled
+                && let Ok((ext, rid)) = add_to_profile(anchor, &dir)
+            {
+                let _ = set_ext_enabled(&ext, true);
                 item.runtime_id = Some(rid);
                 self.handles.insert(item.id.clone(), ext);
             }
         }
     }
 
-    pub fn bundled(&mut self, anchor: &WebView) -> Result<()> {
+    pub fn bundled(&mut self, _anchor: &WebView) -> Result<()> {
         let marker = self.root.join("vencord-initialized");
         if !marker.exists() {
             if !self.items.iter().any(|e| e.name == "Vencord Web") {
-                let tmp = tempfile::tempdir()?;
-                unpack_archive(include_bytes!("../vendor/Vencord-1.15.22.zip"), tmp.path())?;
-                let info = self.install(anchor, tmp.path())?;
-                self.set_enabled(anchor, &info.id, false)?;
+                fs::create_dir_all(&self.root)?;
+                let stage = tempfile::tempdir_in(&self.root)?;
+                unpack_archive(include_bytes!("../vendor/Vencord-1.15.22.zip"), stage.path())?;
+                let meta = parse_manifest(stage.path())?;
+                let id = slug(&meta.name);
+                let target = self.root.join(&id);
+                let stage_path = stage.keep();
+                if let Err(e) = fs::rename(&stage_path, &target) {
+                    let _ = fs::remove_dir_all(&stage_path);
+                    return Err(e.into());
+                }
+                self.items.push(ExtensionInfo {
+                    id,
+                    name: meta.name,
+                    version: meta.version,
+                    description: meta.description,
+                    options: meta.options,
+                    action: meta.action,
+                    access: None,
+                    enabled: false,
+                    runtime_id: None,
+                });
+                self.save()?;
             }
             fs::write(marker, b"1.15.22")?;
         }

@@ -456,7 +456,7 @@ function manageLandscape(){
 function landscape(){
  if(document.body.classList.contains('minimised')||innerWidth<2||innerHeight<2||$('#home').matches('[hidden],.solid,.photo,.checking-desktop'))return
  const saver=state?.prefs.saver
- const cap=saver?1050000:3200000
+ const cap=saver?640000:3200000
  const size=value=>saver?Math.max(64,Math.round(value/64)*64):value
  const canvas=$('canvas'),W=size(innerWidth),H=size(Math.max(1,innerHeight-$('header').offsetHeight)),dpr=Math.min(devicePixelRatio,Math.sqrt(cap/(W*H)))
  let key=[W,H,dpr].join('/')

@@ -349,9 +349,9 @@ pub fn clean_path_suffix(raw: &str) -> Option<String> {
     Some(suffix)
 }
 
-pub fn copy_to_clipboard(text: &str) -> bool {
+pub fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
     use windows::Win32::{
-        Foundation::HANDLE,
+        Foundation::{GlobalFree, HANDLE},
         System::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
@@ -360,27 +360,33 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = wide.len() * std::mem::size_of::<u16>();
     unsafe {
-        if OpenClipboard(None).is_err() {
+        // Prepare first so allocation failure never clears the old contents.
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
             return false;
-        }
-        let ok = (|| -> bool {
-            if EmptyClipboard().is_err() {
-                return false;
-            }
-            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
-                return false;
-            };
-            let ptr = GlobalLock(hmem);
-            if ptr.is_null() {
-                return false;
-            }
+        };
+        let ptr = GlobalLock(hmem);
+        if !ptr.is_null() {
             std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
             let _ = GlobalUnlock(hmem);
-            // CF_UNICODETEXT = 13
-            SetClipboardData(13, Some(HANDLE(hmem.0))).is_ok()
-        })();
-        let _ = CloseClipboard();
-        ok
+            // Another app may briefly have the clipboard open. Always supply
+            // an owner, and bound the wait on the window thread.
+            for delay in [0, 2, 4, 8] {
+                if delay != 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                if OpenClipboard(Some(owner)).is_ok() {
+                    let ok = EmptyClipboard().is_ok()
+                        && SetClipboardData(13, Some(HANDLE(hmem.0))).is_ok();
+                    let _ = CloseClipboard();
+                    if ok {
+                        return true; // Windows now owns the allocation.
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = GlobalFree(Some(hmem));
+        false
     }
 }
 

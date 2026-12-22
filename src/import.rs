@@ -1555,6 +1555,16 @@ fn extract_profile_dir(
         out.icon_sources.push(path.to_path_buf());
     }
 
+    // Windows-protected Chromium profiles still provide ordinary browsing
+    // data. Leave protected cookie and login stores unopened.
+    if !path.join("places.sqlite").is_file() && crate::detection::is_app_bound_chromium(path) {
+        if !locked.is_empty() {
+            out.notes.push(format!("{display} could not read {}.", locked.join(", ")));
+        }
+        out.notes.push(format!("{display} skipped Windows-protected cookies and logins."));
+        return;
+    }
+
     // Cookies: Gecko cookies.sqlite or Chromium Network/Cookies or Cookies
     let ff_cookies = path.join("cookies.sqlite");
     if ff_cookies.is_file() && extract_firefox_cookies(&ff_cookies, &mut out.cookies).is_err() {

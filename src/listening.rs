@@ -2,14 +2,47 @@
 //! This doesn't reduce committed bytes. Actively used pages can come back immediately.
 use super::*;
 use windows::Win32::{
-    Foundation::CloseHandle,
+    Foundation::{CloseHandle, HANDLE},
     System::{
-        ProcessStatus::EmptyWorkingSet,
+        ProcessStatus::{EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
         },
     },
 };
+
+pub fn trim_current_process() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+fn collect_retired_objects(view: &WebView) {
+    unsafe {
+        let _ = view.webview().CallDevToolsProtocolMethod(
+            windows::core::w!("HeapProfiler.collectGarbage"),
+            windows::core::w!("{}"),
+            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                |_, _| Ok(()),
+            )),
+        );
+    }
+}
+
+// Let Chromium release caches on unused views without forcing a heap
+// collection for each background tab.
+pub fn release_caches(view: &WebView) {
+    unsafe {
+        let _ = view.webview().CallDevToolsProtocolMethod(
+            windows::core::w!("Memory.simulatePressureNotification"),
+            windows::core::w!(r#"{"level":"critical"}"#),
+            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                |_, _| Ok(()),
+            )),
+        );
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Listening {
@@ -91,49 +124,204 @@ impl Browser {
         }
     }
 
-    pub fn trim_suspended_renderers(&self, now: Instant) {
+    pub fn total_working_set_mb(&self) -> u64 {
+        let mut seen = Vec::with_capacity(16);
+        let mut total_bytes = 0u64;
+        unsafe {
+            let self_pid = GetCurrentProcessId();
+            seen.push(self_pid);
+            total_bytes += process_working_set_bytes(GetCurrentProcess());
+        }
         let main = self.ui.environment();
+        total_bytes += env_working_set_bytes(&main, &mut seen);
+        if let Some(profile) = &self.private {
+            let penv = profile.blocker.anchor().environment();
+            total_bytes += env_working_set_bytes(&penv, &mut seen);
+        }
+        total_bytes / (1024 * 1024)
+    }
+
+    pub fn trim_suspended_renderers(&self, now: Instant) {
+        // Positive selection only. A renderer can host multiple views, including
+        // a floating player, an open extension, or a site's cross-origin iframe.
         let mut regular = Vec::new();
         let mut private = Vec::new();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            if index == self.active
-                || tab.loading
-                || tab.playing
-                || tab.video_active(now)
-                || self.player.as_ref().is_some_and(|player| player.source == tab.id)
-            {
-                continue;
-            }
-            if let Some(page) = &tab.page
-                && is_suspended(page)
-            {
-                if tab.private {
-                    private.push(page.webview());
+        let mut consider = |view: &WebView, is_private: bool| {
+            if is_suspended(view) {
+                if is_private {
+                    private.push(view.webview());
                 } else {
-                    regular.push(page.webview());
+                    regular.push(view.webview());
                 }
             }
-        }
-        let anchor = self.blocker.anchor();
-        if is_suspended(anchor) {
-            regular.push(anchor.webview());
-        }
-        if self.tray.is_some() && is_suspended(&self.ui) {
-            regular.push(self.ui.webview());
-        }
-        request_renderer_trim(&main, regular);
+        };
+        consider(self.blocker.anchor(), false);
         if let Some(profile) = &self.private {
-            let anchor = profile.blocker.anchor();
-            if is_suspended(anchor) {
-                private.push(anchor.webview());
+            consider(profile.blocker.anchor(), true);
+        }
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if index != self.active && tab.reduced && !tab.loading && !tab.playing
+                && !tab.video_active(now)
+                && self.player.as_ref().is_none_or(|p| p.source != tab.id)
+                && let Some(view) = &tab.page
+            {
+                consider(view, tab.private);
             }
-            request_renderer_trim(&anchor.environment(), private);
+        }
+        request_renderer_trim(&self.ui.environment(), regular);
+        if let Some(profile) = &self.private {
+            request_renderer_trim(&profile.blocker.anchor().environment(), private);
+        }
+    }
+
+    pub fn trim_idle_processes(&mut self, now: Instant, hidden: bool) {
+        self.trim_suspended_renderers(now);
+        // Trimming working sets during playback trades a momentary drop in
+        // resident bytes for repeated page faults. Leave active processes alone.
+        if self.player.is_some()
+            || self.tabs.iter().any(|t| t.playing || t.video_active(now)
+                || t.audio_grace_until.is_some_and(|at| at > now))
+        {
+            return;
+        }
+        // Only release startup artwork and page resources on first use,
+        // when hidden, or after an actual unload.
+        if !hidden && self.last_resident_trim.is_some() && self.unloaded_origin.is_none() {
+            return;
+        }
+        // Process-per-site can retain a discarded document in a sibling
+        // tab's heap. Coalesce discards and leave steady playback alone.
+        if !self.prefs.steady_playback
+            && self.unloaded_origin.is_some()
+            && self.last_shared_cleanup.is_none_or(|last| now.duration_since(last) >= RESIDENT_TRIM_COOLDOWN)
+            && self.tabs[self.active].heap_scope() == self.unloaded_origin
+            && let Some(page) = self.page()
+        {
+            collect_retired_objects(page);
+            self.last_shared_cleanup = Some(now);
+        }
+        release_caches(self.blocker.anchor());
+        release_caches(&self.ui);
+        if self.ui_low.get() {
+            collect_retired_objects(&self.ui);
+        }
+        trim_current_process();
+        trim_helper_processes(&self.ui.environment());
+        if let Some(profile) = &self.private {
+            trim_helper_processes(&profile.blocker.anchor().environment());
         }
     }
 }
 
-// Verify that a process still belongs to a renderer in this environment.
-fn renderer_owned(env: &ICoreWebView2Environment8, pid: u32) -> windows::core::Result<bool> {
+fn process_working_set_bytes(handle: HANDLE) -> u64 {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            handle,
+            &mut counters,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    if ok.is_ok() {
+        counters.WorkingSetSize as u64
+    } else {
+        0
+    }
+}
+
+fn env_working_set_bytes(environment: &ICoreWebView2Environment, seen: &mut Vec<u32>) -> u64 {
+    let Ok(live) = environment.cast::<ICoreWebView2Environment8>() else {
+        return 0;
+    };
+    let mut total = 0u64;
+    unsafe {
+        let Ok(list) = live.GetProcessInfos() else {
+            return 0;
+        };
+        let mut count = 0;
+        if list.Count(&mut count).is_err() {
+            return 0;
+        }
+        for i in 0..count {
+            let Ok(info) = list.GetValueAtIndex(i) else {
+                continue;
+            };
+            let mut pid = 0;
+            if info.ProcessId(&mut pid).is_err() || pid <= 0 {
+                continue;
+            }
+            let pid = pid as u32;
+            if seen.contains(&pid) {
+                continue;
+            }
+            seen.push(pid);
+            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                total += process_working_set_bytes(h);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    total
+}
+
+fn trim_helper_processes(environment: &ICoreWebView2Environment) {
+    let Ok(live) = environment.cast::<ICoreWebView2Environment8>() else {
+        return;
+    };
+    unsafe {
+        let Ok(list) = live.GetProcessInfos() else {
+            return;
+        };
+        let mut count = 0;
+        if list.Count(&mut count).is_err() {
+            return;
+        }
+        for i in 0..count {
+            let Ok(info) = list.GetValueAtIndex(i) else {
+                continue;
+            };
+            let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+            if info.Kind(&mut kind).is_err() {
+                continue;
+            }
+            let eligible = kind == COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER
+                || kind == COREWEBVIEW2_PROCESS_KIND_BROWSER
+                || kind == COREWEBVIEW2_PROCESS_KIND_UTILITY
+                || kind == COREWEBVIEW2_PROCESS_KIND_GPU;
+            if !eligible {
+                continue;
+            }
+            let mut pid = 0;
+            if info.ProcessId(&mut pid).is_ok() && pid > 0 {
+                trim_owned_process(&live, pid as u32, kind);
+            }
+        }
+    }
+}
+
+fn trim_owned_process(env: &ICoreWebView2Environment8, pid: u32, expected: COREWEBVIEW2_PROCESS_KIND) {
+    unsafe {
+        if let Ok(h) = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+            false,
+            pid,
+        ) {
+            if process_owned_with_kind(env, pid, expected).unwrap_or(false) {
+                let _ = EmptyWorkingSet(h);
+            }
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn process_owned_with_kind(
+    env: &ICoreWebView2Environment8,
+    pid: u32,
+    expected: COREWEBVIEW2_PROCESS_KIND,
+) -> windows::core::Result<bool> {
     unsafe {
         let list = env.GetProcessInfos()?;
         let mut count = 0;
@@ -142,10 +330,10 @@ fn renderer_owned(env: &ICoreWebView2Environment8, pid: u32) -> windows::core::R
             let info = list.GetValueAtIndex(i)?;
             let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
             info.Kind(&mut kind)?;
-            if kind == COREWEBVIEW2_PROCESS_KIND_RENDERER {
-                let mut renderer = 0;
-                info.ProcessId(&mut renderer)?;
-                if renderer as u32 == pid {
+            if kind == expected {
+                let mut found = 0;
+                info.ProcessId(&mut found)?;
+                if found as u32 == pid {
                     return Ok(true);
                 }
             }
@@ -154,8 +342,11 @@ fn renderer_owned(env: &ICoreWebView2Environment8, pid: u32) -> windows::core::R
     }
 }
 
-fn request_renderer_trim(environment: &ICoreWebView2Environment, frozen: Vec<ICoreWebView2>) {
-    if frozen.is_empty() {
+fn request_renderer_trim(
+    environment: &ICoreWebView2Environment,
+    candidates: Vec<ICoreWebView2>,
+) {
+    if candidates.is_empty() {
         return;
     }
     let (Ok(snapshot), Ok(live)) = (
@@ -166,10 +357,8 @@ fn request_renderer_trim(environment: &ICoreWebView2Environment, frozen: Vec<ICo
     };
     let callback = webview2_com::GetProcessExtendedInfosCompletedHandler::create(Box::new(
         move |status, processes| {
-            if status.is_ok()
-                && let Some(processes) = processes
-            {
-                let _ = trim_frozen_processes(&live, &processes, &frozen);
+            if status.is_ok() && let Some(processes) = processes {
+                let _ = trim_suspended(&live, &processes, &candidates);
             }
             Ok(())
         },
@@ -179,31 +368,27 @@ fn request_renderer_trim(environment: &ICoreWebView2Environment, frozen: Vec<ICo
     }
 }
 
-fn trim_frozen_processes(
+fn trim_suspended(
     live: &ICoreWebView2Environment8,
     processes: &ICoreWebView2ProcessExtendedInfoCollection,
-    frozen: &[ICoreWebView2],
+    candidates: &[ICoreWebView2],
 ) -> windows::core::Result<()> {
-    let mut frozen_roots = std::collections::HashSet::new();
-    // Selection can resume a controller between requesting and receiving the snapshot.
-    for page in frozen {
-        unsafe {
+    // A tab can resume between the request and this callback.
+    let mut roots = std::collections::HashSet::new();
+    unsafe {
+        for page in candidates {
             let mut suspended = windows::core::BOOL::default();
-            let paused = page
-                .cast::<ICoreWebView2_3>()
-                .is_ok_and(|view| view.IsSuspended(&mut suspended).is_ok() && suspended.as_bool());
-            if paused {
-                let mut id = 0;
-                if page.cast::<ICoreWebView2_20>().is_ok_and(|view| view.FrameId(&mut id).is_ok()) {
-                    frozen_roots.insert(id);
-                }
+            let mut id = 0;
+            if page.cast::<ICoreWebView2_3>().is_ok_and(|v| v.IsSuspended(&mut suspended).is_ok())
+                && suspended.as_bool()
+                && page.cast::<ICoreWebView2_20>().is_ok_and(|v| v.FrameId(&mut id).is_ok())
+            {
+                roots.insert(id);
             }
         }
-    }
-    if frozen_roots.is_empty() {
-        return Ok(());
-    }
-    unsafe {
+        if roots.is_empty() {
+            return Ok(());
+        }
         let mut count = 0;
         processes.Count(&mut count)?;
         for i in 0..count {
@@ -211,41 +396,32 @@ fn trim_frozen_processes(
             let info = process.ProcessInfo()?;
             let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
             info.Kind(&mut kind)?;
-            if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER
-                || !process.AssociatedFrameInfos().is_ok_and(|frames| {
-                    frames_belong_to_frozen_tabs(&frames, &frozen_roots).unwrap_or(false)
-                })
-            {
+            if kind != COREWEBVIEW2_PROCESS_KIND_RENDERER {
                 continue;
             }
-            let mut pid = 0;
-            info.ProcessId(&mut pid)?;
-            if pid > 0 {
-                trim_process(live, pid as u32);
+            let frames = process.AssociatedFrameInfos()?;
+            let iter = frames.GetIterator()?;
+            let mut current = windows::core::BOOL::default();
+            iter.HasCurrent(&mut current)?;
+            if !current.as_bool() {
+                continue;
+            }
+            while current.as_bool() {
+                if !frame_root(iter.GetCurrent()?).is_some_and(|root| roots.contains(&root)) {
+                    break;
+                }
+                iter.MoveNext(&mut current)?;
+            }
+            if !current.as_bool() {
+                let mut pid = 0;
+                info.ProcessId(&mut pid)?;
+                if pid > 0 {
+                    trim_owned_process(live, pid as u32, kind);
+                }
             }
         }
     }
     Ok(())
-}
-
-fn frames_belong_to_frozen_tabs(
-    frames: &ICoreWebView2FrameInfoCollection,
-    frozen_roots: &std::collections::HashSet<u32>,
-) -> windows::core::Result<bool> {
-    unsafe {
-        let iter = frames.GetIterator()?;
-        let mut current = windows::core::BOOL::default();
-        iter.HasCurrent(&mut current)?;
-        let mut has_frames = false;
-        while current.as_bool() {
-            has_frames = true;
-            if !frame_root(iter.GetCurrent()?).is_some_and(|root| frozen_roots.contains(&root)) {
-                return Ok(false);
-            }
-            iter.MoveNext(&mut current)?;
-        }
-        Ok(has_frames)
-    }
 }
 
 fn frame_root(mut frame: ICoreWebView2FrameInfo) -> Option<u32> {
@@ -268,21 +444,6 @@ fn frame_root(mut frame: ICoreWebView2FrameInfo) -> Option<u32> {
 }
 
 
-fn trim_process(env: &ICoreWebView2Environment8, pid: u32) {
-    unsafe {
-        if let Ok(h) = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-            false,
-            pid,
-        ) {
-            // Revalidate ownership after acquiring the handle in case a process exited.
-            if renderer_owned(env, pid).unwrap_or(false) {
-                let _ = EmptyWorkingSet(h);
-            }
-            let _ = CloseHandle(h);
-        }
-    }
-}
 #[test]
 fn quiet_playback_only_once() {
     let start = Instant::now();

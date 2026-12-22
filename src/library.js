@@ -5,8 +5,8 @@ let category='marks',pageNo=0,queryText='',previewId='',clearTimer,detectedProfi
 function importPage(page){
  page.insertAdjacentHTML('beforeend',
   '<div class="importNotice" id="importNotice">'+
-   '<b>Heads up — direct login import only works on supported browsers</b>'+
-   '<p>Works directly on Firefox, LibreWolf, Zen, Floorp, Waterfox, Opera, Vivaldi and other browsers without Windows App-Bound Encryption. Chrome, Edge and Brave lock logins at the Windows OS level so they are hidden below — use <b>Paste cookies</b> or <b>Choose file</b> underneath to move them over.</p>'+
+   '<b>Import from your browsers</b>'+
+   '<p>Each profile lists the data Naut can import. Chrome, Edge, Brave and other browsers can share bookmarks, history and saved tabs even when Windows protects their cookies and logins.</p>'+
   '</div>'+
   '<div class="group" id="profileList">'+
    '<div class="row"><div><h3>Quick import (2 clicks)</h3><p>Check the browser(s) you want — check multiple to stack them together — then click <b>Import selected</b>.</p></div>'+
@@ -41,16 +41,16 @@ function importPage(page){
  $('#scanProfiles').onclick=detectProfiles
  $('#customScan').onclick=()=>send('detectProfiles','custom')
  $('#selectAllProfiles').onclick=()=>{
-  const boxes=[...all('#profileRows input[type=checkbox]')]
+  const boxes=[...all('#profileRows input[type=checkbox]:enabled')]
   const allOn=boxes.length&&boxes.every(b=>b.checked)
   boxes.forEach(b=>b.checked=!allOn)
   syncProfileSelection()
  }
- const quickSel=()=>importCategories.map(k=>!!$('#qcat-'+k)?.checked)
+ const quickSel=()=>importCategories.map(k=>$('#qcat-'+k).matches(':checked:enabled'))
  for(const k of importCategories)$('#qcat-'+k).onchange=syncProfileSelection
  $('#quickImportBtn').onclick=()=>{
   hideAccount()
-  const chosen=[...all('#profileRows input[type=checkbox]:checked')].map(b=>Number(b.value))
+  const chosen=[...all('#profileRows input[type=checkbox]:checked:enabled')].map(b=>Number(b.value))
   const selection=quickSel()
   if(!chosen.length||!selection.some(Boolean))return
   previewId=''
@@ -107,9 +107,11 @@ function importPage(page){
  $('#keep').onclick=()=>send('import',JSON.stringify(importCategories.map(k=>!!$('#check-'+k)?.checked)))
 }
 function syncProfileSelection(){
- const boxes=[...all('#profileRows input[type=checkbox]')]
+ const boxes=[...all('#profileRows input[type=checkbox]:enabled')]
  const checked=boxes.filter(b=>b.checked)
- const anyCat=importCategories.some(k=>$('#qcat-'+k)?.checked)
+ const protectedOnly=checked.length>0&&checked.every(b=>detectedProfiles[+b.value].protected)
+ for(const key of ['cookies','logins'])$('#qcat-'+key).disabled=protectedOnly
+ const anyCat=importCategories.some(k=>$('#qcat-'+k).matches(':checked:enabled'))
  $('#quickImportBtn').disabled=!checked.length||!anyCat
  $('#quickImportBtn').textContent=checked.length>1?'Import '+checked.length+' browsers':'Import selected'
  const btn=$('#selectAllProfiles')
@@ -197,13 +199,14 @@ function showProfiles(profiles,exports=[],scanId=0,loginSites){
   $('#quickCats').hidden=true
   $('#profileChoice').hidden=true
   $('#profileEmpty').hidden=false
-  $('#profileEmpty').textContent='No supported browsers found automatically (Chrome, Edge and Brave are hidden due to Windows App-Bound Encryption). Use Scan folder or manual file/cookie import below.'
+  $('#profileEmpty').textContent='No browser profiles found. Use Scan folder for a portable or custom installation, or choose an exported file below.'
   return
  }
  $('#profileEmpty').hidden=true
  list.hidden=false
  $('#quickCats').hidden=false
  $('#profileChoice').hidden=false
+ const first=detectedProfiles.findIndex(p=>!p.protected||p.data?.length)
  detectedProfiles.forEach((p,i)=>{
   const label=p.browser+' \u00b7 '+p.name
   const row=document.createElement('label')
@@ -212,7 +215,8 @@ function showProfiles(profiles,exports=[],scanId=0,loginSites){
   cb.type='checkbox'
   cb.value=String(i)
   cb.dataset.label=label
-  cb.checked=prevChecked.size?prevChecked.has(label):i===0
+  cb.disabled=!!p.protected&&!p.data?.length
+  cb.checked=!cb.disabled&&(prevChecked.size?prevChecked.has(label):i===first)
   cb.onchange=syncProfileSelection
   const info=document.createElement('span')
   info.className='profileInfo'
@@ -222,6 +226,7 @@ function showProfiles(profiles,exports=[],scanId=0,loginSites){
   const items=[...(p.data||[])]
   if(p.cookies&&!items.includes('Cookies'))items.push('Cookies')
   if(p.logins&&!items.includes('Logins'))items.push('Logins')
+  if(p.protected)items.push('Windows protects cookies and logins')
   meta.textContent=items.length?items.join(' \u00b7 '):'Profile folder'
   info.append(title,meta)
   row.append(cb,info)

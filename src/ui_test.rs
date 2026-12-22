@@ -27,6 +27,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
         })
         .with_html(ui_html())
         .build_as_child(&parent)?;
+    controls::install_edit_menu(&ui)?;
     let state = json!({"prefs":Settings::default(),"bar":true,"active":0,"tabs":[Tab::new(1)],"panel":"bookmarks","revision":0,"muted":true,
  "counts":[1,0,0],"preview":[0,0,0,0,0],"loginCount":0,"needsImportPassword":false,"importNotes":[],"appBoundCookies":0,"status":"","stream":true,"ubo":true,"warning":"","update":updater::Info::idle()});
     let script=r#"
@@ -227,6 +228,20 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    suggestions(suggestionId,'url',[['Test','https://example.org','history']])
    if(!$('.suggestions button'))throw Error('address suggestions')
    closeMenu();address.blur()
+   for(const input of [address,$('#query')]){
+    input.focus()
+    const edit=type=>{
+     input.value='exa'
+     input.dispatchEvent(new InputEvent('input',{inputType:type,bubbles:true}))
+     suggestions(suggestionId,input.id,[['Test','https://example.org/','history']])
+    }
+    edit('insertFromPaste')
+    if(input.value!=='exa'||!$('.suggestions button'))throw Error('paste changed '+input.id)
+    edit('insertText')
+    if(input.value!=='example.org'||input.selectionStart!==3)throw Error('typed completion '+input.id)
+    if(!input.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})))throw Error('native edit menu blocked')
+    input.value='';input.blur();closeMenu()
+   }
    if($('#foot')||$('#profileStatus'))throw Error('home profile footer should be removed')
    if(!$('#sessionNote').textContent.includes('Temporary site data'))throw Error('temporary session note')
    update({...s,savedProfile:true,prefs:{...s.prefs,remember_sites:true}})
@@ -484,6 +499,13 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    pBoxes[1].checked=true
    pBoxes[1].onchange()
    if(!$('#quickImportBtn').textContent.includes('2 browsers'))throw Error('multi-browser stacking select')
+   showProfiles([{browser:'Chrome',name:'Default',data:['Bookmarks','History'],protected:true},{browser:'Edge',name:'Work',data:[],protected:true},{browser:'Brave',name:'Profile 2',data:['Saved tabs'],protected:true}])
+   const chromium=all('#profileRows input')
+   chromium[0].checked=true
+   chromium[0].onchange()
+   if(chromium.length!==3||chromium[0].disabled||!chromium[1].disabled||$('#quickImportBtn').disabled||!$('#qcat-logins').disabled)throw Error('protected profile availability')
+   $('#selectAllProfiles').click()
+   if(chromium[1].checked||!chromium[2].checked)throw Error('protected profile selection')
    showProfiles([],[{name:'logins.csv',folder:'Downloads',modified:1}],81)
    if($('#exportRow').hidden||!$('#loginExport').textContent.includes('logins.csv'))throw Error('export choice')
    $('#useExport').click()
@@ -826,6 +848,16 @@ fn verify_idle_page(ui: &WebView, parent: &Window) -> Result<()> {
               document.body.textContent=''
               window.onbeforeunload=()=>true
               if(check()!==null)throw Error('Released guarded page')
+              window.onbeforeunload=null
+              const discard=document[Symbol.for('naut.discardSafe')]
+              document.body.innerHTML='<video></video><iframe src="about:blank"></iframe><input type=search value="cats"><textarea></textarea>'
+              if(!Array.isArray(discard()))throw Error('Safe media/search page blocked discard')
+              document.body.innerHTML='<textarea></textarea>'
+              document.body.firstChild.value='unsaved comment'
+              if(discard()!==null)throw Error('Discard released unsaved textarea')
+              document.body.innerHTML='<input>'
+              document.body.firstChild.value='draft'
+              if(discard()!==null)throw Error('Discard released unsaved input')
               window.ipc.postMessage('ok')
             } catch(e){window.ipc.postMessage(e.message)}
           }
@@ -1422,6 +1454,49 @@ fn volume_before_first_play() -> Result<()> {
 }
 
 #[test]
+#[ignore = "manual WebView2 page and playback benchmark"]
+fn profile_video_progress() -> Result<()> {
+    let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let temp = tempfile::tempdir()?;
+    let mut context = WebContext::new(Some(temp.path().join("MediaBench")));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _page = WebViewBuilder::new_with_web_context(&mut context)
+        .with_visible(false)
+        .with_initialization_script(include_str!("video_progress.js"))
+        .with_ipc_handler(move |req| { let _ = tx.send(req.body().clone()); })
+        .with_html(r#"<!doctype html><body><script>
+          try {
+            const read=window[Symbol.for('naut.vpRead')]
+            const feed=document.body.appendChild(document.createElement('main'))
+            feed.innerHTML='<article><h2>Title</h2><p>Text</p><a>Link</a></article>'.repeat(5000)
+            function measure(hasPlayer){
+              const times=[]
+              for(let pass=0;pass<6;pass++){
+                const start=performance.now()
+                for(let i=0;i<100;i++)if(!!read()!==hasPlayer)throw Error('unexpected snapshot')
+                if(pass)times.push(performance.now()-start)
+              }
+              return +times.sort((a,b)=>a-b)[2].toFixed(2)
+            }
+            const empty=measure(false)
+            document.body.append(document.createElement('audio'))
+            const audio=measure(false)
+            const video=document.body.appendChild(document.createElement('video'))
+            for(const [key,value] of Object.entries({readyState:4,duration:900,currentTime:50,paused:false}))
+              Object.defineProperty(video,key,{value})
+            const player=measure(true)
+            window.ipc.postMessage(JSON.stringify({empty,audio,player}))
+          }catch(e){window.ipc.postMessage(String(e))}
+        </script></body>"#)
+        .build_as_child(&parent)?;
+    let result = webview2_com::wait_with_pump(rx)?;
+    eprintln!("20,000 elements, median ms per 100 video progress reads {result}");
+    assert!(result.starts_with('{'));
+    Ok(())
+}
+
+#[test]
 fn video_progress_tracks_and_resumes() -> Result<()> {
     let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
     let parent = WindowBuilder::new().with_visible(false).build(&events)?;
@@ -1462,6 +1537,10 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
             if (read()?.t !== 300) throw Error('nested player missing');
             host.remove();
             if (read() !== null) throw Error('detached player returned');
+            const newHost = document.body.appendChild(document.createElement('div'));
+            if (read() !== null) throw Error('empty host returned');
+            newHost.attachShadow({mode:'open'}).append(v);
+            if (read(true)?.t !== 300) throw Error('new shadow player lost on exit');
             document.body.append(v);
             v.dispatchEvent(new Event('timeupdate'));
             Object.defineProperty(v, 'paused', { get: () => false });

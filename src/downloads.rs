@@ -915,7 +915,7 @@ impl Downloads {
                     } else {
                         e.name()
                     };
-                    if !crate::privacy::copy_to_clipboard(&text) {
+                    if !crate::privacy::copy_to_clipboard(ui.hwnd(), &text) {
                         return Err("Could not copy to the clipboard.".into());
                     }
                 }
@@ -1190,12 +1190,16 @@ pub fn verify_popup_redirect(
         served_file
     });
 
+    let (ready, loaded) = std::sync::mpsc::channel();
     let host = WebViewBuilder::new()
         .with_environment(ui.environment())
         .with_incognito(true)
         .with_visible(false)
-        .with_html("<!doctype html><body>host</body>")
+        .with_ipc_handler(move |_| { let _ = ready.send(()); })
+        .with_html("<!doctype html><body>host<script>window.ipc.postMessage('ready')</script></body>")
         .build_as_child(parent)?;
+    // Execute the click in the loaded document, never in the initial about:blank.
+    webview2_com::wait_with_pump(loaded)?;
     let popups = crate::popups::Popups::default();
     popups.observe(&host, 1, proxy.clone(), Default::default())?;
 

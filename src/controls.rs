@@ -1,6 +1,28 @@
 //! Keep the controls view in sync without re-sending preferences on every tab event.
 use super::*;
 
+// Preserve the toolbar's own right-click actions. In editable fields use
+// WebView2's native editing commands, which support paste and undo directly.
+pub fn install_edit_menu(ui: &WebView) -> Result<()> {
+    unsafe {
+        let mut token = 0;
+        ui.webview().cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(
+            &webview2_com::ContextMenuRequestedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut editable = windows::core::BOOL::default();
+                    args.ContextMenuTarget()?.IsEditable(&mut editable)?;
+                    if !editable.as_bool() {
+                        args.SetHandled(true)?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Configuration<'a> {
@@ -86,6 +108,16 @@ impl Frame {
 }
 
 impl Browser {
+    pub fn resume_controls(&self) {
+        // A focus change is common between the address bar and a page. Only
+        // wake a suspended view, and keep its cached memory level in sync.
+        if is_suspended(&self.ui) {
+            wake(&self.ui);
+            self.ui_low.set(false);
+        }
+        self.sync_ui_memory();
+    }
+
     fn serialize_configuration(&self) -> String {
         let config = Configuration {
             extension_panel: self.extension_panel.as_ref().map(|(id, _)| id.as_str()),

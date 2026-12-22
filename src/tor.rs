@@ -153,7 +153,9 @@ impl Service {
     fn launch(data: &Path, notify: Notify, publish: bool) -> Self {
         let tor_dir = data.join("Tor");
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(3)
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .thread_stack_size(512 * 1024)
             .thread_name("naut-tor")
             .enable_all()
             .build();

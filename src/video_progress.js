@@ -4,6 +4,7 @@
  if(window[MARK])return
  window[MARK]=true
  const isTop=window===window.top
+ const youtube=/(^|\.)youtube\.com$/i.test(location.hostname)
  const MIN_DURATION=60
  let childKey=''
  let childUrl=''
@@ -24,7 +25,15 @@
   }catch{}
   return null
  }
+ let cachedHref,cachedKey
  function pageKey(){
+  if(cachedHref!==location.href){
+   cachedHref=location.href
+   cachedKey=makePageKey()
+  }
+  return cachedKey
+ }
+ function makePageKey(){
   const yt=ytUrlId()
   if(yt)return 'yt:'+yt
   try{
@@ -38,6 +47,7 @@
   }catch{return location.href}
  }
  function isYouTubeAd(){
+  if(!youtube)return false
   try{
    return !!document.querySelector('.html5-video-player.ad-showing,.html5-video-player.ad-interrupting')
   }catch{return false}
@@ -53,21 +63,32 @@
    collectShadowVideos(shadow,out)
   }
  }
- function collectVideos(doc,out){
+ // Live tag collections update on insertion or removal. Weak keys allow
+ // an iframe's previous document and all its media to be collected.
+ const sources=new WeakMap()
+ function collectVideos(doc,out,force){
   if(!doc)return
-  try{
-   for(const v of doc.querySelectorAll('video'))out.push(v)
-  }catch{}
-  try{
-   for(const f of doc.querySelectorAll('iframe')){
-    try{
-     if(f.contentDocument)collectVideos(f.contentDocument,out)
-    }catch{}
-   }
-  }catch{}
-  if(!out.length)collectShadowVideos(doc,out)
+  let source=sources.get(doc)
+  if(!source){
+   source={videos:doc.getElementsByTagName('video'),frames:doc.getElementsByTagName('iframe'),retry:0}
+   sources.set(doc,source)
+  }
+  const {videos,frames}=source
+  for(let i=0;i<videos.length;i++)out.push(videos[i])
+  for(let i=0;i<frames.length;i++){
+   try{collectVideos(frames[i].contentDocument,out,force)}catch{}
+  }
+  if(out.length){source.retry=0;return}
+  // Searching open shadow roots is the only full DOM walk. Cache misses
+  // briefly on unchanged pages, never cache a player or delay a resume.
+  const now=performance.now(),children=doc.body?.childElementCount
+  if(!force&&now<source.retry&&children===source.children&&doc.URL===source.url)return
+  collectShadowVideos(doc,out)
+  source.retry=out.length?0:now+15000
+  source.children=children
+  source.url=doc.URL
  }
- function readLocal(){
+ function readLocal(force=false){
   // Never store a scrolling YouTube preview as playback progress for the feed.
   if((location.hostname==='www.youtube.com'||location.hostname==='m.youtube.com')&&
     (location.pathname==='/'||['feed','results','shorts'].includes(location.pathname.split('/')[1])))return null
@@ -90,13 +111,15 @@
    }catch{}
   }
   const videos=[]
-  collectVideos(document,videos)
+  collectVideos(document,videos,force)
   let best=null,bestScore=-1
   for(const v of videos){
    if(!v||v.readyState<1)continue
    const d=v.duration,t=v.currentTime
    if(!Number.isFinite(d)||d<MIN_DURATION||!Number.isFinite(t)||t<0)continue
    if(v.loop&&v.muted)continue
+   // No size comparison or synchronous layout for a single player.
+   if(videos.length===1)return {t,d,ended:!!v.ended,video:v,yt:ytPlayer}
    let area=0
    try{
     const r=v.getBoundingClientRect()
@@ -123,7 +146,10 @@
   const now=performance.now()
   if(now-lastActivity<8000)return
   lastActivity=now
-  if(isTop)window.ipc?.postMessage('naut-video-active')
+  if(isTop){
+   // Web messaging can be disabled by the site-view privacy settings.
+   try{window.ipc?.postMessage('naut-video-active')}catch{}
+  }
   else window.top.postMessage({__nautVp:'active'},'*')
  }
  function reportToTop(force){
@@ -147,7 +173,7 @@
   const p=pendingSeek
   if(!p||p.done)return
   if(isTop&&p.key!==pageKey()){pendingSeek=null;return}
-  const info=readLocal()
+  const info=readLocal(true)
   if(!info)return
   if(p.t>=info.d-5){markResumed(p.token);return}
   if(p.appliedAt>0){
@@ -181,7 +207,7 @@
   const tok=p.token
   setTimeout(()=>{
    if(!pendingSeek||pendingSeek.token!==tok||pendingSeek.done)return
-   const cur=readLocal()
+   const cur=readLocal(true)
    if(!cur)return
    if(cur.t<3&&!pendingSeek.rechecked){
     pendingSeek.rechecked=true
@@ -273,10 +299,10 @@
   }
  })
 
- Object.defineProperty(window,Symbol.for('naut.vpRead'),{value:()=>{
+ Object.defineProperty(window,Symbol.for('naut.vpRead'),{value:(force=false)=>{
   const key=pageKey()
   if(key!==childKey){childKey=key;childUrl=location.href;childProg=null}
-  const local=readLocal()
+  const local=readLocal(force)
   if(local)return {t:local.t,d:local.d,ended:local.ended,url:location.href}
   if(childProg)return {t:childProg.t,d:childProg.d,ended:childProg.ended,url:childUrl||location.href}
   return null

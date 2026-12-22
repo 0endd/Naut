@@ -8,7 +8,17 @@
  // Spotify can keep its audio element outside the document. In that case
  // use only the visible web player's transport, timing and range controls.
  function siteTransport(){
-  const find=id=>document.querySelector('[data-testid="'+id+'"]')
+  // Spotify exposes timing and volume through several properties of the
+  // same few controls. Reuse those elements while the site keeps them live.
+  const controls=new Map()
+  const find=id=>{
+   const node=controls.get(id)?.deref()
+   if(node?.isConnected&&node.ownerDocument===document&&node.dataset.testid===id)return node
+   const next=document.querySelector('[data-testid="'+id+'"]')
+   if(next)controls.set(id,new WeakRef(next))
+   else controls.delete(id)
+   return next
+  }
   const playButton=()=>find('control-button-playpause')
   const parseClock=str=>str.trim().replace(/^[-−]/,'').split(':').reduce((n,t)=>n*60+(Number(t)||0),0)
   const readTime=id=>parseClock(find(id)?.textContent||'')
@@ -146,9 +156,9 @@
  const top=el('div','top',root)
  function metadata(){
   const meta=navigator.mediaSession?.metadata
-  const name=document.querySelector('[data-testid="context-item-link"],ytmusic-player-bar .title')?.textContent?.trim()
-  const by=document.querySelector('[data-testid="context-item-info-artist"],ytmusic-player-bar .byline a')?.textContent?.trim()
-  return {title:meta?.title||name,artist:meta?.artist||by,artwork:meta?.artwork}
+  const title=meta?.title||document.querySelector('[data-testid="context-item-link"],ytmusic-player-bar .title')?.textContent?.trim()
+  const artist=meta?.artist||document.querySelector('[data-testid="context-item-info-artist"],ytmusic-player-bar .byline a')?.textContent?.trim()
+  return {title,artist,artwork:meta?.artwork}
  }
  const meta=metadata()
  const title=meta?.title||document.title||location.hostname
@@ -276,15 +286,17 @@
  }
  function progress(){
   if(!music&&body.classList.contains('idle'))return
-  panel?.showTime()
+  const seconds=media.currentTime||0
+  panel?.showTime(seconds)
   const duration=media.duration,live=!Number.isFinite(duration)||duration<=0
   const total=live?'LIVE':format(duration)
   if(end.textContent!==total)end.textContent=total
-  seek.disabled=live||(isRemote&&!media.canSeek)
+  const disabled=live||(isRemote&&!media.canSeek)
+  if(seek.disabled!==disabled)seek.disabled=disabled
   if(seeking||performance.now()<seekHoldUntil)return
-  const elapsed=format(media.currentTime||0)
+  const elapsed=format(seconds)
   if(current.textContent!==elapsed)current.textContent=elapsed
-  value(seek,live?1:Math.min(1,Math.max(0,(media.currentTime||0)/duration)))
+  value(seek,live?1:Math.min(1,Math.max(0,seconds/duration)))
  }
  // YouTube restores its own saved volume after media element changes.
  // Keep the player and the element in agreement, including at zero.
@@ -324,7 +336,8 @@
   else setLevel(lastAudible||0.25)
  }
  function audio(){
-  level.disabled=isRemote&&!media.canVolume
+  const disabled=isRemote&&!media.canVolume
+  if(level.disabled!==disabled)level.disabled=disabled
   const amount=readVolume()
   const silent=!amount
   const position=music?Math.sqrt(amount):amount
@@ -336,13 +349,20 @@
    mute.setAttribute('aria-label',mute.title)
   }
   if(!level.matches(':active'))value(level,position)
-  level.title='Volume '+Math.round(position*100)+'%'
-  level.setAttribute('aria-valuetext',level.title)
+  const label='Volume '+Math.round(position*100)+'%'
+  if(level.title!==label){
+   level.title=label
+   level.setAttribute('aria-valuetext',label)
+  }
  }
+ let lastPaused
  function playback(){
-  glyph(play,media.paused?'play':'pause')
-  play.title=media.paused?'Play':'Pause';play.setAttribute('aria-label',play.title)
-  body.classList.toggle('playing',!media.paused)
+  const paused=media.paused
+  if(lastPaused===paused)return
+  lastPaused=paused
+  glyph(play,paused?'play':'pause')
+  play.title=paused?'Play':'Pause';play.setAttribute('aria-label',play.title)
+  body.classList.toggle('playing',!paused)
   reveal()
  }
  const fractionAt=e=>{
@@ -515,8 +535,11 @@
    '.playControls__'+(next?'next':'prev'),
    'ytmusic-player-bar [aria-label="'+track+'" i]'
   ]
+  // A page without track controls should only need a single DOM search.
+  const matches=document.querySelectorAll(selectors.join(','))
+  if(!matches.length)return null
   for(const selector of selectors){
-   const control=document.querySelector(selector)
+   const control=Array.prototype.find.call(matches,node=>node.matches(selector))
    if(control&&!control.matches(':disabled,[disabled],[aria-disabled="true"],[hidden]'))return control
   }
   return null
@@ -587,8 +610,9 @@
   if(copy.firstChild.textContent!==now)copy.firstChild.textContent=now
   const by=latest?.artist||location.hostname.replace(/^www\./,'')
   if(copy.lastChild.textContent!==by)copy.lastChild.textContent=by
-  previous.disabled=!trackControl(false)
-  next.disabled=!trackControl(true)
+  const noPrevious=!trackControl(false),noNext=!trackControl(true)
+  if(previous.disabled!==noPrevious)previous.disabled=noPrevious
+  if(next.disabled!==noNext)next.disabled=noNext
   loadArtwork(latest)
   panel.update()
  }

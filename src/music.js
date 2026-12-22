@@ -387,9 +387,11 @@ function musicPanel(){
    if(d.body.classList.contains('compact'))return
    for(const b of actions){
     const source=one(switches[b.className])
-    b.disabled=!usable(source)
-    b.hidden=!source&&b.parentElement===ratings
-    b.setAttribute('aria-pressed',String(source?.matches('[aria-pressed=true],[aria-checked=true],[active]')||false))
+    const disabled=!usable(source),hidden=!source&&b.parentElement===ratings
+    const pressed=String(source?.matches('[aria-pressed=true],[aria-checked=true],[active]')||false)
+    if(b.disabled!==disabled)b.disabled=disabled
+    if(b.hidden!==hidden)b.hidden=hidden
+    if(b.getAttribute('aria-pressed')!==pressed)b.setAttribute('aria-pressed',pressed)
    }
    if(words.hidden)renderQueue()
    else updateWords()

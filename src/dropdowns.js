@@ -89,11 +89,12 @@ function initSuggestions(input){
   if($('.suggestions'))closeMenu()
   if(!state||state.incognito||state.tabs[state.active].private)return
   const isInput=e&&e.type==='input'
-  const isDelete=isInput&&(e.inputType?.startsWith('delete')||e.inputType==='historyUndo')
   const raw=input.value
   const q=raw===state.tabs[state.active].url?'':raw.trim()
   suggestTyped=q
-  suggestInline=isInput&&!isDelete&&q.length>=2&&!q.includes(' ')&&input.selectionStart===raw.length&&input.selectionEnd===raw.length
+  // Keep pasted, dropped and IME-provided text verbatim. A late suggestion
+  // may still populate the dropdown, but only typing can complete a host.
+  suggestInline=isInput&&e.inputType==='insertText'&&!e.isComposing&&q.length>=2&&!q.includes(' ')&&input.selectionStart===raw.length&&input.selectionEnd===raw.length
   suggestTimer=setTimeout(()=>{
    if(document.activeElement===input&&n===suggestionId)send('suggest',JSON.stringify([n,input.id,q.slice(0,160)]))
   },45)
@@ -140,7 +141,7 @@ function suggestions(n,id,rows){
  const input=document.getElementById(id)
  if(!input||document.activeElement!==input||n!==suggestionId||!rows.length||state.incognito||state.tabs[state.active].private)return
  // Inline host completion (like Chrome/Firefox) when typing forward into a host prefix match.
- if(suggestInline&&suggestTyped&&input.value===suggestTyped){
+ if(suggestInline&&suggestTyped&&input.value===suggestTyped&&input.selectionStart===input.value.length&&input.selectionEnd===input.value.length){
   const top=rows[0]
   if(top&&top[2]!=='search'){
    try{

@@ -47,6 +47,16 @@ fn is_music_host(host: &str) -> bool {
     )
 }
 
+// Don't wake a renderer for a snapshot the progress store will discard.
+pub fn supports_url(raw: &str) -> bool {
+    privacy::web_url(raw).is_some_and(|url| {
+        let host = url.host_str().unwrap_or_default();
+        !is_music_host(host)
+            && !(matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com")
+                && url.path().starts_with("/shorts/"))
+    })
+}
+
 fn is_timestamp_param(key: &str) -> bool {
     matches!(
         key.to_ascii_lowercase().as_str(),
@@ -275,10 +285,7 @@ impl Store {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        serde_json::to_writer(&mut file, &self.entries)?;
-        file.persist(path)?;
-        Ok(())
+        crate::save_json(path, &self.entries, false)
     }
 }
 
@@ -288,6 +295,16 @@ mod tests {
 
     #[test]
     fn normalizes_video_urls_and_skips_music_and_shorts() {
+        for url in [
+            "https://music.youtube.com/watch?v=abc",
+            "https://open.spotify.com/track/123",
+            "https://www.soundcloud.com/song",
+            "https://www.youtube.com/shorts/abc",
+            "about:blank",
+        ] {
+            assert!(!supports_url(url));
+        }
+        assert!(supports_url("https://www.youtube.com/watch?v=abc"));
         assert_eq!(
             normalize_key("https://www.youtube.com/watch?v=abc123XYZ&list=PL1&index=2&t=120s&si=track").as_deref(),
             Some("https://www.youtube.com/watch?v=abc123XYZ")
