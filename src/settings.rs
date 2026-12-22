@@ -64,6 +64,8 @@ pub struct Settings {
     pub microphone_prompt: bool,
     pub https: bool,
     pub cloudflare_dns: bool,
+    pub tor: bool,
+    pub tor_kill_switch: bool,
     pub stream_defaults_updated: bool,
     pub stream_start: bool,
     pub stream_border: bool,
@@ -144,6 +146,8 @@ impl Default for Settings {
             microphone_prompt: true,
             https: false,
             cloudflare_dns: false,
+            tor: false,
+            tor_kill_switch: false,
             stream_defaults_updated: true,
             stream_start: false,
             stream_border: true,
@@ -199,7 +203,7 @@ impl Settings {
             "prev", "next", "togglebar", "hardreload", "lockPlayer", "privacy",
             "space:0", "space:1", "space:2", "space:3", "space:4", "space:5", "space:6", "space:7",
             "link:0", "link:1", "link:2", "link:3", "link:4", "link:5"];
-        const QUICK: &[&str] = &["pageZoom", "ublock", "saver", "dark_sites", "match_site", "wallpaper_saver", "auto_pip", "minimise_pip", "background", "sounds", "history", "puzzle", "palette", "shield", "globe"];
+        const QUICK: &[&str] = &["pageZoom", "tor", "tor_kill_switch", "ublock", "saver", "dark_sites", "match_site", "wallpaper_saver", "auto_pip", "minimise_pip", "background", "sounds", "history", "puzzle", "palette", "shield", "globe"];
         self.toolbar_config.len() <= 16384
             && self.quick_hidden.len() <= 32
             && self.quick_hidden.iter().all(|s| s.len() <= 40)
