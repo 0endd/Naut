@@ -171,7 +171,8 @@ sound:'M3 9h4l5-5v16l-5-5H3ZM16 9q3 3 0 6M19 6q5 6 0 12',
 quiet:'M3 9h4l5-5v16l-5-5H3ZM16 9l6 6m0-6-6 6',
 play:'M7 5.5v13l11-6.5Z',pause:'M6.5 5h4v14h-4ZM13.5 5h4v14h-4Z',
 globe:'M21 12a9 9 0 11-18 0 9 9 0 1118 0M3 12h18M12 3q-8 9 0 18 8-9 0-18',
-spin:'M21 12a9 9 0 10-9 9',warn:'M12 3 2 21h20ZM12 9v5m0 3v.5'}
+spin:'M21 12a9 9 0 10-9 9',warn:'M12 3 2 21h20ZM12 9v5m0 3v.5',
+tor:'M12 2c3.9 0 7 3.1 7 7 0 5-4.4 7.7-5.6 12.6a1.5 1.5 0 0 1-2.8 0C9.4 16.7 5 14 5 9c0-3.9 3.1-7 7-7ZM12 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z'}
 function icon(k){
  if(k==='logo')return '/*LOGO*/'
  return '<svg viewBox="0 0 24 24" aria-hidden="true" class="'+k+'"><path d="'+paths[k]+'"/></svg>'
@@ -231,7 +232,14 @@ function update(s){
  $('#settings').hidden=!settings
  syncToolbarEditor()
  }
- if(!prev||prev.loading!==tab.loading)$('#line').hidden=!tab.loading
+ const torConnecting=s.tor?.phase==='connecting'
+ if(!prev||prev.loading!==tab.loading||torConnecting!==(state?.tor?.phase==='connecting')){
+  const line=$('#line')
+  line.hidden=!(tab.loading||torConnecting)
+  line.classList.toggle('tor',torConnecting)
+  document.body.classList.toggle('torConnecting',torConnecting)
+  if(torConnecting){line.style.animation='none';void line.offsetWidth;line.style.animation=''}
+ }
  if(changed||s.panel!==state?.panel||s.bar!==state?.bar||s.prefs.compact!==state?.prefs.compact)closeMenu()
  if(modeChanged||s.bar!==state?.bar||s.prefs!==state?.prefs)$('#bookmarkBar').hidden=!s.bar&&!(toolbarEditing&&s.prefs.bar)
  if(s.bar!==state?.bar)fitBookmarks()
