@@ -316,7 +316,7 @@ function update(s){
   }
   if(old?.unloaded!==t.unloaded){
    el.classList.toggle('asleep',!!t.unloaded)
-   if(t.unloaded)el.title='Sleeping Â· Reopens when selected'
+   if(t.unloaded)el.title='Sleeping · Reopens when selected'
    else el.removeAttribute('title')
   }
   if(!old||t.url!==old.url||t.loading!==old.loading||t.private!==old.private){

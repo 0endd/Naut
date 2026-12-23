@@ -46,7 +46,14 @@ pub fn resolve(input: &str, engine: &str) -> Option<String> {
     if s.is_empty() || s.chars().any(char::is_control) {
         return None;
     }
-    let explicit = s.contains("://");
+    // Only a real scheme at the start counts. A search or a query string can
+    // contain another address.
+    let explicit = s.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
     let candidate = if explicit {
         s.to_owned()
     } else {
@@ -71,6 +78,7 @@ pub fn resolve(input: &str, engine: &str) -> Option<String> {
                 "edge",
                 "blob",
                 "vbscript",
+                "view-source",
             ]
             .iter()
             .any(|p| prefix.eq_ignore_ascii_case(p))
@@ -544,6 +552,10 @@ mod tests {
             "https://localhost:8080/"
         );
         assert_eq!(resolve("http://[::1]:8000").unwrap(), "http://[::1]:8000/");
+        assert_eq!(
+            resolve("example.org/login?next=https://example.com/a").unwrap(),
+            "https://example.org/login?next=https://example.com/a"
+        );
     }
     #[test]
     fn search() {
@@ -556,6 +568,10 @@ mod tests {
                 .unwrap()
                 .contains("?q=site%3A")
         );
+        assert_eq!(
+            resolve("what does http:// mean").unwrap(),
+            "https://duckduckgo.com/?q=what+does+http%3A%2F%2F+mean"
+        );
     }
     #[test]
     fn schemes() {
@@ -565,6 +581,7 @@ mod tests {
             "file:///C:/test",
             "https://test:pass@example.org",
             "edge://settings",
+            "view-source:https://example.org",
         ] {
             assert!(!is_web(s));
             assert!(resolve(s).is_none());

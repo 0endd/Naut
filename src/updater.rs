@@ -108,12 +108,19 @@ pub fn cleanup_old() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    for suffix in [".old", ".new"] {
-        let path = sidecar(&exe, suffix);
-        if path.is_file() {
-            let _ = fs::remove_file(path);
-        }
+    let _ = fs::remove_file(sidecar(&exe, ".old"));
+    // Every launch runs this, including links handed to an open window. That
+    // window may be writing `.new` right now, so only remove abandoned files.
+    let staged = sidecar(&exe, ".new");
+    if is_abandoned(&staged, Duration::from_secs(3600)) {
+        let _ = fs::remove_file(staged);
     }
+}
+
+fn is_abandoned(path: &Path, max_age: Duration) -> bool {
+    path.metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= max_age))
 }
 
 fn parse_release_json(raw: &str) -> Result<Option<Info>> {
@@ -136,7 +143,13 @@ fn parse_release_json(raw: &str) -> Result<Option<Info>> {
         return Ok(None);
     };
     let body = v["body"].as_str().unwrap_or("");
-    let sha256 = extract_sha256(body);
+    // GitHub's own digest belongs to this exact asset. The notes may list
+    // checksums for several files.
+    let sha256 = asset["digest"]
+        .as_str()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .and_then(extract_sha256)
+        .or_else(|| extract_sha256(body));
     let version = tag.trim_start_matches(['v', 'V']).to_owned();
     let title = v["name"]
         .as_str()
@@ -183,10 +196,7 @@ fn parse_release_json(raw: &str) -> Result<Option<Info>> {
 }
 
 pub fn check_latest() -> Result<Option<Info>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
+    let agent = crate::http::agent(Duration::from_secs(12));
     let endpoint = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut response = agent
         .get(&endpoint)
@@ -206,15 +216,18 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
     if !info.asset_url.starts_with(&prefix) {
         return Err("Untrusted update download URL.".into());
     }
+    let Some(expected_hash) = &info.sha256 else {
+        return Err(
+            "This release has no SHA-256 checksum, so it cannot be verified. Download it from GitHub instead."
+                .into(),
+        );
+    };
     let current = std::env::current_exe()?;
     let staged = sidecar(&current, ".new");
     let backup = sidecar(&current, ".old");
     let _ = fs::remove_file(&staged);
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
-        .build()
-        .into();
+    let agent = crate::http::agent(Duration::from_secs(180));
     let mut response = agent
         .get(&info.asset_url)
         .header("User-Agent", &format!("Naut/{CURRENT_VERSION}"))
@@ -271,16 +284,14 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
         let _ = fs::remove_file(&staged);
         return Err("Downloaded file is not a valid Windows executable.".into());
     }
-    if let Some(expected_hash) = &info.sha256 {
-        let actual: String = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if actual != *expected_hash {
-            let _ = fs::remove_file(&staged);
-            return Err("Update SHA-256 verification failed. Aborted for safety.".into());
-        }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if actual != *expected_hash {
+        let _ = fs::remove_file(&staged);
+        return Err("Update SHA-256 verification failed. Aborted for safety.".into());
     }
     on_progress(100);
 
@@ -299,6 +310,8 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
 pub fn relaunch(exe: &Path) -> Result<()> {
     Command::new(exe)
         .arg(format!("--wait-pid={}", std::process::id()))
+        // Reopen the same profile, not the default one.
+        .args(std::env::args_os().filter(|a| a.to_string_lossy().starts_with("--data-dir=")))
         .spawn()
         .map_err(|e| format!("Updated, but could not relaunch Naut. {e}"))?;
     Ok(())
@@ -345,5 +358,34 @@ mod tests {
         // Reject untrusted asset domain
         let bad = payload.replace("https://github.com/0endd/Naut/releases/download/", "https://evil.invalid/");
         assert!(parse_release_json(&bad).unwrap().is_none());
+
+        // The asset's own digest wins over a checksum in the notes.
+        let digest = payload.replace(
+            "\"size\":1000000",
+            &format!("\"size\":1000000,\"digest\":\"sha256:{}\"", "b".repeat(64)),
+        );
+        assert_ne!(digest, payload);
+        let info = parse_release_json(&digest).unwrap().unwrap();
+        assert_eq!(info.sha256.as_deref(), Some("b".repeat(64).as_str()));
+    }
+
+    #[test]
+    fn unverifiable_release_is_refused_before_downloading() {
+        let info = Info {
+            asset_url: format!("https://github.com/{REPO}/releases/download/v9.9.9/naut.exe"),
+            sha256: None,
+            ..Info::idle()
+        };
+        let error = download_and_replace(&info, |_| panic!("must not download")).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+    }
+
+    #[test]
+    fn cleanup_keeps_a_download_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("naut.exe.new");
+        assert!(!is_abandoned(&staged, Duration::ZERO));
+        fs::write(&staged, b"MZ").unwrap();
+        assert!(!is_abandoned(&staged, Duration::from_secs(3600)));
     }
 }

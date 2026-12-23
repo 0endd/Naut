@@ -30,7 +30,26 @@ pub fn listing(input: &str) -> Option<String> {
         ["", "detail", id] | ["", "detail", _, id] => *id,
         _ => return None,
     };
-    (id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))).then(|| id.into())
+    valid_id(id).then(|| id.into())
+}
+
+// WebView2 ships without Google's extension service. The store's own "Add to
+// Chrome" button therefore downloads from this address, which never resolves.
+const DISABLED_STORE_HOST: &str = "permanently-removed.invalid";
+
+/// The extension that the store's own install button tried to download.
+pub fn disabled_install(uri: &str) -> Option<String> {
+    let url = url::Url::parse(uri).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some(DISABLED_STORE_HOST) {
+        return None;
+    }
+    let (_, request) = url.query_pairs().find(|(key, _)| key == "x")?;
+    let id = request.split('&').find_map(|part| part.strip_prefix("id="))?;
+    valid_id(id).then(|| id.into())
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 #[derive(Message)]
@@ -123,24 +142,25 @@ pub fn download(id: &str) -> Result<Package> {
         std::env::var_os("SystemRoot").ok_or("Missing Windows directory")?,
     )
     .join(r"System32\curl.exe");
-    let status = Command::new(curl)
-        .creation_flags(0x08000000)
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-filesize",
-            &MAX_ARCHIVE_BYTES.to_string(),
-            "--max-time",
-            "60",
-            "-o",
-        ])
-        .arg(tmp.path())
-        .arg(url)
-        .status()?;
+    let mut command = Command::new(curl);
+    command.creation_flags(0x08000000).args([
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        &MAX_ARCHIVE_BYTES.to_string(),
+        "--max-time",
+        "60",
+    ]);
+    // Use the same route as web pages, so Tor and the kill switch apply here too.
+    let port = crate::tor::proxy_port();
+    if port != 0 {
+        command.args(["--proxy", &format!("http://127.0.0.1:{port}"), "--noproxy", ""]);
+    }
+    let status = command.arg("-o").arg(tmp.path()).arg(url).status()?;
     if !status.success() || tmp.as_file().metadata()?.len() > MAX_ARCHIVE_BYTES {
         return Err("Chrome Web Store download failed or exceeded 64 MB.".into());
     }
@@ -220,6 +240,24 @@ mod tests {
             .is_none()
         );
         assert!(listing("https://chromewebstore.google.com/detail/invalid").is_none());
+    }
+    #[test]
+    fn recognises_the_stores_disabled_install_button() {
+        let id = "eimadpbcbfnmbkopoojfekhnkhdbieeh";
+        let uri = |host: &str, id: &str| {
+            format!("https://{host}/?response=redirect&prod=chromiumcrx&acceptformat=crx3,puff&x=id%3D{id}%26installsource%3Dondemand%26uc")
+        };
+        assert_eq!(disabled_install(&uri(DISABLED_STORE_HOST, id)).as_deref(), Some(id));
+        for other in [
+            uri("clients2.google.com", id),
+            uri("permanently-removed.invalid.example.com", id),
+            uri(DISABLED_STORE_HOST, "not-an-extension-id"),
+            format!("https://{DISABLED_STORE_HOST}/?id={id}"),
+            format!("http://{DISABLED_STORE_HOST}/?x=id%3D{id}"),
+            String::new(),
+        ] {
+            assert!(disabled_install(&other).is_none(), "{other}");
+        }
     }
     #[test]
     fn live_store_when_requested() -> Result<()> {

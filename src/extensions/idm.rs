@@ -56,6 +56,10 @@ impl Handoff {
         if !should_use_idm(self.active.get(), url, total_bytes, self.min_bytes.get()) {
             return false;
         }
+        // IDM connects by itself and would reveal the real address.
+        if crate::tor::direct_traffic_blocked() {
+            return false;
+        }
         let Some(exe) = &self.exe else {
             return false;
         };

@@ -10,7 +10,7 @@ type Client = TorClient<tor_rtcompat::PreferredRuntime>;
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -40,7 +40,14 @@ const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(180);
 const SAFE_TOR_PORTS: &[u16] = &[80, 443, 8080, 8443];
 
 static PROXY_PORT: AtomicU16 = AtomicU16::new(0);
+static TOR_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+
+/// Tor or its kill switch is on, so nothing may connect outside the proxy.
+/// This also holds when the Tor service itself could not start.
+pub fn direct_traffic_blocked() -> bool {
+    TOR_REQUESTED.load(Ordering::SeqCst)
+}
 
 pub fn proxy_port() -> u16 {
     PROXY_PORT.load(Ordering::SeqCst)
@@ -68,21 +75,21 @@ pub struct Info {
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
 struct DohCache {
-    entries: HashMap<String, (IpAddr, Instant)>,
+    entries: HashMap<String, (Vec<IpAddr>, Instant)>,
 }
 
 impl DohCache {
-    fn get(&self, host: &str) -> Option<IpAddr> {
-        let (ip, expires) = self.entries.get(host)?;
-        (Instant::now() < *expires).then_some(*ip)
+    fn get(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let (ips, expires) = self.entries.get(host)?;
+        (Instant::now() < *expires).then(|| ips.clone())
     }
-    fn insert(&mut self, host: String, ip: IpAddr) {
+    fn insert(&mut self, host: String, ips: Vec<IpAddr>) {
         let now = Instant::now();
         self.entries.retain(|_, (_, expires)| now < *expires);
         if self.entries.len() >= 256 {
             self.entries.clear();
         }
-        self.entries.insert(host, (ip, now + Duration::from_secs(60)));
+        self.entries.insert(host, (ips, now + Duration::from_secs(60)));
     }
 }
 
@@ -307,6 +314,7 @@ impl Service {
 
     pub fn apply(&self, enabled: bool, kill_switch: bool, doh: bool) {
         let inner = &self.inner;
+        TOR_REQUESTED.store(enabled || kill_switch, Ordering::SeqCst);
         inner.doh.store(doh, Ordering::Relaxed);
         if !inner.available {
             return;
@@ -631,10 +639,7 @@ async fn route(service: &Service, port: u16) -> std::result::Result<Route, Strin
 }
 
 fn doh_lookup(host: &str) -> std::result::Result<Vec<IpAddr>, String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(6)))
-        .build()
-        .into();
+    let agent = crate::http::agent(Duration::from_secs(6));
     let name = url::form_urlencoded::byte_serialize(host.as_bytes()).collect::<String>();
     let mut ips = Vec::new();
     for kind in ["A", "AAAA"] {
@@ -674,40 +679,79 @@ fn doh_lookup(host: &str) -> std::result::Result<Vec<IpAddr>, String> {
     Ok(ips)
 }
 
+const MAX_ADDRESSES: usize = 4;
+
+/// Addresses to try in order. A site can publish an address this network cannot
+/// reach, and a local server often listens on only one loopback address.
 async fn resolve_direct(
     service: &Service,
     host: &str,
     port: u16,
-) -> std::result::Result<SocketAddr, String> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+) -> std::result::Result<Vec<SocketAddr>, String> {
+    // Url::host_str keeps the brackets around an IPv6 address.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") {
+        // Browsers always treat these as loopback. Never ask a DNS server.
+        return Ok(vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        ]);
     }
     let inner = &service.inner;
     if inner.doh.load(Ordering::Relaxed) {
-        if let Some(ip) = inner.doh_cache.lock().unwrap().get(host) {
-            return Ok(SocketAddr::new(ip, port));
-        }
-        let name = host.to_owned();
-        let ips = tokio::task::spawn_blocking(move || doh_lookup(&name))
-            .await
-            .map_err(|e| e.to_string())??;
-        let ip = ips
-            .iter()
-            .find(|ip| ip.is_ipv4())
-            .or_else(|| ips.first())
-            .copied()
-            .unwrap();
-        inner.doh_cache.lock().unwrap().insert(host.to_owned(), ip);
-        return Ok(SocketAddr::new(ip, port));
+        let cached = inner.doh_cache.lock().unwrap().get(host);
+        let ips = match cached {
+            Some(ips) => ips,
+            None => {
+                let name = host.to_owned();
+                let mut ips = tokio::task::spawn_blocking(move || doh_lookup(&name))
+                    .await
+                    .map_err(|e| e.to_string())??;
+                ips.sort_by_key(|ip| !ip.is_ipv4());
+                ips.truncate(MAX_ADDRESSES);
+                inner
+                    .doh_cache
+                    .lock()
+                    .unwrap()
+                    .insert(host.to_owned(), ips.clone());
+                ips
+            }
+        };
+        return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
     }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("Could not resolve {host}. {e}"))?
+        .take(MAX_ADDRESSES)
         .collect();
-    addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("No address found for {host}."))
+    if addrs.is_empty() {
+        return Err(format!("No address found for {host}."));
+    }
+    Ok(addrs)
+}
+
+async fn connect_direct(
+    host: &str,
+    addrs: &[SocketAddr],
+) -> std::result::Result<TcpStream, String> {
+    let mut error = format!("No address found for {host}.");
+    for (i, addr) in addrs.iter().enumerate() {
+        // Do not spend the whole wait on one dead address while others remain.
+        let limit = Duration::from_secs(if i + 1 == addrs.len() { 20 } else { 5 });
+        match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => error = format!("Could not connect to {host}. {e}"),
+            Err(_) => error = format!("Connection to {host} timed out."),
+        }
+    }
+    Err(error)
 }
 
 async fn open_upstream(
@@ -735,11 +779,14 @@ async fn open_upstream(
             }
         }
         Route::Direct => {
-            let addr = resolve_direct(service, host, port).await?;
-            let stream = tokio::time::timeout(Duration::from_secs(20), TcpStream::connect(addr))
-                .await
-                .map_err(|_| format!("Connection to {host} timed out."))?
-                .map_err(|e| format!("Could not connect to {host}. {e}"))?;
+            let addrs = resolve_direct(service, host, port).await?;
+            let stream = connect_direct(host, &addrs).await?;
+            // Tor or the kill switch may have been turned on while connecting.
+            if service.inner.enabled.load(Ordering::SeqCst)
+                || service.inner.kill_switch.load(Ordering::SeqCst)
+            {
+                return Err("Web traffic is blocked until Tor is on and connected.".into());
+            }
             let _ = stream.set_nodelay(true);
             Ok(Upstream::Direct(stream))
         }
@@ -1060,6 +1107,45 @@ mod tests {
         service.force_phase(false, false, Phase::Off);
         let reply = send_proxy(proxy, request.as_bytes());
         assert!(reply.contains("hello-from-origin"), "direct traffic did not resume: {reply}");
+    }
+
+    #[test]
+    fn localhost_reaches_a_server_on_one_loopback_address() {
+        let (_dir, service) = test_service();
+        // Secure DNS must not be asked about localhost.
+        service.inner.doh.store(true, Ordering::Relaxed);
+        let (origin, _job) = origin_server();
+        let request = format!(
+            "GET http://localhost:{}/hello HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            origin.port()
+        );
+        let reply = send_proxy(service.local_port(), request.as_bytes());
+        assert!(reply.contains("hello-from-origin"), "unexpected reply: {reply}");
+    }
+
+    #[test]
+    fn direct_connections_try_the_next_address() {
+        let (_dir, service) = test_service();
+        let (origin, _job) = origin_server();
+        // Bind and release a port so that nothing is listening on it.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert!(connect_direct("test", &[closed, origin]).await.is_ok());
+            assert!(connect_direct("test", &[closed]).await.is_err());
+            assert!(connect_direct("test", &[]).await.is_err());
+            assert_eq!(
+                resolve_direct(&service, "[::1]", 80).await.unwrap(),
+                vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 80))]
+            );
+        });
     }
 
     #[test]

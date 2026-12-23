@@ -152,12 +152,17 @@ pub fn destination_dir(archive: &Path) -> Option<PathBuf> {
     if clean_stem.is_empty() {
         return None;
     }
-    let candidate = parent.join(clean_stem);
-    if candidate.is_file() {
-        Some(parent.join(format!("{clean_stem}-extracted")))
+    let name = if parent.join(clean_stem).is_file() {
+        format!("{clean_stem}-extracted")
     } else {
-        Some(candidate)
-    }
+        clean_stem.to_owned()
+    };
+    // Extraction overwrites without asking. Never reuse a folder that may hold
+    // edited files or an earlier download.
+    std::iter::once(name.clone())
+        .chain((2..1000).map(|n| format!("{name} ({n})")))
+        .map(|name| parent.join(name))
+        .find(|path| !path.exists())
 }
 
 #[derive(Clone)]
@@ -306,6 +311,21 @@ mod tests {
             destination_dir(Path::new(r"C:\Downloads\Archive.part01.rar")),
             Some(PathBuf::from(r"C:\Downloads\Archive"))
         );
+    }
+
+    #[test]
+    fn never_extracts_over_an_existing_folder() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("mod.zip");
+        assert_eq!(destination_dir(&archive), Some(dir.path().join("mod")));
+        fs::create_dir(dir.path().join("mod"))?;
+        assert_eq!(destination_dir(&archive), Some(dir.path().join("mod (2)")));
+        fs::create_dir(dir.path().join("mod (2)"))?;
+        assert_eq!(destination_dir(&archive), Some(dir.path().join("mod (3)")));
+        let plain = dir.path().join("notes.zip");
+        fs::write(dir.path().join("notes"), b"file")?;
+        assert_eq!(destination_dir(&plain), Some(dir.path().join("notes-extracted")));
+        Ok(())
     }
 
     #[test]

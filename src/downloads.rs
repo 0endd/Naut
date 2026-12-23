@@ -655,6 +655,12 @@ impl Downloads {
                         } else {
                             String::new()
                         };
+                        // This download can only fail, so install through Naut instead.
+                        if let Some(id) = crate::extensions::store::disabled_install(&uri) {
+                            args.SetCancel(true)?;
+                            let _ = proxy.send_event(Msg::StoreRequest(source, id));
+                            return Ok(());
+                        }
                         let mut raw_path = PWSTR::null();
                         let file_path = if args.ResultFilePath(&mut raw_path).is_ok() {
                             webview2_com::take_pwstr(raw_path)

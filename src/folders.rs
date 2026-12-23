@@ -1,6 +1,17 @@
 use super::{Bookmark, Library, Result, privacy};
 use std::collections::BTreeSet;
 pub type Folder = Vec<String>;
+/// Follow a renamed or moved folder in a saved order. Returns whether it changed.
+pub fn rename_in_order(order: &mut [Folder], old: &Folder, new: &Folder) -> bool {
+    let mut changed = false;
+    for path in order {
+        if old != new && path.starts_with(old) {
+            path.splice(..old.len(), new.iter().cloned());
+            changed = true;
+        }
+    }
+    changed
+}
 impl Library {
     pub fn rebuild_paths(&mut self) {
         let mut paths = BTreeSet::new();
@@ -167,6 +178,17 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renamed_folder_keeps_its_place() {
+        let path = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Folder>();
+        let mut order = vec![path(&["B"]), path(&["A"]), path(&["A", "Sub"]), path(&["Ab"])];
+        assert!(!rename_in_order(&mut order, &path(&["A"]), &path(&["A"])));
+        assert!(rename_in_order(&mut order, &path(&["A"]), &path(&["C"])));
+        assert_eq!(
+            order,
+            [path(&["B"]), path(&["C"]), path(&["C", "Sub"]), path(&["Ab"])]
+        );
+    }
     #[test]
     fn move_nested() {
         let mut l = Library::default();

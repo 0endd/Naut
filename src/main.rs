@@ -13,6 +13,7 @@ mod ui_sound;
 mod extensions;
 mod folders;
 mod history;
+mod http;
 mod import;
 mod popups;
 use folders::Folder;
@@ -99,6 +100,7 @@ fn save_json(path: &std::path::Path, value: &impl Serialize, pretty: bool) -> Re
 
 #[derive(Debug)]
 enum Msg {
+    StoreRequest(u64, String),
     StoreReady(std::result::Result<extensions::store::Package, String>),
     TrayOpen,
     TrayQuit,
@@ -1844,6 +1846,8 @@ impl Browser {
                 include_str!("idle_tab.js"),
                 "\n",
                 include_str!("video_progress.js"),
+                "\n",
+                include_str!("store_page.js"),
                 previews,
             ].concat())
             .with_ipc_handler(move |request| {
@@ -1895,6 +1899,8 @@ impl Browser {
         if self.prefs.dark_sites {
             privacy::dark(&view, true)?
         }
+        // A reopened tab keeps its id but gets a new view without the guard.
+        self.tor_scripts.remove(&id);
         if self.tor.enabled() {
             disguise_tor_page(
                 &mut self.tor_scripts,
@@ -2279,27 +2285,96 @@ impl Browser {
         let target = self.path.with_file_name("settings.json");
         save_json(&target, &self.prefs, true)
     }
+    fn install_from_store(&mut self, tab: usize, id: String) -> Result<()> {
+        if self
+            .extensions
+            .list()
+            .iter()
+            .any(|e| e.runtime_id.as_ref() == Some(&id))
+        {
+            return Err("This extension is already installed.".into());
+        }
+        let proxy = self.proxy.clone();
+        self.ui
+            .evaluate_script(&format!("storeProgress({})", json!(id)))?;
+        self.store_install = Some((self.tabs[tab].id, id.clone()));
+        std::thread::spawn(move || {
+            let result = extensions::store::download(&id).map_err(|e| e.to_string());
+            let _ = proxy.send_event(Msg::StoreReady(result));
+        });
+        Ok(())
+    }
+    // The store's own "Add to Chrome" button was confirmed in tab `source`.
+    fn install_requested_by_page(&mut self, source: u64, id: String) -> Result<()> {
+        // Any page can start a download, so only trust the store's own listing.
+        let tab = self
+            .tabs
+            .iter()
+            .position(|t| {
+                t.id == source && extensions::store::listing(&t.url).as_ref() == Some(&id)
+            })
+            .ok_or("Open the extension's Chrome Web Store page, then choose Add to Naut.")?;
+        if self.incognito || self.tabs[tab].private {
+            return Err("Extensions can't be added from Incognito. Open this page in a normal tab.".into());
+        }
+        match &self.store_install {
+            None => self.install_from_store(tab, id),
+            Some(running) if *running == (source, id) => Ok(()),
+            Some(_) => Err("Another extension is still installing. Try again in a moment.".into()),
+        }
+    }
+    fn finish_store_install(
+        &mut self,
+        source: u64,
+        requested: &String,
+        result: std::result::Result<extensions::store::Package, String>,
+    ) -> Result<Option<extensions::ExtensionInfo>> {
+        self.ui.evaluate_script("storeProgress(null)")?;
+        if self.tray.is_some()
+            || !self.tabs.iter().any(|t| {
+                t.id == source
+                    && !t.private
+                    && extensions::store::listing(&t.url).as_ref() == Some(requested)
+            })
+        {
+            return Ok(None);
+        }
+        let info = self
+            .extensions
+            .install_store(self.blocker.anchor(), result?, requested)?;
+        self.policy.set_extensions(self.extensions.runtime_ids());
+        Ok(Some(info))
+    }
+    // store_page.js waits for this before the store page shows a result.
+    fn report_to_store(&self, source: u64, installed: bool) {
+        if let Some(page) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == source)
+            .and_then(|t| t.page.as_ref())
+        {
+            let _ = page.evaluate_script(&format!(
+                "dispatchEvent(new CustomEvent('naut-store-result',{{detail:{installed}}}))"
+            ));
+        }
+    }
     fn handle(&mut self, msg: Msg) -> Result<bool> {
         match msg {
+            Msg::StoreRequest(source, id) => {
+                if let Err(e) = self.install_requested_by_page(source, id) {
+                    self.report_to_store(source, false);
+                    return Err(e);
+                }
+            }
             Msg::StoreReady(result) => {
                 let Some((source, requested)) = self.store_install.take() else {
                     return Ok(false);
                 };
-                self.ui.evaluate_script("storeProgress(null)")?;
-                if self.tray.is_some()
-                    || !self.tabs.iter().any(|t| {
-                        t.id == source
-                            && !t.private
-                            && extensions::store::listing(&t.url).as_ref() == Some(&requested)
-                    })
-                {
+                let installed = self.finish_store_install(source, &requested, result);
+                self.report_to_store(source, matches!(installed, Ok(Some(_))));
+                let Some(info) = installed? else {
                     return Ok(false);
-                }
-                let package = result?;
-                let info =
-                    self.extensions
-                        .install_store(self.blocker.anchor(), package, &requested)?;
-                self.policy.set_extensions(self.extensions.runtime_ids());
+                };
                 if self.tabs[self.active].id == source && info.action.is_some() {
                     self.open_extension_panel(&info.id)?;
                 }
@@ -2482,7 +2557,11 @@ impl Browser {
                 if !self.incognito && (self.prefs.recover_tabs || self.prefs.startup_restore) {
                     let _ = self.recovery.save(&self.tabs, self.active, true);
                 }
-                updater::relaunch(&exe)?;
+                if let Err(e) = updater::relaunch(&exe) {
+                    self.update.phase = "error".into();
+                    self.update.message = e.to_string();
+                    return Err(e);
+                }
                 return Ok(true);
             }
             Msg::DownloadUpdated => {
@@ -2857,23 +2936,7 @@ impl Browser {
                         let id = extensions::store::listing(&self.tabs[current].url)
                             .filter(|id| *id == arg)
                             .ok_or("The store listing changed. Choose Add to Naut again.")?;
-                        if self
-                            .extensions
-                            .list()
-                            .iter()
-                            .any(|e| e.runtime_id.as_ref() == Some(&id))
-                        {
-                            return Err("This extension is already installed.".into());
-                        }
-                        let proxy = self.proxy.clone();
-                        self.ui
-                            .evaluate_script(&format!("storeProgress({})", json!(id)))?;
-                        self.store_install = Some((self.tabs[current].id, id.clone()));
-                        std::thread::spawn(move || {
-                            let result =
-                                extensions::store::download(&id).map_err(|e| e.to_string());
-                            let _ = proxy.send_event(Msg::StoreReady(result));
-                        });
+                        self.install_from_store(current, id)?;
                     }
                     "restoreSession" | "forgetSession"
                         if !self.incognito
@@ -3960,6 +4023,9 @@ impl Browser {
                         self.muted = mute;
                     }
                     "idmDownload" if !self.incognito && self.prefs.use_idm() && self.policy.allows(&arg) => {
+                        if tor::direct_traffic_blocked() {
+                            return Err("IDM cannot use Tor. Turn off Tor network to download with IDM.".into());
+                        }
                         self.extensions.idm.download(&arg)?;
                     }
                     "downloads" => {
@@ -4235,7 +4301,23 @@ impl Browser {
                     "folder" => {
                         let (old, dest, title): (Option<Folder>, Folder, String) =
                             serde_json::from_str(&arg)?;
+                        let renamed = old.clone().map(|old| {
+                            let mut new = dest.clone();
+                            new.push(title.trim().to_owned());
+                            (old, new)
+                        });
                         self.mutate_marks_and_folders(|lib| lib.folder_change(old, dest, &title))?;
+                        // Keep the folder's place on the bookmarks bar.
+                        if let Some((old, new)) = renamed {
+                            let order_path = self.path.with_file_name("toolbar-order.json");
+                            let mut order: Vec<Folder> = fs::read(&order_path)
+                                .ok()
+                                .and_then(|b| serde_json::from_slice(&b).ok())
+                                .unwrap_or_default();
+                            if folders::rename_in_order(&mut order, &old, &new) {
+                                let _ = fs::write(&order_path, serde_json::to_vec(&order)?);
+                            }
+                        }
                         self.ui.evaluate_script("editorDone()")?;
                     }
                     "dropfolder" => {
@@ -4299,7 +4381,9 @@ impl Browser {
                         }
                     }
                     "installUpdate" if !self.incognito => {
-                        if self.update.phase == "available" && !self.update.asset_url.is_empty() {
+                        if tor::direct_traffic_blocked() {
+                            self.warning = "Turn off Tor network to download the update from GitHub.".into();
+                        } else if self.update.phase == "available" && !self.update.asset_url.is_empty() {
                             self.update.phase = "downloading".into();
                             self.update.progress = 0;
                             self.update.dismissed = false;
@@ -4592,6 +4676,39 @@ fn browser_arguments(prefs: &Settings) -> String {
     }
     browser_args
 }
+// A damaged library must not stop the browser from opening. Keep the unreadable
+// file beside the new one so the bookmarks in it can still be recovered.
+fn load_library(data: &std::path::Path) -> Result<(Library, String)> {
+    for (name, legacy) in [("library.json", false), ("bookmarks.json", true)] {
+        let path = data.join(name);
+        if !path.exists() {
+            continue;
+        }
+        let raw = fs::read(&path)?;
+        let parsed = if legacy {
+            serde_json::from_slice(&raw).map(|marks| Library {
+                marks,
+                ..Default::default()
+            })
+        } else {
+            serde_json::from_slice::<Library>(&raw)
+        };
+        if let Ok(library) = parsed {
+            return Ok((library, String::new()));
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let kept = format!("{name}.damaged-{stamp}");
+        fs::rename(&path, data.join(&kept))?;
+        return Ok((
+            Library::default(),
+            format!("Your bookmarks file was damaged. It was kept as {kept} in Naut's data folder. "),
+        ));
+    }
+    Ok((Library::default(), String::new()))
+}
 fn run() -> Result<()> {
     updater::handle_startup_args();
     default_browser::set_app_id();
@@ -4653,16 +4770,7 @@ fn run() -> Result<()> {
         .unwrap_or(data);
     fs::create_dir_all(&data)?;
     let path = data.join("library.json");
-    let mut library = if path.exists() {
-        serde_json::from_slice(&fs::read(&path)?)?
-    } else if data.join("bookmarks.json").exists() {
-        Library {
-            marks: serde_json::from_slice(&fs::read(data.join("bookmarks.json"))?)?,
-            ..Default::default()
-        }
-    } else {
-        Library::default()
-    };
+    let (mut library, library_notice) = load_library(&data)?;
     library.rebuild_paths();
     let mut prefs: Settings = fs::read(data.join("settings.json"))
         .ok()
@@ -4736,7 +4844,13 @@ fn run() -> Result<()> {
                         m.is_dir() && m.modified().is_ok_and(|t| t < cutoff)
                     })
                 {
-                    let _ = fs::remove_dir_all(&path);
+                    // Another window can use a temporary profile for hours.
+                    // Windows refuses to rename a folder with open files, so
+                    // only an abandoned session gets past this step.
+                    let stale = path.with_extension("stale");
+                    if fs::rename(&path, &stale).is_ok() {
+                        let _ = fs::remove_dir_all(&stale);
+                    }
                 }
             }
         });
@@ -4762,7 +4876,7 @@ fn run() -> Result<()> {
     tor.apply(prefs.tor, prefs.tor_kill_switch, prefs.cloudflare_dns);
     let window = WindowBuilder::new()
         .with_title(if incognito {
-            "Naut Â· Incognito"
+            "Naut · Incognito"
         } else {
             "Naut"
         })
@@ -4838,22 +4952,22 @@ fn run() -> Result<()> {
             .map_err(|_| "Could not unpack uBlock Origin.")??;
     }
     let mut blocker = ublock::Blocker::new(anchor, session.path());
-    let mut init_error = String::new();
+    let mut init_error = library_notice;
     if let Err(e) = blocker.start(!incognito && prefs.ublock, prefs.remember_sites) {
-        init_error = format!("uBlock Origin unavailable. {e}");
+        init_error.push_str(&format!("uBlock Origin unavailable. {e} "));
         prefs.ublock = false;
     }
     let mut extensions = extensions::Manager::load(&data);
     extensions.start(blocker.anchor(), prefs.remember_sites);
     if !incognito && let Err(e) = extensions.bundled(blocker.anchor()) {
-        init_error.push_str(&format!("Bundled extensions unavailable. {e}"));
+        init_error.push_str(&format!("Bundled extensions unavailable. {e} "));
     }
     if !incognito
         && let Err(e) = extensions
             .idm
             .start(blocker.anchor(), &data, prefs.use_idm(), prefs.idm_min_mb)
     {
-        init_error = format!("IDM integration unavailable. {e}");
+        init_error.push_str(&format!("IDM integration unavailable. {e} "));
         prefs.idm = false;
     }
     if !incognito && prefs.remember_sites {
@@ -4883,7 +4997,7 @@ fn run() -> Result<()> {
         && !incognito
         && let Err(e) = recovery.configure(true)
     {
-        init_error = format!("Session recovery unavailable. {e}");
+        init_error.push_str(&format!("Session recovery unavailable. {e} "));
         prefs.recover_tabs = false;
         prefs.startup_restore = false;
     }
@@ -5006,7 +5120,10 @@ fn run() -> Result<()> {
         let proxy = app.proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
-            if let Ok(Some(info)) = updater::check_latest() {
+            // Tor can be turned on during the wait.
+            if !tor::direct_traffic_blocked()
+                && let Ok(Some(info)) = updater::check_latest()
+            {
                 let _ = proxy.send_event(Msg::UpdateState(info));
             }
         });
@@ -5237,6 +5354,21 @@ mod ui_test;
 #[cfg(test)]
 mod perf_tests {
     use super::*;
+    #[test]
+    fn damaged_library_is_kept_and_does_not_block_startup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library.json");
+        fs::write(&path, b"{\"marks\":[{\"title\":")?;
+        let (library, notice) = load_library(dir.path())?;
+        assert!(library.marks.is_empty() && notice.contains("damaged"));
+        assert!(!path.exists());
+        let kept = fs::read_dir(dir.path())?.flatten().next().unwrap();
+        assert!(kept.file_name().to_string_lossy().starts_with("library.json.damaged-"));
+        assert_eq!(fs::read(kept.path())?, b"{\"marks\":[{\"title\":");
+        save_json(&path, &library, false)?;
+        assert!(load_library(dir.path())?.1.is_empty());
+        Ok(())
+    }
     #[test]
     fn memory_watch_cancels_even_an_overdue_wakeup() {
         let start = Instant::now();
