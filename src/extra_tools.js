@@ -1,8 +1,5 @@
-const engineIcons=/*ENGINE_ICONS*/
+const engineIcons=new Map(/*ENGINE_ICONS*/)
 const engineDomains={DuckDuckGo:'duckduckgo.com',Brave:'search.brave.com',Google:'google.com',Bing:'bing.com',Startpage:'startpage.com',Wikipedia:'wikipedia.org'}
-function engineLogoSrc(name){
- return 'data:image/'+(name==='Startpage'?'png':'x-icon')+';base64,'+engineIcons[name]
-}
 function toolMenu(button,items,opts={}){
  if(menuAnchor===button){closeMenu();return}
  const r=button.getBoundingClientRect()
@@ -25,7 +22,7 @@ function toolMenu(button,items,opts={}){
    img.alt=''
    img.width=img.height=16
    img.className='engineLogo'
-   img.src=engineLogoSrc(item.label)
+   img.src=item.logo
    badge.append(img)
    b.append(badge)
   }
@@ -56,9 +53,9 @@ function toolMenu(button,items,opts={}){
 for(const picker of all('.enginePicker')){
  picker.onclick=e=>{
   const input=picker.form.querySelector('input')
-  toolMenu(picker,Array.from($('[data-pref=engine]').options,o=>({
-   label:o.value,sub:engineDomains[o.value]||'',logo:engineIcons[o.value],selected:state.prefs.engine===o.value,
-   run(){if(o.value!==state.prefs.engine)change('engine',o.value);input.focus()}
+  toolMenu(picker,Array.from(engineIcons,([name,logo])=>({
+   label:name,sub:engineDomains[name]||'',logo,selected:state.prefs.engine===name,
+   run(){if(name!==state.prefs.engine)change('engine',name);input.focus()}
   })),{heading:'Search engine',width:236,className:'engineMenu',focus:e.detail===0})
  }
 }

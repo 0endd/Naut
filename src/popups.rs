@@ -40,12 +40,15 @@ impl Popups {
         unsafe {
             let mut token = 0;
             page.webview().add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                     let Some(args) = args else { return Ok(()) };
                     args.SetHandled(true)?;
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let url = take_pwstr(uri);
+                    if protocol::ignore_reopen(sender.as_ref(), &url, |v| args.IsUserInitiated(v)) {
+                        return Ok(());
+                    }
                     if let Some(NewWindowResponse::Create { webview }) = gate.take(source, &url) {
                         return args.SetNewWindow(&webview);
                     }

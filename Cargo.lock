@@ -3263,12 +3263,13 @@ dependencies = [
 
 [[package]]
 name = "naut"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "arti-client",
  "base64",
  "bcdec_rs",
  "csv",
+ "futures-util",
  "html5ever",
  "ico",
  "image",

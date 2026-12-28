@@ -311,7 +311,7 @@ impl Browser {
         if self.tray.is_some() {
             return;
         }
-        if self.native.as_ref().is_some_and(|host| host.active()) {
+        if self.native_active() {
             if !self.native_render() {
                 self.end_native();
             }

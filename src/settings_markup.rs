@@ -74,7 +74,7 @@ fn row(html: &mut String, entry: &Value) {
     }
     html.push_str("</div>");
 }
-pub fn generate(out: &Path) {
+pub fn generate(out: &Path) -> Vec<String> {
     quick_menu::generate(out);
     println!("cargo:rerun-if-changed=src/shortcut_data.rs");
     println!("cargo:rerun-if-changed=src/settings_pages.json");
@@ -83,6 +83,7 @@ pub fn generate(out: &Path) {
         serde_json::from_str(include_str!("settings_pages.json")).unwrap();
     let mut nav = String::new();
     let mut body = String::new();
+    let mut engines = Vec::new();
     for (title, key, sections) in pages {
         let title = escape(&title);
         let divider = match key.as_str() {
@@ -140,6 +141,11 @@ pub fn generate(out: &Path) {
             }
             body.push_str(r#"<div class="group">"#);
             for entry in entries {
+                // The toolbar is usable before the Settings DOM exists.
+                if entry[0] == "engine" {
+                    engines =
+                        serde_json::from_value(entry[3].clone()).expect("search engine names");
+                }
                 row(&mut body, &entry)
             }
             body.push_str("</div>");
@@ -151,4 +157,6 @@ pub fn generate(out: &Path) {
     }
     fs::write(out.join("settings-nav.html"), nav).unwrap();
     fs::write(out.join("settings-body.html"), body).unwrap();
+    assert!(!engines.is_empty(), "missing search engine options");
+    engines
 }

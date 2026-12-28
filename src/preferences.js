@@ -404,12 +404,12 @@ function appearance(s,firstSettings=false){
  renderCustomTools(p.toolbar_config||'')
  for(const picker of all('.enginePicker')){
   picker.title='Search engine: '+p.engine+' (click to switch)'
-  if(engineIcons[p.engine]){
+  const src=engineIcons.get(p.engine)
+  if(src){
    const badge=picker.querySelector('.pickerLogo')||document.createElement('span')
    badge.className='pickerLogo'
    let img=badge.querySelector('img')
    if(!img){img=document.createElement('img');img.alt='';img.width=img.height=14;badge.append(img)}
-   const src=engineLogoSrc(p.engine)
    if(img.src!==src)img.src=src
    if(!badge.isConnected){
     const searchSpan=picker.querySelector('span:first-child')

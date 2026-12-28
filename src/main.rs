@@ -1127,7 +1127,7 @@ impl Browser {
                 resize::set_z_order(page.hwnd(), HWND_BOTTOM);
             }
         }
-        if !self.native.as_ref().is_some_and(|h|h.active()) {
+        if !self.native_active() {
             let _ = self.ui.set_bounds(rect(0, 0, dim.width, dim.height));
         }
         if let Some(page) = self.page() {
@@ -1877,8 +1877,6 @@ impl Browser {
         let load = self.proxy.clone();
         let perms = self.policy.clone();
         let denied_count = (!private && !self.incognito).then(|| self.counts.denied.clone());
-        let nav = self.policy.clone();
-        let denied = self.proxy.clone();
         let media = self.proxy.clone();
         let last_video_hint = std::cell::Cell::new(None::<Instant>);
         let site_script = video_progress::site_script(
@@ -1904,24 +1902,6 @@ impl Browser {
                     }
                 }
             })
-            .with_navigation_handler(move |url| {
-                if private && nav.is_allowed_extension(&url) {
-                    return false;
-                }
-                let allow = nav.allows(&url)
-                    || url == "about:blank"
-                    || url
-                        .strip_prefix("blob:")
-                        .is_some_and(|inner| nav.allows(inner));
-                if !allow {
-                    if url.starts_with("http://") {
-                        send(&denied, "httpblocked", "");
-                    } else if protocol::extract_scheme(&url).is_some() {
-                        let _ = denied.send_event(Msg::ExternalProtocol(id, url));
-                    }
-                }
-                allow
-            })
             .with_document_title_changed_handler(move |s| {
                 let _ = title.send_event(Msg::Title(id, s));
             })
@@ -1929,6 +1909,7 @@ impl Browser {
                 let _ = load.send_event(Msg::Loading(id, matches!(e, PageLoadEvent::Started)));
             })
             .build_as_child(&self.window)?;
+        protocol::install_navigation(&view, self.policy.clone(), private, id, self.proxy.clone())?;
         let pending = self.devices.clone();
         let proxy = self.proxy.clone();
         perms.install_permissions(&view, denied_count, move |request| {
@@ -5162,9 +5143,12 @@ fn run() -> Result<()> {
                 event: WindowEvent::Focused(false),
                 ..
             } => {
-                app.end_native();
-                app.menu_region(&[]);
-                let _ = app.ui.evaluate_script("window.closeMenu?.()");
+                // Changing foreground windows must not change the toolbar's
+                // text renderer. Only the interactive controls can have a menu.
+                if !app.native_active() {
+                    app.menu_region(&[]);
+                    let _ = app.ui.evaluate_script("window.closeMenu?.()");
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::Focused(true),
@@ -5177,8 +5161,12 @@ fn run() -> Result<()> {
                     dirty = true;
                 }
                 if app.tray.is_none() {
-                    app.resume_controls();
-                    let _ = app.ui.set_visible(true);
+                    if !app.native_active() {
+                        app.resume_controls();
+                        let _ = app.ui.set_visible(true);
+                        // The layout timer may have expired while inactive.
+                        let _ = app.ui.evaluate_script("window.planNative?.()");
+                    }
                     if let Some(p) = app.page() {
                         if is_suspended(p) {
                             wake(p);
@@ -5466,14 +5454,7 @@ fn ui_html() -> String {
         .replace("/*TOOLBAR*/", include_str!("toolbar.js"))
         .replace("/*DEFAULT_MENUS*/", &serde_json::to_string(&menu_plan::plan(&Settings::default())).unwrap())
         .replace("/*TOOLS*/", include_str!("extra_tools.js"))
-        .replace("/*ENGINE_ICONS*/", &serde_json::json!({
-            "DuckDuckGo": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/DuckDuckGo.ico")),
-            "Brave": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Brave.ico")),
-            "Google": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Google.ico")),
-            "Bing": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Bing.ico")),
-            "Startpage": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Startpage.png")),
-            "Wikipedia": BASE64_STANDARD.encode(include_bytes!("../vendor/engines/Wikipedia.ico")),
-        }).to_string())
+        .replace("/*ENGINE_ICONS*/", include_str!(concat!(env!("OUT_DIR"),"/engine-icons.json")))
         .replace("/*KEY_EDITOR*/", include_str!("key_editor.js"))
         .replace("/*PREFERENCES*/", include_str!("preferences.js"))
 }

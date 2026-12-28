@@ -625,6 +625,10 @@ unsafe extern "system" fn bar_proc(
 }
 
 impl Browser {
+    pub fn native_active(&self) -> bool {
+        self.native.as_ref().is_some_and(Host::active)
+    }
+
     fn native_eligible(&self) -> bool {
         self.ui_ready
             && self.tray.is_none()
@@ -650,7 +654,11 @@ impl Browser {
         let Some(host) = self.native.as_ref().filter(|h| !h.active()) else {
             return;
         };
-        if !self.native_eligible() {
+        // Ignore a delayed layout after Alt+Tab. With focus in a WebView
+        // child, Tao can report the parent unfocused while it is foreground.
+        if (!self.window.is_focused() && unsafe { GetForegroundWindow() } != self.hwnd())
+            || !self.native_eligible()
+        {
             return;
         }
         let Ok(layout) = serde_json::from_str::<Layout>(json) else {
@@ -873,17 +881,24 @@ mod tests {
         let state = json!({"prefs":Settings::default(),"bar":true,"active":1,"tabs":tabs,"panel":"","revision":0,"muted":false,"counts":[1,0,0],"preview":[0,0,0],"status":"","stream":true,"ubo":true,"warning":""});
         let mut finished = false;
         let mut sleeping = false;
+        let mut picker_point = None;
         let end = Instant::now() + Duration::from_secs(10);
         events.run_return(|event,_,flow|{
             *flow=ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(40));
             if Instant::now()>=end{*flow=ControlFlow::Exit;return}
-            if host.active()&&is_suspended(&ui){
+            if !sleeping&&host.active()&&is_suspended(&ui){
                 sleeping=true;
-                host.hide();
-                wake(&ui);
-                ui.set_visible(true).unwrap();
-                ui.evaluate_script("addressFocus();send('resumed',String(document.activeElement===$('#url')&&$('#url').selectionEnd===$('#url').value.length))").unwrap();
+                // Click the search logo on the native bar before any Settings visit.
+                let pt = picker_point.expect("engine coordinates");
+                unsafe {
+                    let _ = SendMessageW(host.window, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(pt));
+                    let _ = SendMessageW(host.window, WM_LBUTTONUP, None, Some(pt));
+                }
             }
+            let event = match event {
+                Event::UserEvent(Msg::InWindow(id, msg)) if id == parent.id() => Event::UserEvent(*msg),
+                event => event,
+            };
             if let Event::UserEvent(Msg::Command(op,arg))=event{
                 match op.as_str(){
                     "ready"=>ui.evaluate_script(&format!("update({state});catalog([[['Music'],['Videos']],[],[0,1],null]);window.planNative()")).unwrap(),
@@ -894,6 +909,8 @@ mod tests {
                         let engine=layout.tools.iter().find_map(|b|b.engine.as_ref()).expect("engine badge");
                         assert_eq!(engine.name,"DuckDuckGo");
                         assert!(engine.badge[0]<engine.image[0]&&engine.image[2]<engine.badge[2]);
+                        let [left, top, right, bottom] = engine.image;
+                        picker_point = Some(LPARAM((((top+bottom)/2)<<16 | ((left+right)/2)) as isize));
                         assert!(layout.tools.iter().any(|t|t.text=="Music"&&t.fits));
                         let faces:Vec<_>=tabs.iter().map(TabFace::from).collect();
                         let mut canvas=Canvas::draw(&layout,&faces,&icons::Icons::default()).unwrap();
@@ -921,6 +938,20 @@ mod tests {
                         assert!(host.present(layout,faces,canvas,tearoff::Replies(proxy.clone(),Some(parent.id()))));
                         ui.set_visible(false).unwrap();
                         assert!(sleep_silent(&ui));
+                    }
+                    "nativeTool"=>{
+                        let (ticket,index,kind):(u64,usize,String)=serde_json::from_str(&arg).unwrap();
+                        assert_eq!(kind,"left");
+                        host.hide();
+                        wake(&ui);
+                        ui.set_visible(true).unwrap();
+                        ui.evaluate_script(&format!(r#"
+                            window.nativeButton({ticket},{index},'left');
+                            if(settingsBuilt||all('.engineMenu button').length!==6)throw Error('native picker');
+                            $('.engineMenu [aria-current]').click();
+                            addressFocus();
+                            send('resumed',String(!$('.engineMenu')&&document.activeElement===$('#url')&&$('#url').selectionEnd===$('#url').value.length));
+                        "#)).unwrap();
                     }
                     "error"=>panic!("controls: {arg}"),
                     "resumed"=>{assert_eq!(arg,"true");finished=true;*flow=ControlFlow::Exit;}

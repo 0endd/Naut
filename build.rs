@@ -27,21 +27,21 @@ fn pixel(x: f32, y: f32) -> [u32; 4] {
 }
 // Prepare the bundled search logos once. The native bar can use them without
 // asking a suspended WebView for an image or decoding ICO files while painting.
-fn native_art(out: &std::path::Path) {
+fn native_art(out: &std::path::Path, engines: &[String]) {
+    use base64::prelude::*;
     use std::fmt::Write;
     let mut code =
         String::from("fn engine_pixels(name:&str)->Option<&'static [u8]>{ match name {\n");
-    for name in [
-        "DuckDuckGo",
-        "Google",
-        "Bing",
-        "Brave",
-        "Wikipedia",
-        "Startpage",
-    ] {
+    // Keep the picker in Settings order and encode its logos only once.
+    let mut picker = Vec::with_capacity(engines.len());
+    for name in engines {
+        assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()));
         let ext = if name == "Startpage" { "png" } else { "ico" };
         let file = format!("vendor/engines/{name}.{ext}");
         println!("cargo:rerun-if-changed={file}");
+        let data = BASE64_STANDARD.encode(std::fs::read(&file).unwrap());
+        let mime = if ext == "png" { "png" } else { "x-icon" };
+        picker.push((name, format!("data:image/{mime};base64,{data}")));
         let rgba = if ext == "png" {
             image::open(&file).unwrap().into_rgba8()
         } else {
@@ -59,6 +59,11 @@ fn native_art(out: &std::path::Path) {
         std::fs::write(out.join(format!("{name}.rgba")), scaled.as_raw()).unwrap();
         writeln!(code, r#""{name}" => Some(include_bytes!("{name}.rgba")),"#).unwrap();
     }
+    std::fs::write(
+        out.join("engine-icons.json"),
+        serde_json::to_vec(&picker).unwrap(),
+    )
+    .unwrap();
     code.push_str("_=>None }}\n");
     // Extract whole keys, so the close button "x" can never match "max".
     println!("cargo:rerun-if-changed=src/ui.html");
@@ -104,8 +109,8 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=vendor/fmhy.png");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    settings_markup::generate(&out);
-    native_art(&out);
+    let engines = settings_markup::generate(&out);
+    native_art(&out, &engines);
     image::open("vendor/fmhy.png")
         .unwrap()
         .resize(144, 144, image::imageops::FilterType::Lanczos3)

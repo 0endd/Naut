@@ -93,6 +93,46 @@ impl DohCache {
     }
 }
 
+// Requests for the same origin often arrive together. Share only work in
+// progress, keeping ports and DNS policies separate and no new history.
+type LookupKey = (String, u16, bool);
+type LookupResult = std::result::Result<Vec<SocketAddr>, String>;
+type LookupCell = Arc<tokio::sync::OnceCell<LookupResult>>;
+#[derive(Default)]
+struct Lookups {
+    entries: Mutex<HashMap<LookupKey, (usize, LookupCell)>>,
+}
+
+impl Lookups {
+    async fn resolve<F>(&self, key: LookupKey, lookup: impl FnOnce() -> F) -> LookupResult
+    where
+        F: std::future::Future<Output = LookupResult>,
+    {
+        struct Waiter<'a> {
+            pool: &'a Lookups,
+            key: LookupKey,
+        }
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                let mut active = self.pool.entries.lock().unwrap();
+                let (count, _) = active.get_mut(&self.key).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&self.key);
+                }
+            }
+        }
+        let cell = {
+            let mut active = self.entries.lock().unwrap();
+            let (count, cell) = active.entry(key.clone()).or_default();
+            *count += 1;
+            cell.clone()
+        };
+        let _waiter = Waiter { pool: self, key };
+        cell.get_or_init(lookup).await.clone()
+    }
+}
+
 struct Inner {
     available: bool,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -107,6 +147,7 @@ struct Inner {
     direct_tx: watch::Sender<u64>,
     isolation: Mutex<HashMap<String, IsolationToken>>,
     doh_cache: Mutex<DohCache>,
+    lookups: Lookups,
     notify: Notify,
     tor_dir: PathBuf,
     scratch: Mutex<Option<tempfile::TempDir>>,
@@ -161,7 +202,8 @@ impl Service {
         let tor_dir = data.join("Tor");
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
-            .max_blocking_threads(2)
+            // Bursts of independent DNS lookups should not wait behind two slow hosts.
+            .max_blocking_threads(6)
             .thread_stack_size(512 * 1024)
             .thread_name("naut-tor")
             .enable_all()
@@ -190,6 +232,7 @@ impl Service {
                     doh_cache: Mutex::new(DohCache {
                         entries: HashMap::new(),
                     }),
+                    lookups: Lookups::default(),
                     notify,
                     tor_dir,
                     scratch: Mutex::new(None),
@@ -218,6 +261,7 @@ impl Service {
             doh_cache: Mutex::new(DohCache {
                 entries: HashMap::new(),
             }),
+            lookups: Lookups::default(),
             notify,
             tor_dir,
             scratch: Mutex::new(None),
@@ -681,6 +725,19 @@ fn doh_lookup(host: &str) -> std::result::Result<Vec<IpAddr>, String> {
 
 const MAX_ADDRESSES: usize = 4;
 
+// Preserve the resolver's first choice but give the other IP family a chance
+// before truncating a long list of CDN addresses.
+fn connection_order<T: Eq>(items: &mut Vec<T>, is_v4: impl Fn(&T) -> bool) {
+    items.dedup();
+    if let Some(first) = items.first() {
+        let v4 = is_v4(first);
+        if let Some(i) = items.iter().position(|item| is_v4(item) != v4) {
+            items[1..=i].rotate_right(1);
+        }
+    }
+    items.truncate(MAX_ADDRESSES);
+}
+
 /// Addresses to try in order. A site can publish an address this network cannot
 /// reach, and a local server often listens on only one loopback address.
 async fn resolve_direct(
@@ -705,7 +762,14 @@ async fn resolve_direct(
         ]);
     }
     let inner = &service.inner;
-    if inner.doh.load(Ordering::Relaxed) {
+    let secure = inner.doh.load(Ordering::Relaxed);
+    inner.lookups.resolve((host.to_ascii_lowercase(), port, secure), || {
+        lookup_addresses(inner, host, port, secure)
+    }).await
+}
+
+async fn lookup_addresses(inner: &Inner, host: &str, port: u16, secure: bool) -> LookupResult {
+    if secure {
         let cached = inner.doh_cache.lock().unwrap().get(host);
         let ips = match cached {
             Some(ips) => ips,
@@ -715,7 +779,7 @@ async fn resolve_direct(
                     .await
                     .map_err(|e| e.to_string())??;
                 ips.sort_by_key(|ip| !ip.is_ipv4());
-                ips.truncate(MAX_ADDRESSES);
+                connection_order(&mut ips, IpAddr::is_ipv4);
                 inner
                     .doh_cache
                     .lock()
@@ -726,11 +790,11 @@ async fn resolve_direct(
         };
         return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
     }
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("Could not resolve {host}. {e}"))?
-        .take(MAX_ADDRESSES)
         .collect();
+    connection_order(&mut addrs, SocketAddr::is_ipv4);
     if addrs.is_empty() {
         return Err(format!("No address found for {host}."));
     }
@@ -741,17 +805,47 @@ async fn connect_direct(
     host: &str,
     addrs: &[SocketAddr],
 ) -> std::result::Result<TcpStream, String> {
-    let mut error = format!("No address found for {host}.");
-    for (i, addr) in addrs.iter().enumerate() {
-        // Do not spend the whole wait on one dead address while others remain.
-        let limit = Duration::from_secs(if i + 1 == addrs.len() { 20 } else { 5 });
-        match tokio::time::timeout(limit, TcpStream::connect(addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) => error = format!("Could not connect to {host}. {e}"),
-            Err(_) => error = format!("Connection to {host} timed out."),
+    let connect = staggered_connect(addrs, TcpStream::connect);
+    tokio::time::timeout(Duration::from_secs(20), connect)
+        .await
+        .map_err(|_| format!("Connection to {host} timed out."))?
+        .map_err(|e| format!("Could not connect to {host}. {e}"))
+}
+
+// Happy Eyeballs for direct TCP only. No second connection if the first
+// succeeds promptly. Dropping the other futures closes their sockets.
+async fn staggered_connect<T, F>(
+    addrs: &[SocketAddr],
+    dial: impl Fn(SocketAddr) -> F,
+) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    let mut candidates = addrs.iter().copied();
+    let Some(first) = candidates.next() else {
+        return Err(std::io::ErrorKind::AddrNotAvailable.into());
+    };
+    if candidates.len() == 0 {
+        return dial(first).await;
+    }
+    let mut pending = FuturesUnordered::new();
+    pending.push(dial(first));
+    loop {
+        tokio::select! {
+            biased;
+            Some(result) = pending.next() => {
+                if result.is_ok() || (pending.is_empty() && candidates.len() == 0) {
+                    return result;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)), if candidates.len() > 0 => {}
+        }
+        // A refusal advances immediately, while a slow attempt stays in flight.
+        if let Some(next) = candidates.next() {
+            pending.push(dial(next));
         }
     }
-    Err(error)
 }
 
 async fn open_upstream(
@@ -779,8 +873,15 @@ async fn open_upstream(
             }
         }
         Route::Direct => {
-            let addrs = resolve_direct(service, host, port).await?;
-            let stream = connect_direct(host, &addrs).await?;
+            let mut stop = service.inner.direct_tx.subscribe();
+            let stream = tokio::select! {
+                biased;
+                _ = stop.changed() => return Err("Direct connection cancelled.".into()),
+                result = async {
+                    let addrs = resolve_direct(service, host, port).await?;
+                    connect_direct(host, &addrs).await
+                } => result?,
+            };
             // Tor or the kill switch may have been turned on while connecting.
             if service.inner.enabled.load(Ordering::SeqCst)
                 || service.inner.kill_switch.load(Ordering::SeqCst)
@@ -903,8 +1004,8 @@ async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::
         }
         buf.extend_from_slice(&tmp[..read]);
     };
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    let rest = buf[head_end..].to_vec();
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let rest = &buf[head_end..];
     let mut lines = head.split("\r\n");
     let Some(first) = lines.next() else {
         return Ok(());
@@ -924,7 +1025,7 @@ async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::
                     .write_all(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: Naut\r\n\r\n")
                     .await?;
                 if !rest.is_empty() {
-                    upstream.write_all(&rest).await?;
+                    upstream.write_all(rest).await?;
                     let _ = upstream.flush().await;
                 }
                 relay(stream, upstream, &service).await;
@@ -959,16 +1060,18 @@ async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::
         path.push('?');
         path.push_str(query);
     }
-    let mut request = format!("{method} {path} HTTP/1.1\r\n");
+    let mut request = String::with_capacity(head_end + 24);
+    request.push_str(method);
+    request.push(' ');
+    request.push_str(&path);
+    request.push_str(" HTTP/1.1\r\n");
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-connection:")
-            || lower.starts_with("proxy-authorization:")
-            || lower.starts_with("connection:")
-            || lower.starts_with("keep-alive:")
+        if let Some((name, _)) = line.split_once(':')
+            && ["proxy-connection", "proxy-authorization", "connection", "keep-alive"]
+                .iter().any(|header| name.trim().eq_ignore_ascii_case(header))
         {
             continue;
         }
@@ -980,7 +1083,7 @@ async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::
         Ok(mut upstream) => {
             upstream.write_all(request.as_bytes()).await?;
             if !rest.is_empty() {
-                upstream.write_all(&rest).await?;
+                upstream.write_all(rest).await?;
             }
             let _ = upstream.flush().await;
             relay(stream, upstream, &service).await;
@@ -1121,6 +1224,58 @@ mod tests {
         );
         let reply = send_proxy(service.local_port(), request.as_bytes());
         assert!(reply.contains("hello-from-origin"), "unexpected reply: {reply}");
+    }
+
+    #[test]
+    fn alternate_family_survives_the_address_cap() {
+        let mut ips: Vec<IpAddr> = ["::1", "::2", "::3", "::4", "127.0.0.1"]
+            .map(|s| s.parse().unwrap()).to_vec();
+        connection_order(&mut ips, IpAddr::is_ipv4);
+        assert_eq!(ips.len(), MAX_ADDRESSES);
+        assert_eq!(ips[0], IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(ips[1], IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_share_only_the_same_policy_and_address() {
+        let active = Lookups::default();
+        let calls = std::cell::Cell::new(0);
+        let query = |port, secure| active.resolve(("example.org".into(), port, secure), || async {
+            calls.set(calls.get()+1);
+            tokio::task::yield_now().await;
+            Ok(vec![])
+        });
+        let (a,b,c,d) = tokio::join!(query(443,false), query(443,false), query(443,true), query(80,false));
+        assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok());
+        assert_eq!(calls.get(), 3);
+        assert!(active.entries.lock().unwrap().is_empty());
+        query(443,false).await.unwrap();
+        assert_eq!(calls.get(), 4);
+        let mut pending = Box::pin(active.resolve(("example.org".into(), 443, false), std::future::pending));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert!(active.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stalled_address_does_not_hold_up_the_page() {
+        let slow = SocketAddr::from((Ipv6Addr::LOCALHOST, 80));
+        let fast = SocketAddr::from((Ipv4Addr::LOCALHOST, 80));
+        let started = Instant::now();
+        let winner = tokio::time::timeout(Duration::from_secs(2),
+            staggered_connect(&[slow, fast], |addr| async move {
+                if addr == slow { std::future::pending::<()>().await; }
+                Ok(addr)
+            }),
+        ).await.unwrap().unwrap();
+        assert_eq!(winner, fast);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        eprintln!("Stalled first address, fallback in {:?}", started.elapsed());
+        let winner = staggered_connect(&[fast, slow], |addr| {
+            assert_eq!(addr, fast, "fast path must not open a second socket");
+            std::future::ready(Ok(addr))
+        }).await.unwrap();
+        assert_eq!(winner, fast);
     }
 
     #[test]

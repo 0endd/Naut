@@ -52,11 +52,26 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    quickOpen()
    if($('#quickSettings')||settingsBtn.getAttribute('aria-expanded')!=='false')throw Error('right click to close')
    if(settingsBuilt||$('#pages section')||$('#quickEditor'))throw Error('settings eagerly mounted')
+   // The address bar must work before the first visit to Settings.
+   const picker=$('#bar .enginePicker')
+   picker.querySelector('.pickerLogo img').dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1}))
+   const choices=all('.engineMenu button')
+   const names=Array.from(choices,b=>b.querySelector('b').textContent)
+   if(names.length!==6||$('.engineMenu [aria-current] b')?.textContent!==prefs.engine)throw Error('cold engine picker')
+   choices[names.indexOf('Brave')].click()
+   if($('.engineMenu')||document.activeElement!==$('#url')||settingsBuilt||$('[data-pref=engine]'))throw Error('cold engine selection')
+   $('#url').blur()
+   update({...s,prefs:{...prefs,engine:'Brave'},tabs:[{...s.tabs[0],url:'https://example.org/'}]})
+   picker.click()
+   if($('.engineMenu [aria-current] b')?.textContent!=='Brave'||!$('#url').placeholder.includes('Brave'))throw Error('page engine selection')
+   picker.click()
+   if($('.engineMenu')||settingsBuilt)throw Error('engine toggle before settings')
    update({...s,incognito:false,prefs:{...s.prefs,recover_tabs:true},sessions:[{count:2,clean:true,time:1}]})
    if($('#restorePrompt').hidden||$('#restorePrompt').textContent!=='Restore 2 tabs')throw Error('lazy session prompt')
    update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
    const mounted=$('#quickEditor')
    if(!settingsBuilt||!mounted||!$('#masterSlider')||!$('#quickList button'))throw Error('first settings visit')
+   if(names.join()!==Array.from($('[data-pref=engine]').options,o=>o.value).join())throw Error('toolbar and settings engine order')
    update(s)
    update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
    if($('#quickEditor')!==mounted||all('#quickEditor').length!==1)throw Error('settings rebuilt')
@@ -814,6 +829,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
         .replace("LINKS_PLAN",&layout(Settings{toolbar_order:vec!["downloads".into(),"extensions".into()],toolbar_hidden:vec![],toolbar_links:vec![settings::QuickLink{name:"Example".into(),url:"https://example.org/".into()}],..Default::default()}));
     let mut setting_index = settings_search::Index::default();
     let mut editor_saved = false;
+    let mut engine_changes = Vec::new();
     let (mut added_boost, mut removed_boost) = (false, false);
     let mut changed_links = None;
     let mut picked_export = None;
@@ -852,6 +868,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                     let prefs = Settings::default().patched(&arg).expect("typed settings edit");
                     let edited=serde_json::from_str::<serde_json::Value>(&arg).unwrap();
                     assert!(edited.as_object().unwrap().len() < 15);
+                    if edited.get("engine").is_some() {
+                        engine_changes.push(prefs.engine.clone());
+                    }
                     editor_saved |= prefs.quick_hidden == ["saver"] && prefs.saver;
                     if prefs.toolbar_order.iter().any(|id| id == "boost")
                     {
@@ -914,6 +933,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
         }
     });
     assert_eq!(result, "ok");
+    assert_eq!(engine_changes, ["Brave"]);
     assert_eq!(detached, ["1"]);
     assert_eq!(json!(moved_folders),json!([
         [["toolbar","A","Kid","Leaf"],["toolbar","A"],null,false],
