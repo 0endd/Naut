@@ -105,7 +105,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 </div><button class="icon" hidden id="toolMore" data-icon="more" title="Overflow Menu" aria-label="Overflow Menu" aria-haspopup="menu" aria-expanded="false"></button><button class="icon" data-op="privacy" data-icon="menu" aria-label="Settings" aria-haspopup="menu" aria-expanded="false" title="Quick settings (Ctrl+, for all settings)"></button>
 </div></header>
 <main id="home">
-<img id="picture" alt="" hidden><img id="desktopImage" alt="" hidden><video id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas></canvas><div class="sky"></div><div id="clock" hidden></div>
+<img id="picture" alt="" hidden><img id="desktopImage" alt="" hidden><video id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas width="1" height="1"></canvas><div class="sky"></div><div id="clock" hidden></div>
 <div class="center">
 <div class="brand"><span class="row" data-icon="logo"></span>Naut</div>
 <form id="search"><span class="row searchLead" data-icon="search" aria-hidden="true"></span><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
@@ -121,7 +121,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 </main>
 <div id="line" hidden></div>
 <div id="settings" hidden>
-<nav><h2 class="row"><span class="row" data-icon="logo"></span>Settings</h2><label class="settingsSearch"><span data-icon="search"></span><input id="settingQuery" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off"></label></nav>
+<nav aria-label="Settings"><div class="navHead"><h2 class="row"><span class="row" data-icon="logo"></span>Settings</h2><label class="settingsSearch"><span data-icon="search"></span><input id="settingQuery" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off"></label></div><!--SETTING_NAV--></nav>
 <div id="pages"><div id="settingResults" hidden aria-live="polite"></div></div>
 </div>
 <aside hidden><div class="row"><h2>Library</h2><button class="icon" data-op="dismiss" data-icon="x" title="Close library"></button></div>
@@ -140,10 +140,12 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <div hidden id="warning" role="alert"><span id="warningText"></span><button type="button" id="warningClose" data-icon="x" title="Dismiss" aria-label="Dismiss"></button></div>
 <div hidden id="updateBanner" role="status"><span id="updateBannerText"></span><button type="button" id="updateBannerGo" class="outline primary">Update &amp; restart</button><button type="button" id="updateBannerClose" data-icon="x" title="Dismiss" aria-label="Dismiss update"></button></div>
 <div id="streamOutline" aria-hidden="true"></div>
+<!--QUICK_TEMPLATE-->
 <script>
 const $=s=>document.querySelector(s),all=s=>document.querySelectorAll(s)
 const send=(op,arg='')=>window.ipc.postMessage(JSON.stringify([op,String(arg)]))
 const settingsUrl='SETTINGS_URL'
+let settingsMarkup=/*SETTING_BODY*/
 const settingsActive=s=>s?.tabs[s.active]?.url===settingsUrl
 const paths={
 landscape:'M3 4h18v16H3zM3 17l5-6 4 4 3-3 6 6M16 8h.01',
@@ -218,12 +220,19 @@ document.addEventListener('keydown',e=>{
 })
 $('#tabs').onwheel=wheelVolume
 // Rust compares the configuration separately. A tab update reuses the existing settings.
-function receiveFrame(config,activity,prefs,extensions){
+function receiveFrame(config,activity,prefs,extensions,changes){
  if(!state&&(!config||!activity))return
  const next={...state,...config,...activity}
  if(prefs)next.prefs=prefs
  if(extensions)next.extensions=extensions
- update(next)
+ if(changes?.replace)next.tabs=changes.replace
+ if(changes?.edit){
+  next.tabs=state.tabs.slice()
+  for(const [index,tab] of changes.edit)next.tabs[index]=tab
+ }
+ // A structural update always carries a complete ordered list. Normal
+ // activity (audio, title, volume) needs only the changed slots.
+ update(next,changes?.replace||activity?.tabs?null:changes?.edit||[])
 }
 // Coalesce selection changes before measuring tab geometry.
 let revealFrame
@@ -234,8 +243,90 @@ function revealActiveTab(id){
    slots.get(id)?.scrollIntoView({inline:'nearest',block:'nearest'})
  })
 }
-function update(s){
+// Rust only uses this path when selection, order, privacy and all other
+// toolbar state are unchanged. Keep existing menus and focus untouched.
+function receiveBackground(edits){
+ if(!state)return
+ const tabs=state.tabs.slice()
+ for(const [i,t] of edits){
+  tabs[i]=t
+  paintTab(t,i,state.active,false,false)
+ }
+ state={...state,tabs}
+}
+function paintTab(t,i,active,reselect,animateTabs){
+ let slot=slots.get(t.id)
+ if(!slot){
+  slot=document.createElement('div');slot.dataset.id=t.id;slot.className='slot'
+  const el=document.createElement('div')
+  el.className='tab'
+  el.innerHTML=icon('logo')+'<span dir="auto"></span><button class="mediaBtn" hidden></button><button title="Close tab" class="x">'+icon('x')+'</button>'
+  el.onclick=e=>{const media=e.target.closest('.mediaBtn');if(media){e.stopPropagation();note('tap');send('toggleMedia',slot.dataset.id);return}const close=e.target.closest('button');note(close?'close':'tap');send(close?'close':'select',slot.index)}
+  el.onauxclick=e=>{if(e.button===1)send('close',slot.index)}
+  slot.append(el);slots.set(t.id,slot)
+  stripTabs.append(slot)
+  if(animateTabs){
+   slot.classList.add('collapsed')
+   requestAnimationFrame(()=>{if(!slot.inert)slot.classList.remove('collapsed')})
+   slot.ontransitionend=e=>{
+    if(e.target===slot&&e.propertyName==='max-width'&&el.classList.contains('active'))slot.scrollIntoView({inline:'nearest',block:'nearest'})
+   }
+  }
+ }
+ slot.index=i
+ const old=slot.previousTab,el=slot.firstChild
+ if(reselect)el.classList.toggle('active',active===i)
+ if(old===t)return
+ if(old&&old.url!==t.url){
+  slot.wheelPixels=0
+  slot.pendingVolume=false
+  clearTimeout(slot.volumeTimeout)
+  cancelAnimationFrame(slot.volumeFrame)
+  clearTimeout(slot.hideLevel)
+  delete slot.level
+  slot.querySelector('.level')?.classList.remove('show')
+ }
+ if(old?.unloaded!==t.unloaded){
+  el.classList.toggle('asleep',!!t.unloaded)
+  if(t.unloaded)el.title='Sleeping · Reopens when selected'
+  else el.removeAttribute('title')
+ }
+ if(!old||t.url!==old.url||t.loading!==old.loading||t.private!==old.private){
+  if(t.private)el.firstChild.outerHTML=icon('incognito')
+  else if(t.url===settingsUrl)el.firstChild.outerHTML=icon('gear')
+  else if(t.url&&!t.loading)el.firstChild.replaceWith(siteIcon(t.url))
+  else if(t.loading||old)el.firstChild.outerHTML=icon(t.loading?'spin':'logo')
+ }
+ if(!old||t.title!==old.title||t.url!==old.url||t.private!==old.private){
+  slot.classList.toggle('privateTab',!!t.private)
+  const title=el.children[1]
+  title.textContent=t.title||t.url||(t.private?'':'New tab')
+  if(t.private){
+   const label=document.createElement('b')
+   label.textContent='Incognito'
+   label.hidden=!!(t.title||t.url)
+   title.prepend(label)
+   el.firstChild.outerHTML=icon('incognito')
+   el.setAttribute('aria-label','Incognito '+(t.title||t.url||'tab'))
+  }
+ }
+ const showMedia=!!(t.playing||t.has_media)
+ if(!old||!!old.playing!==!!t.playing||!!old.has_media!==!!t.has_media){
+  const mb=el.querySelector('.mediaBtn')
+  mb.hidden=!showMedia
+  if(showMedia){
+   mb.classList.toggle('playing',!!t.playing)
+   mb.innerHTML=icon(t.playing?'pause':'play')
+   mb.title=t.playing?'Pause tab media':'Play tab media'
+   mb.setAttribute('aria-label',mb.title)
+  }
+ }
+ slot.previousTab=t
+}
+function update(s,edits=null){
  const tab=s.tabs[s.active],settings=settingsActive(s),blank=!tab.url||settings,prev=state?.tabs[state.active],changed=prev?.id!==tab.id
+ const firstSettings=settings&&!settingsBuilt
+ if(firstSettings)mountSettings()
  if(changed)++suggestionId
  if(changed||prev?.url!==tab.url){deviceDialog?.cancel();protocolDialog?.cancel()}
  if(menuAnchor===$('#scheme')&&prev?.url!==tab.url)closeMenu()
@@ -268,9 +359,8 @@ function update(s){
  if(s.bar!==state?.bar)fitBookmarks()
  if(s.panel!=='bookmarks'&&editing)leaveEditor()
  if(!state||s.revision!==state.revision)send('catalog')
- if(!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.sound!==state.sound||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.update!==state.update||s.prefs!==state.prefs)appearance(s)
- const box=$('#tabs')
- const orderChanged=!state||state.tabs.length!==s.tabs.length||s.tabs.some((t,i)=>t.id!==state.tabs[i]?.id)
+ if(firstSettings||!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.sound!==state.sound||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.update!==state.update||s.prefs!==state.prefs)appearance(s,firstSettings)
+ const orderChanged=edits===null&&(!state||state.tabs.length!==s.tabs.length||s.tabs.some((t,i)=>t.id!==state.tabs[i]?.id))
  const replaceLast=s.tabs.length===1&&state?.tabs.length===1&&changed
  const animateTabs=orderChanged&&state&&!replaceLast&&s.prefs.motion&&!matchMedia('(prefers-reduced-motion:reduce)').matches
  if(orderChanged){
@@ -282,75 +372,15 @@ function update(s){
    retireTab(slot,animateTabs)
   }
  }
- s.tabs.forEach((t,i)=>{
-  let slot=slots.get(t.id)
-  if(!slot){
-   slot=document.createElement('div');slot.dataset.id=t.id;slot.className='slot'
-   const el=document.createElement('div')
-   el.className='tab'
-   el.innerHTML=icon('logo')+'<span dir="auto"></span><button class="mediaBtn" hidden></button><button title="Close tab" class="x">'+icon('x')+'</button>'
-   el.onclick=e=>{const media=e.target.closest('.mediaBtn');if(media){e.stopPropagation();note('tap');send('toggleMedia',slot.dataset.id);return}const close=e.target.closest('button');note(close?'close':'tap');send(close?'close':'select',slot.index)}
-   el.onauxclick=e=>{if(e.button===1)send('close',slot.index)}
-   slot.append(el);slots.set(t.id,slot)
-   box.append(slot)
-   if(animateTabs){
-    slot.classList.add('collapsed')
-    requestAnimationFrame(()=>{if(!slot.inert)slot.classList.remove('collapsed')})
-    slot.ontransitionend=e=>{
-     if(e.target===slot&&e.propertyName==='max-width'&&el.classList.contains('active'))slot.scrollIntoView({inline:'nearest',block:'nearest'})
-    }
-   }
+ const drawTab=(t,i)=>paintTab(t,i,s.active,changed||orderChanged,animateTabs)
+ if(edits===null)s.tabs.forEach(drawTab)
+ else{
+  if(changed){
+   slots.get(prev.id)?.firstChild.classList.remove('active')
+   slots.get(tab.id)?.firstChild.classList.add('active')
   }
-  slot.index=i
-  const old=slot.previousTab,el=slot.firstChild
-  if(changed||orderChanged)el.classList.toggle('active',s.active===i)
-  if(old===t)return
-  if(old&&old.url!==t.url){
-   slot.wheelPixels=0
-   slot.pendingVolume=false
-   clearTimeout(slot.volumeTimeout)
-   cancelAnimationFrame(slot.volumeFrame)
-   clearTimeout(slot.hideLevel)
-   delete slot.level
-   slot.querySelector('.level')?.classList.remove('show')
-  }
-  if(old?.unloaded!==t.unloaded){
-   el.classList.toggle('asleep',!!t.unloaded)
-   if(t.unloaded)el.title='Sleeping · Reopens when selected'
-   else el.removeAttribute('title')
-  }
-  if(!old||t.url!==old.url||t.loading!==old.loading||t.private!==old.private){
-   if(t.private)el.firstChild.outerHTML=icon('incognito')
-   else if(t.url===settingsUrl)el.firstChild.outerHTML=icon('gear')
-   else if(t.url&&!t.loading)el.firstChild.replaceWith(siteIcon(t.url))
-   else if(t.loading||old)el.firstChild.outerHTML=icon(t.loading?'spin':'logo')
-  }
-  if(!old||t.title!==old.title||t.url!==old.url||t.private!==old.private){
-   slot.classList.toggle('privateTab',!!t.private)
-   const title=el.children[1]
-   title.textContent=t.title||t.url||(t.private?'':'New tab')
-   if(t.private){
-    const label=document.createElement('b')
-    label.textContent='Incognito'
-    label.hidden=!!(t.title||t.url)
-    title.prepend(label)
-    el.firstChild.outerHTML=icon('incognito')
-    el.setAttribute('aria-label','Incognito '+(t.title||t.url||'tab'))
-   }
-  }
-  const showMedia=!!(t.playing||t.has_media)
-  if(!old||!!old.playing!==!!t.playing||!!old.has_media!==!!t.has_media){
-   const mb=el.querySelector('.mediaBtn')
-   mb.hidden=!showMedia
-   if(showMedia){
-    mb.classList.toggle('playing',!!t.playing)
-    mb.innerHTML=icon(t.playing?'pause':'play')
-    mb.title=t.playing?'Pause tab media':'Play tab media'
-    mb.setAttribute('aria-label',mb.title)
-   }
-  }
-  slot.previousTab=t
- })
+  for(const [i,t] of edits)drawTab(t,i)
+ }
  if(orderChanged)syncTabOrder(s.tabs)
  if(changed&&blank&&!s.panel){
   if(settings)$('nav button.current')?.focus({preventScroll:true})
@@ -379,8 +409,9 @@ function update(s){
    stream.title='Streamproof '+(s.stream?'on':'off')+' (Ctrl+Shift+S)'
    stream.setAttribute('aria-label',stream.title)
  }
- if(!state||state.prefs.master_volume!==s.prefs.master_volume)showMaster(s.prefs.master_volume??100)
- $('[data-op=exit]').title=s.prefs.background&&!s.incognito&&s.tabs.some(t=>!t.private)?'Close to tray (Ctrl+Shift+Q to quit)':'Close window'
+ if(settingsBuilt&&(firstSettings||!state||state.prefs.master_volume!==s.prefs.master_volume))showMaster(s.prefs.master_volume??100)
+ if(!state||orderChanged||s.prefs.background!==state.prefs.background||s.incognito!==state.incognito||edits===null||edits.some(([i,t])=>t.private!==state.tabs[i].private))
+  $('[data-op=exit]').title=s.prefs.background&&!s.incognito&&s.tabs.some(t=>!t.private)?'Close to tray (Ctrl+Shift+Q to quit)':'Close window'
  if(!state||state.panel!==s.panel)$('aside').hidden=s.panel!=='bookmarks'
  if(modeChanged||s.floating!==state?.floating||state?.prefs!==s.prefs){
  $('#toolbar [data-op="privacy"]').classList.toggle('on',settings)
@@ -394,8 +425,8 @@ function update(s){
  if(modeChanged||s.prefs!==state?.prefs)syncQuick(s)
  if(menuAnchor){$('#quickSettings')?.refresh(s);$('#downloadsMenu')?.refresh(s)}
  tintHeader(s)
- if(settings||settingsActive(state)||s.status!==state?.status||!state||s.loginCount!==state.loginCount||s.needsImportPassword!==state.needsImportPassword||s.appBoundCookies!==state.appBoundCookies||(s.importNotes?.length||0)!==(state.importNotes?.length||0)||s.savedProfile!==state.savedProfile||s.counts.some((n,i)=>n!==state.counts[i])||s.preview.some((n,i)=>n!==state.preview[i]))refreshImport(s)
- syncHistory(s)
+ if(settings||settingsActive(state))refreshImport(s)
+ if(settingsBuilt)syncHistory(s)
  syncSessions(s)
  if(!state||s.warning!==state.warning){
   clearTimeout(warningTimer)
@@ -416,6 +447,7 @@ function update(s){
  if(updateHome)syncWallpaper(s)
  if(checkDesktop)refreshDesktop()
  if(checkPrivacy)loadDashboard()
+ window.planNative?.()
 }
  let paintedSize, releaseLandscape
 window.setMinimised=on=>{
@@ -453,66 +485,81 @@ function manageLandscape(){
   paintedSize=undefined
  },state?.prefs.saver?150:15000)
 }
+let sceneTicket=0,pendingScene
 function landscape(){
  if(document.body.classList.contains('minimised')||innerWidth<2||innerHeight<2||$('#home').matches('[hidden],.solid,.photo,.checking-desktop'))return
  const saver=state?.prefs.saver
  const cap=saver?640000:3200000
  const size=value=>saver?Math.max(64,Math.round(value/64)*64):value
  const canvas=$('canvas'),W=size(innerWidth),H=size(Math.max(1,innerHeight-$('header').offsetHeight)),dpr=Math.min(devicePixelRatio,Math.sqrt(cap/(W*H)))
- let key=[W,H,dpr].join('/')
+ const key=[W,H,dpr].join('/')
  if(key===paintedSize)return
  paintedSize=key
+ // Keep the last frame during a resize, until the new geometry is ready.
+ if(canvas.width<=1){canvas.width=W*dpr;canvas.height=H*dpr}
+ const id=++sceneTicket
+ pendingScene={id,key,W,H,dpr}
+ send('landscape',JSON.stringify([id,W,H]))
+}
+window.drawNautScene=(id,data)=>{
+ if(!pendingScene||pendingScene.id!==id)return
+ const {key,W,H,dpr}=pendingScene
+ pendingScene=null
+ if(paintedSize!==key)return
+ if(document.body.classList.contains('minimised')||$('#home').matches('[hidden],.solid,.photo,.checking-desktop')){
+  paintedSize=undefined
+  return
+ }
+ paintScene($('canvas'),W,H,dpr,data)
+}
+window.chrome.webview.addEventListener('sharedbufferreceived',e=>{
+ const id=e.additionalData?.landscape
+ if(id==null)return
+ const buf=e.getBuffer()
+ try{window.drawNautScene(id,new Float32Array(buf))}
+ finally{window.chrome.webview.releaseBuffer(buf)}
+})
+function paintScene(canvas,W,H,dpr,data){
+ let p=0
  canvas.width=W*dpr;canvas.height=H*dpr
  const c=canvas.getContext('2d');c.scale(dpr,dpr)
- let seed=2514;const rand=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296)
  function gradient(y,h,colors){let g=c.createLinearGradient(0,y,0,h);colors.forEach(([at,color])=>g.addColorStop(at,color));return g}
  function dot(x,y,r,color){c.fillStyle=color;c.beginPath();c.arc(x,y,r,0,7);c.fill()}
  const horizon=H*.792,mx=W*.786,my=H*.245,r=Math.min(W,H)*.057
  c.fillStyle=gradient(0,horizon,[[0,'#100f25'],[.38,'#302653'],[.7,'#775898'],[.9,'#d18fa0'],[1,'#fcb499']]);c.fillRect(0,0,W,H)
- for(let i=0;i<W*H/2400;i++){
-  const x=rand()*W,y=rand()*H*.64,a=rand()
-  dot(x,y,a*.98+.22,'rgba(255,244,246,'+(.2+.66*a)*(1-y/H)+')')
-  if(a>.975){c.fillStyle='#ffeff558';c.fillRect(x-3,y-.4,6,.8);c.fillRect(x-.4,y-3,.8,6)}
+ const stars=data[p++]
+ for(let i=0;i<stars;i++){
+  const x=data[p++],y=data[p++],radius=data[p++],alpha=data[p++]
+  dot(x,y,radius,'rgba(255,244,246,'+alpha+')')
+  if(data[p++]){c.fillStyle='#ffeff558';c.fillRect(x-3,y-.4,6,.8);c.fillRect(x-.4,y-3,.8,6)}
  }
  let glow=c.createRadialGradient(mx,my,0,mx,my,r*5)
  glow.addColorStop(0,'#ffd9de57');glow.addColorStop(.32,'#ffccde22');glow.addColorStop(1,'#ffbcec00')
  dot(mx,my,r*5,glow)
  c.shadowBlur=r*.4;c.shadowColor='#ffd3e953';dot(mx,my,r,gradient(my-r,my+r,[[0,'#fffbea'],[1,'#fdd5d2']]));c.shadowBlur=0
- function ridge(y,amp,color,curve,jag){
-  let a=rand()*12,b=rand()*15,t=0
+ const points=data[p++]
+ for(const color of ['#835c91','#5c4578','#382e5b']){
   c.fillStyle=color;c.beginPath();c.moveTo(0,horizon)
-  for(let x=0;x<=W+2;x+=2){
-   let u=x/W;t=t*.93+(rand()-.5)*jag
-   let h=y+amp*(Math.sin(18*u+a)+.46*Math.sin(44*u+b)+.23*Math.cos(91*u+a))+t-curve*Math.pow(Math.abs(u-.55)*2,2)
-   c.lineTo(x,h)
-  }
+  for(let i=0;i<points;i++)c.lineTo(i*2,data[p++])
   c.lineTo(W,horizon+2);c.closePath();c.fill()
  }
- ridge(H*.64,H*.04,'#835c91',H*.13,2.5)
- ridge(H*.7,H*.038,'#5c4578',H*.14,2)
- ridge(H*.755,H*.02,'#382e5b',H*.18,2)
  c.fillStyle=gradient(horizon,H,[[0,'#9e7497'],[.26,'#574271'],[1,'#201b3d']]);c.fillRect(0,horizon,W,H)
+ const tints=['#ffcfbd4d','#ffc0e519','#170f361f']
  for(let i=0;i<1100;i++){
-  let t=rand(),x=rand()*W
-  c.fillStyle=Math.abs(x-mx)<rand()*r*(1+2*t)?'#ffcfbd4d':rand()<.5?'#ffc0e519':'#170f361f'
-  c.fillRect(x,horizon+t*(H-horizon),rand()*(6+35*t),rand()*1.5)
+  c.fillStyle=tints[data[p++]]
+  c.fillRect(data[p++],data[p++],data[p++],data[p++])
  }
- function pines(side,width,base,slant,color,size){
+ for(const color of ['#292345','#282143','#17162e','#17162e','#0f1022','#0f1022']){
   c.fillStyle=color
-  for(let i=0;i<width;i+=1.75){
-   let t=i/width,x=side?W-i:i,y=H*(base-slant*Math.pow(1-t,1.4)) + Math.sin(14*t)*5
-   let h=size*(.22+rand()*.78)*Math.pow(1-t,.58)
-   let bottom=H*base+H*(.22*Math.pow(1-t,.66)+.013*Math.sin(17*t)+.004*Math.sin(52*t)) + 14;c.fillRect(x-1,y,3,Math.max(2,bottom-y))
-   c.beginPath();c.moveTo(x,y-h)
-   for(let j=1;j<=8;j++){let f=j/8;c.lineTo(x+h*f*.16,y-h+h*f);c.lineTo(x+h*f*.075,y-h+h*f*.89)}
-   c.lineTo(x,y+2)
-   for(let j=8;j>0;j--){let f=j/8;c.lineTo(x-h*f*.16,y-h+h*f);c.lineTo(x-h*f*.075,y-h+h*f*.89)}
+  const count=data[p++]
+  for(let i=0;i<count;i++){
+   const x=data[p++],y=data[p++]
+   c.fillRect(x-1,y,3,data[p++])
+   c.beginPath();c.moveTo(x,data[p++])
+   for(let j=0;j<33;j++)c.lineTo(data[p++],data[p++])
    c.fill()
   }
  }
- pines(0,W*.51,.825,.17,'#292345',H*.073);pines(1,W*.32,.815,.14,'#282143',H*.069)
- pines(1,W*.24,.925,.23,'#17162e',H*.16);pines(0,W*.41,.918,.215,'#17162e',H*.15)
- pines(0,W*.44,1.025,.24,'#0f1022',H*.255);pines(1,W*.39,1.035,.19,'#0f1022',H*.26)
 }
 /*FOLDERS*/
 /*MENU*/
@@ -533,5 +580,6 @@ function landscape(){
 initShell();initToolbar();libraryControls();initFolders();initWallpapers()
 let redraw
 window.addEventListener('resize',()=>{clearTimeout(redraw);redraw=setTimeout(landscape,90)})
+/*NATIVE_LAYOUT*/
 send('ready')
 </script></body></html>

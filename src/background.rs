@@ -1,6 +1,7 @@
 use super::*;
 use std::rc::Rc;
 use tao::event_loop::{EventLoop, EventLoopWindowTarget};
+use windows::Win32::Foundation::WPARAM;
 
 impl Browser {
     fn prepare_player_for_hide(&mut self, target: &EventLoopWindowTarget<Msg>) -> Result<()> {
@@ -20,7 +21,11 @@ impl Browser {
 
     // A private window closes normally. A mixed window keeps only its regular tabs.
     pub fn close_window(&mut self, target: &EventLoopWindowTarget<Msg>) -> Result<bool> {
+        self.end_native();
         if self.tray.is_some() {
+            if unsafe { IsWindowVisible(self.hwnd()) }.as_bool() {
+                self.restore_window();
+            }
             return Ok(false);
         }
         if !self.prefs.background || self.incognito || self.tabs.iter().all(|t| t.private) {
@@ -61,8 +66,10 @@ impl Browser {
         self.prepare_at = None;
         self.resident_trim_at = None;
         self.clear_extension_panel();
-        self.tray = Some(tray);
+        self.tray_maximized = self.window.is_maximized();
         self.window.set_visible(false);
+        tray.arm();
+        self.tray = Some(tray);
         self.panel.clear();
         // Tell the controls to release the wallpaper canvas and lower priority,
         // without suspending the UI WebView itself (avoids blank-screen races on reopen).
@@ -99,6 +106,7 @@ impl Browser {
             }
         }
         self.trim_on_hide(now);
+        self.tray_verify_at = Some(now + Duration::from_millis(1200));
         self.park_at = Some(now + Duration::from_secs(4));
         Ok(false)
     }
@@ -107,11 +115,23 @@ impl Browser {
             return;
         }
         self.park_at = None;
+        self.tray_verify_at = None;
         self.painting.borrow_mut().clear();
+        resize::invalidate();
+        unsafe {
+            let _ = SendMessageW(self.hwnd(), WM_SETREDRAW, Some(WPARAM(1)), None);
+        }
         self.window.set_visible(true);
         self.window.set_minimized(false);
         unsafe {
-            let _ = ShowWindow(self.hwnd(), SW_RESTORE);
+            let show_cmd = if IsIconic(self.hwnd()).as_bool() {
+                SW_RESTORE
+            } else if self.tray_maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOWNORMAL
+            };
+            let _ = ShowWindow(self.hwnd(), show_cmd);
             let _ = SetForegroundWindow(self.hwnd());
         }
         self.ui_low.set(false);
@@ -127,11 +147,7 @@ impl Browser {
             }
         }
         if !self.deferred_icons.is_empty() {
-            let icons: std::collections::BTreeMap<_, _> = self
-                .deferred_icons
-                .drain()
-                .filter_map(|key| self.icons.get(&key).map(|value| (key, value)))
-                .collect();
+            let icons: Vec<_> = self.deferred_icons.drain().collect();
             if let Ok(json) = serde_json::to_string(&icons) {
                 let _ = self.ui.evaluate_script(&format!("setIcons({json})"));
             }
@@ -141,10 +157,15 @@ impl Browser {
         self.layout();
         self.render();
         self.set_minimised(false);
+        force_repaint_webview(&self.ui);
+        if let Some(page) = self.page() {
+            force_repaint_webview(page);
+        }
+        redraw_window(self.hwnd());
         let _ = self.ui.evaluate_script(
             "requestAnimationFrame(()=>{document.body.style.opacity='.999';requestAnimationFrame(()=>document.body.style.opacity='')})",
         );
-        self.restore_wake_at = Some(Instant::now() + Duration::from_millis(350));
+        self.restore_wake_at = Some(Instant::now() + Duration::from_millis(250));
     }
     pub fn can_park(&mut self) -> bool {
         if self.tray.is_none() || self.park_at.is_none_or(|t| t > Instant::now()) {
@@ -181,6 +202,38 @@ impl Browser {
             })
             && self.recovery.save(&self.tabs, self.active, false).is_ok()
             && self.recovery.resume_token().is_some()
+    }
+}
+
+// Force WebView2 to reallocate its DirectComposition surface after hiding/suspending.
+// Setting identical bounds is a no-op in Chromium, so a 1px nudge guarantees a fresh LocalSurfaceId.
+pub fn force_repaint_webview(view: &WebView) {
+    unsafe {
+        let _ = SendMessageW(view.hwnd(), WM_SETREDRAW, Some(WPARAM(1)), None);
+        let ctrl = view.controller();
+        let _ = ctrl.SetIsVisible(true);
+        let _ = ctrl.NotifyParentWindowPositionChanged();
+        let mut b = windows::Win32::Foundation::RECT::default();
+        if ctrl.Bounds(&mut b).is_ok() && (b.right - b.left) > 2 && (b.bottom - b.top) > 2 {
+            let mut nudged = b;
+            nudged.right -= 1;
+            let _ = ctrl.SetBounds(nudged);
+            let _ = ctrl.SetBounds(b);
+        }
+        let _ = ShowWindow(view.hwnd(), SW_SHOWNA);
+    }
+}
+
+pub fn redraw_window(hwnd: HWND) {
+    unsafe {
+        use windows::Win32::Graphics::Gdi::*;
+        let _ = SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None);
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
     }
 }
 

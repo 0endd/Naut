@@ -14,6 +14,38 @@ use windows::core::Interface;
 
 pub const FILE: &str = "bookmark-icons.json";
 pub type Icons = BTreeMap<String, String>;
+// The native app and its controls protocol share one copy. Keep the persisted icon
+// format unchanged. WebView2 only receives PNG bytes for icons it actually draws.
+pub type SharedIcons = std::sync::Arc<std::sync::RwLock<Icons>>;
+pub const ICON_PATH: &str = "/site-icon";
+
+pub fn index_script(icons: &Icons) -> String {
+    let keys: Vec<_> = icons.keys().collect();
+    format!(
+        "setIcons({})",
+        serde_json::to_string(&keys).expect("strings")
+    )
+}
+
+pub fn response(
+    icons: &Icons,
+    uri: &wry::http::Uri,
+) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+    let bytes = uri
+        .query()
+        .and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "site"))
+        .and_then(|(_, site)| icons.get(site.as_ref()))
+        .filter(|s| s.len() <= LIMIT * 2)
+        .and_then(|s| BASE64_STANDARD.decode(s).ok())
+        .filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"));
+    wry::http::Response::builder()
+        .status(if bytes.is_some() { 200 } else { 404 })
+        .header("Content-Type", "image/png")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(bytes.unwrap_or_default().into())
+        .unwrap()
+}
 const LIMIT: usize = 512 * 1024;
 const EDGE: u32 = 96;
 
@@ -178,8 +210,9 @@ pub fn chromium(path: &Path, marks: &[Bookmark]) -> Result<Icons> {
             *best = rank.min(*best);
         }
     }
-    let mut fetch =
-        db.prepare("SELECT image_data FROM favicon_bitmaps WHERE id=? AND length(image_data)<=524288")?;
+    let mut fetch = db.prepare(
+        "SELECT image_data FROM favicon_bitmaps WHERE id=? AND length(image_data)<=524288",
+    )?;
     let mut icons = Icons::new();
     for (key, (_, _, _, id)) in candidates {
         let bytes: Vec<u8> = fetch.query_row([id], |r| r.get(0))?;
@@ -263,6 +296,27 @@ pub fn observe(core: &ICoreWebView2, id: u64, worker: Worker) -> windows::core::
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn icon_payloads_stay_native_and_invalid_images_fall_back() {
+        let mut icons = Icons::new();
+        let site = "https://example.org:8443";
+        let uri = "/site-icon?site=https%3A%2F%2Fexample.org%3A8443&v=2"
+            .parse()
+            .unwrap();
+        assert_eq!(response(&icons, &uri).status(), 404);
+        icons.insert(site.into(), BASE64_STANDARD.encode(b"invalid"));
+        assert_eq!(response(&icons, &uri).status(), 404);
+        let mut data = Cursor::new(Vec::new());
+        image::RgbImage::new(32, 32)
+            .write_to(&mut data, ImageFormat::Png)
+            .unwrap();
+        icons.insert(site.into(), BASE64_STANDARD.encode(data.get_ref()));
+        let reply = response(&icons, &uri);
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.body().as_ref(), data.get_ref().as_slice());
+        assert_eq!(index_script(&icons), format!("setIcons([\"{site}\"])"));
+    }
+
     #[test]
     fn only_bookmarked_sites_persist() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -13,6 +13,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     let mut ctx = WebContext::new(Some(temp.path().join("Runtime")));
     let picture = temp.path().join(wallpaper::NAME);
     image::RgbImage::from_pixel(110, 60, image::Rgb([50, 140, 200])).save(&picture)?;
+    let test_icons = icons::Icons::from([("https://example.org".into(),
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".into())]);
     let ui = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_incognito(true)
         .with_initialization_script(r#"window.addEventListener('error', e => window.ipc?.postMessage(JSON.stringify(['bootError', String(e.message)])));"#)
@@ -23,6 +25,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
             }
         })
         .with_custom_protocol("naut".into(), move |_, request| {
+            if request.uri().path() == icons::ICON_PATH {
+                return icons::response(&test_icons, request.uri());
+            }
             wallpaper::response(&picture, request.uri().path())
         })
         .with_html(ui_html())
@@ -30,7 +35,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     controls::install_edit_menu(&ui)?;
     let state = json!({"prefs":Settings::default(),"bar":true,"active":0,"tabs":[Tab::new(1)],"panel":"bookmarks","revision":0,"muted":true,
  "counts":[1,0,0],"preview":[0,0,0,0,0],"loginCount":0,"needsImportPassword":false,"importNotes":[],"appBoundCookies":0,"status":"","stream":true,"ubo":true,"warning":"","update":updater::Info::idle()});
-    let script=r#"
+    let script=r#"(async()=>{
  try {
    const s=STATE
    const {prefs, ...tabs} = s
@@ -46,6 +51,16 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(all('#quickSettings [role=menuitemcheckbox]').length!==11||all('#quickSettings .quickLinks button').length!==4||!$('#quickSettings').textContent.includes('Memory saver')||!$('#quickSettings [data-toggle=tor]')||!$('#quickSettings [data-toggle=tor_kill_switch]')||!$('#quickSettings .torStatus'))throw Error('quick settings switches')
    quickOpen()
    if($('#quickSettings')||settingsBtn.getAttribute('aria-expanded')!=='false')throw Error('right click to close')
+   if(settingsBuilt||$('#pages section')||$('#quickEditor'))throw Error('settings eagerly mounted')
+   update({...s,incognito:false,prefs:{...s.prefs,recover_tabs:true},sessions:[{count:2,clean:true,time:1}]})
+   if($('#restorePrompt').hidden||$('#restorePrompt').textContent!=='Restore 2 tabs')throw Error('lazy session prompt')
+   update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   const mounted=$('#quickEditor')
+   if(!settingsBuilt||!mounted||!$('#masterSlider')||!$('#quickList button'))throw Error('first settings visit')
+   update(s)
+   update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   if($('#quickEditor')!==mounted||all('#quickEditor').length!==1)throw Error('settings rebuilt')
+   update(s)
    $('#quickEditor [data-quick-item=saver]').click()
    settingsBtn.click()
    if(!$('#quickSettings'))throw Error('left click quick settings')
@@ -55,7 +70,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    settingsBtn.click()
    if($('#quickSettings [data-toggle=saver]')||$('#quickSettings .historyItem')||all('#quickSettings .quickLinks button').length!==3||$('#quickPalette [data-quick-item=saver]')===null||!$('#quickSettings .allSettings'))throw Error('hidden quick settings')
    settingsBtn.click()
-   update({...s,prefs:{...s.prefs,quick_order:['sounds','ublock']}})
+   update({...s,prefs:{...s.prefs,quick_order:['sounds','ublock'],menus:QUICK_PLAN}})
    settingsBtn.click()
    if($('#quickSettings [data-quick-display]').dataset.quickDisplay!=='sounds')throw Error('sorted quick settings')
    closeMenu()
@@ -71,9 +86,24 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    settingsBtn.click()
    update(s)
    if(!$('#toolBoost').hidden||!$('#toolMute').hidden||!$('#toolVolume').hidden)throw Error('optional toolbar tools visible by default')
+   const editAddress=$('[data-shortcut=address]'),addressKey=editAddress.querySelector('kbd')
+   if(addressKey.textContent!=='Ctrl + L / Alt + D / F6')throw Error('default shortcut labels')
+   updateShortcutEditor({menus:{shortcuts:{address:'Ctrl + Q'}}})
+   if(addressKey.textContent!=='Ctrl + Q'||editAddress.querySelector('[data-reset-bind]').disabled)throw Error('custom shortcut label')
+   updateShortcutEditor(s.prefs)
+   if(addressKey.textContent!=='Ctrl + L / Alt + D / F6'||!editAddress.querySelector('[data-reset-bind]').disabled)throw Error('shortcut reset')
+   editAddress.querySelector('button').click()
+   document.dispatchEvent(new KeyboardEvent('keydown',{key:'t',keyCode:84,ctrlKey:true,bubbles:true}))
+   for(let i=0;i<40&&!$('#shortcutMessage').textContent;i++)await new Promise(resolve=>setTimeout(resolve,30))
+   if($('#shortcutMessage').textContent!=='Already assigned to New tab.')throw Error('native shortcut conflict '+$('#shortcutMessage').textContent)
+   document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
+   if(recordingShortcut)throw Error('shortcut escape')
    showGroup(groups.findIndex(group=>group[1]==='palette'))
    if(document.body.classList.contains('customizeTools'))throw Error('customization outside Settings')
    update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   if(toolbarEditing||!$('#toolbarPalette').closest('details:not([open])')||document.body.classList.contains('customizeTools'))throw Error('toolbar should stay usable until editing')
+   $('#directTools').open=true
+   syncToolbarEditor()
    if(!document.body.classList.contains('customizeTools')||$('#toolbarPalette [data-tool=boost]').hidden)throw Error('Appearance toolbar palette')
    const toolPointer=(item,type,target)=>{
     const r=target.getBoundingClientRect()
@@ -94,12 +124,12 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     if($('.toolGap')||$('#bar').offsetWidth!==addressWidth)throw Error('cancelled drag changed toolbar')
    }
    dragTool($('#toolbarPalette [data-tool=boost]'),$('#toolButtons'))
-   const boostAdded={...s,prefs:{...s.prefs,toolbar_order:['boost'],toolbar_hidden:s.prefs.toolbar_hidden.filter(id=>id!=='boost')}}
+   const boostAdded={...s,prefs:{...s.prefs,toolbar_order:['boost'],toolbar_hidden:s.prefs.toolbar_hidden.filter(id=>id!=='boost'),menus:BOOST_PLAN}}
    update({...boostAdded,tabs:[{...s.tabs[0],url:settingsUrl}]})
    if($('#bar').offsetWidth>=addressWidth||$('#toolButtons').scrollWidth>$('#toolButtons').clientWidth)throw Error('toolbar clipped new action')
    dragTool($('#toolButtons [data-tool=boost]'),$('#toolbarPalette'))
    customizeToolbar(true)
-   const arranged={...s.prefs,toolbar_order:['reload','space:0','address','back'],toolbar_overflow:['downloads'],toolbar_title:true,touch_density:true}
+   const arranged={...s.prefs,toolbar_order:['reload','space:0','address','back'],toolbar_overflow:['downloads'],toolbar_title:true,touch_density:true,menus:ARRANGED_PLAN}
    update({...s,prefs:arranged,tabs:[{...s.tabs[0],url:settingsUrl}]})
    if($('#toolbarEditor').hidden||!$('#toolNav .flexibleSpace')||!$('#toolButtons [data-tool=back]')||!$('#toolOverflow [data-tool=downloads]')||!downloadsBtn.hidden)throw Error('toolbar lanes and overflow')
    if($('header').offsetHeight!==112||!$('#titleRow .caption'))throw Error('touch header with caption')
@@ -108,14 +138,14 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update(s)
    if(!$('#toolNav [data-tool=back]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true})))throw Error('toolbar right-click intercepted')
    if(document.body.classList.contains('customizeTools'))throw Error('customization stayed active after leaving Settings')
-   update({...s,prefs:{...s.prefs,toolbar_order:['downloads','extensions'],toolbar_hidden:[],toolbar_links:[{name:'Example',url:'https://example.org/'}]}})
+   update({...s,prefs:{...s.prefs,toolbar_order:['downloads','extensions'],toolbar_hidden:[],toolbar_links:[{name:'Example',url:'https://example.org/'}],menus:LINKS_PLAN}})
    if($('#toolButtons').firstElementChild!==downloadsBtn||$('.userTool').getAttribute('aria-label')!=='Example')throw Error('custom toolbar layout')
    update(s)
    $('#privateBtn').click()
    update({...s,idmAvailable:true,idmEnabled:true,prefs:{...s.prefs,protect_downloads:false}})
    downloadStarted(7,'example.zip',2048)
    if(!downloadsBtn.classList.contains('unread')||$('#downloadToast'))throw Error('download indicator')
-   updateDownloads([{id:7,status:'Downloading',name:'example.zip',bytes:1024,total:2048,resume:false}])
+   updateDownloadRing(.5)
    if(!downloadsBtn.classList.contains('downloading')||Math.abs(parseFloat(downloadsBtn.style.getPropertyValue('--dl-offset'))-36.13)>1)throw Error('download ring progress')
    downloadsBtn.click()
    if(!$('#downloadsMenu')||downloadsBtn.classList.contains('unread'))throw Error('downloads dropdown')
@@ -157,11 +187,33 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(!$('.toolMenu .menuHeader')?.textContent.includes('Search engine')||!$('.toolMenu')?.textContent.includes('DuckDuckGo')||all('.toolMenu button').length!==6)throw Error('engine picker')
    if($('#search .enginePicker'))throw Error('home search bar should not have engine picker')
    closeMenu()
+   $('#bookmarkBar').hidden=true
    catalog([[['Work']],[{title:'Site A',url:'https://a.example/'},{title:'Site B',url:'https://b.example/'}],[0],null])
+   if($('#bookmarkBar').hidden)throw Error('catalog arrived after toolbar plan')
    const bmBtns=[...$('#bookmarkBar').children].filter(b=>b.dataset.bmDrag)
    const fRect=bmBtns[0].getBoundingClientRect(),mRect=bmBtns[1].getBoundingClientRect()
+   const previewReady=async()=>{
+    const drag=bmDrag
+    for(let i=0;i<80&&!drag.drop;i++)await new Promise(r=>setTimeout(r,10))
+    if(!drag.drop)throw Error('missing Rust preview '+JSON.stringify(drag.request))
+   }
+   async function groupDrag(source,target,commit){
+    const a=source.getBoundingClientRect(),b=target.getBoundingClientRect()
+    const action=(type,r)=>new PointerEvent(type,{bubbles:true,button:0,pointerId:19,clientX:r.left+r.width/2,clientY:r.top+r.height/2})
+    source.dispatchEvent(action('pointerdown',a))
+    window.dispatchEvent(action('pointermove',b))
+    await previewReady()
+    if(!$('.bmGhost.bmGroup')||!target.classList.contains('dropInto'))throw Error('new folder indicator')
+    if(commit)window.dispatchEvent(action('pointerup',b))
+    else window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
+    if($('.bmGhost')||bmDrag||target.classList.contains('dropInto'))throw Error('group cleanup')
+    suppressBmClick=false
+   }
+   await groupDrag(bmBtns[1],bmBtns[2],false)
+   await groupDrag(bmBtns[1],bmBtns[2],true)
    bmBtns[1].dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:9,clientX:mRect.left+8,clientY:mRect.top+8}))
    window.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:9,clientX:fRect.left+fRect.width/2,clientY:fRect.top+fRect.height/2}))
+   await previewReady()
    if(!$('.bmGhost')||!bmBtns[0].classList.contains('dropInto'))throw Error('bookmark drag onto folder')
    window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:9,clientX:fRect.left+fRect.width/2,clientY:fRect.top+fRect.height/2}))
    if($('.bmGhost'))throw Error('bookmark drag ghost stuck')
@@ -170,14 +222,72 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    folderLinks([0,['Work'],[{title:'B1',url:'https://b1.example/',folder:['Work']},{title:'B2',url:'https://b2.example/',folder:['Work']}],[]])
    const popBtns=[...$('.bookmarkPopup').querySelectorAll('button')]
    if(popBtns.length!==2)throw Error('folder popup items')
+   await groupDrag(popBtns[1],popBtns[0],true)
    const p1=popBtns[0].getBoundingClientRect(),p2=popBtns[1].getBoundingClientRect()
    popBtns[1].dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,pointerId:10,clientX:p2.left+12,clientY:p2.top+12}))
    window.dispatchEvent(new PointerEvent('pointermove',{bubbles:true,pointerId:10,clientX:p1.left+12,clientY:p1.top+3}))
+   await previewReady()
    if(!$('.bmGhost')||!popBtns[0].classList.contains('dropTop'))throw Error('folder popup reorder indicator')
    window.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:10,clientX:p1.left+12,clientY:p1.top+3}))
    if($('.bmGhost'))throw Error('folder popup drag ghost stuck')
    suppressBmClick=false
    closeMenu()
+   // Real toolbar and popup geometry. A spring-open can remove the row
+   // we pressed before pointer-up, so finish via the document.
+   catalog([[['toolbar'],['toolbar','A'],['toolbar','A','Kid'],['toolbar','A','Kid','Leaf'],['toolbar','B']],[],[1,4],0])
+   const [fa,fb]=[...$('#bookmarkBar').querySelectorAll('[data-bm-drag]')]
+   const moveFolderPointer=(type,el,edge=false)=>{
+    const r=el.getBoundingClientRect()
+    const e=new PointerEvent(type,{bubbles:true,button:0,pointerId:26,clientX:r.left+(edge?2:r.width/2),clientY:r.top+r.height/2})
+    ;(type==='pointerdown'?el:window).dispatchEvent(e)
+   }
+   function startMoving(row){
+    moveFolderPointer('pointerdown',row)
+    moveFolderPointer('pointermove',$('#url'))
+   }
+   async function dropMoving(dest,edge=false,line,side){
+    moveFolderPointer('pointermove',dest,edge)
+    await previewReady()
+    if(!dest.classList.contains(edge?'dropLeft':'dropInto'))throw Error('folder drop hint '+dest.textContent)
+    if(line&&!line.classList.contains(side))throw Error('missing insertion line '+side+' at '+line.textContent)
+    moveFolderPointer('pointerup',dest,edge)
+    if(bmDrag||$('.bmPlaces,.bmGhost,.dropTop,.dropBottom,.dropRight,.dropLeft,.dropInto'))throw Error('folder drag cleanup')
+    suppressBmClick=false
+   }
+   fa.click();folderLinks([0,['toolbar','A'],[],[2]])
+   const kid=$('.bookmarkPopup button')
+   kid.click();folderLinks([1,['toolbar','A','Kid'],[],[3]])
+   const leaf=panels()[1].querySelector('button')
+   startMoving(leaf)
+   if(!$('.bmPlaces [data-bm-place=up]')||!$('.bmPlaces [data-bm-place=bar]'))throw Error('missing parent drop targets')
+   await dropMoving($('[data-bm-place=up]'),false,kid,'dropBottom')
+   startMoving(kid)
+   moveFolderPointer('pointermove',fa)
+   await previewReady()
+   if(!fa.classList.contains('dropRight')||fa.classList.contains('dropInto'))throw Error('parent should show insertion after itself')
+   await dropMoving($('[data-bm-place=bar]'),false,fb,'dropRight')
+   startMoving(kid)
+   moveFolderPointer('pointermove',fb)
+   await previewReady()
+   if(!fb.classList.contains('dropInto'))throw Error('folder target before spring')
+   showPopup(fb,fb._bm.entry,0)
+   if(kid.isConnected)throw Error('spring did not replace old menu')
+   folderLinks([0,['toolbar','B'],[{title:'First',url:'https://example.org/',folder:['toolbar','B']}],[]])
+   const firstLink=panels()[0].querySelector('button')
+   await dropMoving(fb,false,firstLink,'dropTop')
+   startMoving(firstLink)
+   moveFolderPointer('pointermove',$('[data-bm-place=bar]'))
+   await previewReady()
+   if(!fb.classList.contains('dropRight'))throw Error('link to bar insertion line')
+   window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
+   if($('.dropRight,.dropInto,.bmPlaces,.bmGhost'))throw Error('cancelled link drag')
+   suppressBmClick=false
+   closeMenu()
+   startMoving(fa);await dropMoving(fb)
+   startMoving(fb);await dropMoving(fa,true)
+   startMoving(fa);window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
+   if(bmDrag||$('.bmPlaces')||$('.bmGhost'))throw Error('cancelled folder drag')
+   suppressBmClick=false
    update({...s,warning:'Test warning banner'})
    if($('#warning').hidden||!$('#warningText').textContent.includes('Test warning'))throw Error('warning show')
    $('#warningClose').click()
@@ -283,9 +393,11 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    folderLinks([0,['Work'],[{title:'Test link',url:'https://example.org/'}],[1]])
    if(!$('.bookmarkPopup')||!$('.bookmarkPopup').textContent.includes('Test link'))throw Error('folder menu')
    if(!$('.bookmarkPopup .letter'))throw Error('icon fallback')
-   setIcons({'https://example.org':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='})
+   setIcons(['https://example.org'])
    const siteImage=$('.bookmarkPopup .siteIcon img')
    if(!siteImage)throw Error('bookmark image')
+   if(!siteImage.src.startsWith('http://naut.localhost/site-icon?'))throw Error('native image source')
+   logoChecks.push(siteImage.decode())
    if($('.manageFolder')||$('.bookmarkPopup').textContent.includes('Manage folder'))throw Error('folder footer')
    const rightClick=b=>b.dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true}))
    if(rightClick(siteImage.closest('button'))||!$('.markMenu'))throw Error('bookmark context')
@@ -304,7 +416,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    editEntry({path:['Work']})
    if(!editing.folder||$('#editor').hidden||$('#itemName').value!=='Work')throw Error('edit existing folder')
    $('#cancelEdit').click()
-   showRows(['marks','',0,[],false,['Work']])
+   showRows(['marks','',0,[],false,['Work'],[1]])
    if($('.subfolder span').textContent!=='Docs')throw Error('folder row')
    $('.subfolder').click()
    $('#createFolder').click()
@@ -326,10 +438,28 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    const t={...s,tabs:[...s.tabs,{id:2,url:'',title:''}],active:1,panel:''}
    update(t)
    if(all('.slot .tab').length!==2||!$('.slot[data-id="2"] .active'))throw Error('tab strip')
+   const originalActive=slots.get(2).firstChild
+   const music={...t.tabs[0],playing:true,has_media:true,title:'Song 1'}
+   receiveBackground([[0,music]])
+   if(state.tabs[0]!==music||slots.get(1).querySelector('.mediaBtn').hidden||!slots.get(1).textContent.includes('Song 1')||!originalActive.classList.contains('active'))throw Error('background track')
+   receiveFrame(null,{active:0},null,null)
+   if(originalActive.classList.contains('active')||!slots.get(1).firstChild.classList.contains('active'))throw Error('select without tab list')
+   receiveFrame(null,null,null,null,{edit:[[0,{...music,playing:false,title:'Paused'}]]})
+   if(!slots.get(1).textContent.includes('Paused')||slots.get(1).querySelector('.mediaBtn').classList.contains('playing'))throw Error('active edit')
+   receiveFrame(null,{active:1},null,null,{replace:t.tabs})
+   if(!originalActive.classList.contains('active')||!slots.get(1).querySelector('.mediaBtn').hidden)throw Error('tab list refresh')
    for(const slot of slots.values())slot.classList.remove('collapsed')
    stripTabs.getAnimations({subtree:true}).forEach(a=>a.finish())
    const first=slots.get(1)
    const x=first.getBoundingClientRect().left+15
+   for(const commit of [false,true]){
+    beginTabDrag({button:0,target:first.firstChild,pointerId:76,clientX:x,clientY:12})
+    moveTabDrag({pointerId:76,clientX:x+2,clientY:152})
+    previewTabDrag()
+    if(!draggingTab.detach)throw Error('vertical drag did not leave tab strip')
+    endTabDrag(commit)
+    if(first.style.opacity||draggingTab||first.style.transform)throw Error('tab drag cleanup')
+   }
    beginTabDrag({button:0,target:first.firstChild,pointerId:77,clientX:x})
    moveTabDrag({pointerId:77,clientX:x+20000})
    previewTabDrag()
@@ -485,12 +615,29 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    showHistory([historyRequest,[],false])
    if(!$('.noVisits')||!$('#clearVisits').disabled||clearVisitTimer)throw Error('empty history')
    const search=$('#settingQuery')
-   search.value='memory saver'
+   const searchFor=value=>new Promise(resolve=>{
+    const observer=new MutationObserver(()=>{
+     observer.disconnect()
+     resolve()
+    })
+    observer.observe($('#settingResults'),{childList:true})
+    search.value=value
+    search.dispatchEvent(new Event('input'))
+   })
+   search.value='unrelated'
    search.dispatchEvent(new Event('input'))
+   await searchFor('memory saver')
    const hit=$('#settingResults button')
    if(!hit?.textContent.includes('Memory saver'))throw Error('settings search')
    hit.click()
    if(!$('#settingResults').hidden||$('[data-pref=saver]').closest('section').hidden)throw Error('settings jump')
+   if(!$('#pages [data-pref=zoom]').hasAttribute('data-number')||$('#pages [data-pref=engine]').hasAttribute('data-number'))throw Error('preference option types')
+   const advanced=$('[data-pref=devtools]').closest('.prefMore')
+   if(advanced.open)throw Error('advanced settings started expanded')
+   await searchFor('developer tools')
+   $('#settingResults button').click()
+   if(!advanced.open||advanced.closest('section').hidden||$('nav [aria-current=page]')?.dataset.section!=='globe')throw Error('search did not reveal advanced settings')
+   advanced.open=false
    search.value='';search.dispatchEvent(new Event('input'))
    showGroup(groups.findIndex(g=>g[1]==='import'))
    showProfiles([{browser:'LibreWolf',name:'example',data:['Bookmarks','History','Cookies','Logins'],logins:true,cookies:true},{browser:'Opera GX',name:'Default',data:['Logins'],logins:true,cookies:false}])
@@ -543,9 +690,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update(preferences)
    showGroup(groups.findIndex(g=>g[1]==='palette'))
    if($('nav .landscape')||!$('#appearancePage #wallpapers #desktopSource')||!$('#appearancePage #wallpapers #chooseVideo'))throw Error('inline wallpaper controls')
-   const wallpaperSearch=$('#settingQuery')
-   wallpaperSearch.value='wallpapers'
-   wallpaperSearch.dispatchEvent(new Event('input'))
+   await searchFor('wallpapers')
    $('#settingResults button').click()
    if($('#appearancePage').hidden||$('nav button.current').textContent!=='Appearance'||!$('.desktopCard.searchHit'))throw Error('wallpaper search')
    const desk={...preferences,prefs:{...s.prefs,wallpaper:'Desktop',desktop_source:'Monitor0'}}
@@ -656,7 +801,18 @@ fn toolbar_editor_and_tabs() -> Result<()> {
      Promise.all(logoChecks).then(()=>setTimeout(()=>send('detach'),85)).catch(err=>send('done',String(err)))
    }).catch(err=>send('done',String(err)+' '+err.stack))
  }catch(err){send('done',String(err)+' '+err.stack)}
+ })()
  "#.replace("STATE",&state.to_string()).replace("SAMPLE_CODE",include_str!("site_colour.js"));
+    // Direct update() fixtures use the same Rust layout as a real preferences frame.
+    let layout=|p:Settings|serde_json::to_string(&menu_plan::plan(&p)).unwrap();
+    let mut boost=Settings::default();
+    boost.toolbar_order.push("boost".into());
+    boost.toolbar_hidden.retain(|k|k!="boost");
+    let script=script.replace("BOOST_PLAN",&layout(boost))
+        .replace("QUICK_PLAN",&layout(Settings{quick_order:vec!["sounds".into(),"ublock".into()],..Default::default()}))
+        .replace("ARRANGED_PLAN",&layout(Settings{toolbar_order:["reload","space:0","address","back"].map(String::from).to_vec(),toolbar_overflow:vec!["downloads".into()],..Default::default()}))
+        .replace("LINKS_PLAN",&layout(Settings{toolbar_order:vec!["downloads".into(),"extensions".into()],toolbar_hidden:vec![],toolbar_links:vec![settings::QuickLink{name:"Example".into(),url:"https://example.org/".into()}],..Default::default()}));
+    let mut setting_index = settings_search::Index::default();
     let mut editor_saved = false;
     let (mut added_boost, mut removed_boost) = (false, false);
     let mut changed_links = None;
@@ -665,6 +821,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     let mut toggled_media = String::new();
     let mut device_commands = Vec::new();
     let mut quick_commands = Vec::new();
+    let mut detached = Vec::new();
+    let mut moved_folders=Vec::new();
     let mut result = String::new();
     let mut folder = None;
     let mut mark = None;
@@ -683,11 +841,19 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                     let _ = ui.evaluate_script(&script);
                 }
                 "bootError" => { result = arg; *flow = ControlFlow::Exit; }
+                "settingIndex" => setting_index.load(&arg).unwrap(),
+                "findSetting" => ui.evaluate_script(&setting_index.reply(&arg).unwrap()).unwrap(),
+                "checkBinding" => {
+                    let (ticket,action,chord):(u32,String,bindings::Chord)=serde_json::from_str(&arg).unwrap();
+                    let reason=bindings::rejection(&bindings::Map::new(),&action,chord);
+                    ui.evaluate_script(&format!("checkedBinding({ticket},{})",json!(reason))).unwrap();
+                }
                 "settings" => {
-                    editor_saved |= serde_json::from_str::<Settings>(&arg)
-                        .is_ok_and(|p| p.quick_hidden == ["saver"] && p.saver);
-                    if let Ok(prefs) = serde_json::from_str::<Settings>(&arg)
-                        && prefs.toolbar_order.iter().any(|id| id == "boost")
+                    let prefs = Settings::default().patched(&arg).expect("typed settings edit");
+                    let edited=serde_json::from_str::<serde_json::Value>(&arg).unwrap();
+                    assert!(edited.as_object().unwrap().len() < 15);
+                    editor_saved |= prefs.quick_hidden == ["saver"] && prefs.saver;
+                    if prefs.toolbar_order.iter().any(|id| id == "boost")
                     {
                         if prefs.toolbar_hidden.iter().any(|id| id == "boost") {
                             removed_boost = true;
@@ -695,11 +861,27 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                             added_boost = true;
                         }
                     }
-                    changed_links = serde_json::from_str::<Settings>(&arg)
-                        .ok()
-                        .and_then(|p| p.quick_links)
+                    if edited.get("quick_links").is_some(){ changed_links=prefs.quick_links; }
                 }
-                "moveBookmark" => quick_commands.push(op),
+                "bookmarkPreview" => ui.evaluate_script(&bookmark_drop::reply(&arg).unwrap()).unwrap(),
+                "bookmarkDrop" => {
+                    let plan=bookmark_drop::resolve(&arg).unwrap().unwrap();
+                    if let Some(source)=plan.source {
+                        moved_folders.push(json!([source,plan.dest,plan.target_folder,plan.bar]));
+                    } else if plan.group {
+                        let mut lib = Library::default();
+                        lib.marks.push(Bookmark{title:"source".into(),url:plan.url.clone(),folder:plan.from.clone()});
+                        lib.marks.push(Bookmark{title:"target".into(),url:plan.target_url.clone().unwrap(),folder:plan.target_folder.clone().unwrap()});
+                        lib.rebuild_paths();
+                        lib.drop_bookmark(plan).unwrap();
+                        assert_eq!(lib.marks[0].folder, lib.marks[1].folder);
+                        assert_eq!(lib.marks[0].folder.last().unwrap(), "New folder");
+                        quick_commands.push(format!("group:{}",lib.marks[0].url));
+                    } else {
+                        quick_commands.push("moveBookmark".into())
+                    }
+                }
+                "tearOff" => detached.push(arg),
                 "loginImport" => picked_export = Some(arg),
                 "volume" => volume = arg,
                 "toggleMedia" => toggled_media = arg,
@@ -732,6 +914,14 @@ fn toolbar_editor_and_tabs() -> Result<()> {
         }
     });
     assert_eq!(result, "ok");
+    assert_eq!(detached, ["1"]);
+    assert_eq!(json!(moved_folders),json!([
+        [["toolbar","A","Kid","Leaf"],["toolbar","A"],null,false],
+        [["toolbar","A","Kid"],["toolbar"],null,true],
+        [["toolbar","A","Kid"],["toolbar","B"],null,false],
+        [["toolbar","A"],["toolbar","B"],null,false],
+        [["toolbar","B"],["toolbar"],["toolbar","A"],true]
+    ]));
     assert_eq!(edit_entries[0]["mark"]["url"], "https://example.org/");
     assert_eq!(edit_entries[1]["path"], json!(["Work"]));
     assert!(editor_saved);
@@ -745,7 +935,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
             "idm",
             "pause:7",
             "copy:7",
+            "group:https://b.example/",
             "moveBookmark",
+            "group:https://b1.example/",
             "moveBookmark",
             "saver",
             "zoomin",
@@ -1047,6 +1239,106 @@ fn profile_controls() -> Result<()> {
 }
 
 #[test]
+#[ignore = "manual controls icon heap benchmark"]
+fn profile_icon_heap() -> Result<()> {
+    use base64::prelude::*;
+    use windows::core::HSTRING;
+    let events = EventLoopBuilder::<Msg>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let temp = tempfile::tempdir()?;
+    let mut icons = icons::Icons::new();
+    for i in 0..500u32 {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_fn(32, 32, |x, y| {
+            image::Rgb([
+                (x * 8 + i) as u8,
+                (y * 8 + i / 8) as u8,
+                ((x + y) * 3 + i / 4) as u8,
+            ])
+        })
+        .write_to(&mut png, image::ImageFormat::Png)?;
+        icons.insert(
+            format!("https://site{i}.invalid"),
+            BASE64_STANDARD.encode(png.get_ref()),
+        );
+    }
+    // Use the old string-valued map and the new numeric revision map in
+    // separate temporary controls views. No bookmark menu is open.
+    let old = format!(
+        "(batch=>{{for(const [k,data] of Object.entries(batch))siteIcons.set(k,data)}})({})",
+        serde_json::to_string(&icons)?
+    );
+    let new = icons::index_script(&icons);
+    eprintln!(
+        "500 generated 32px icons, old map initializer {} bytes, Rust index {} bytes",
+        old.len(),
+        new.len()
+    );
+    let mut measurements = [Vec::new(), Vec::new()];
+    for n in 0..6 {
+        let mode = [0, 1, 1, 0, 0, 1][n];
+        let mut ctx = WebContext::new(Some(temp.path().join(format!("Icons{n}"))));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = WebViewBuilder::new_with_web_context(&mut ctx)
+            .with_visible(false)
+            .with_ipc_handler(move |req| {
+                if let Ok((op, _)) = serde_json::from_str::<(String, String)>(req.body())
+                    && op == "ready"
+                {
+                    let _ = tx.send(());
+                }
+            })
+            .with_html(ui_html())
+            .build_as_child(&parent)?;
+        webview2_com::wait_with_pump(rx)?;
+        let command = |name: &str| -> Result<serde_json::Value> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                ui.webview().CallDevToolsProtocolMethod(
+                    &HSTRING::from(name),
+                    windows::core::w!("{}"),
+                    &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        move |status, s| {
+                            let _ = tx.send(status.map(|_| s));
+                            Ok(())
+                        },
+                    )),
+                )?;
+            }
+            Ok(serde_json::from_str(&webview2_com::wait_with_pump(rx)??)?)
+        };
+        let used = || -> Result<i64> {
+            command("HeapProfiler.collectGarbage")?;
+            Ok(command("Runtime.getHeapUsage")?["usedSize"]
+                .as_f64()
+                .ok_or("no JS heap measurement")? as i64)
+        };
+        let _ = used()?;
+        let before = used()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.evaluate_script_with_callback(
+            &format!("{};siteIcons.size", [&old, &new][mode]),
+            move |v| {
+                let _ = tx.send(v);
+            },
+        )?;
+        assert_eq!(webview2_com::wait_with_pump(rx)?, "500");
+        let _ = used()?;
+        measurements[mode].push(used()? - before);
+    }
+    for samples in &mut measurements {
+        samples.sort_unstable();
+    }
+    eprintln!(
+        "JS used heap change in bytes, sorted trials, full icons {:?}, Rust index {:?}",
+        measurements[0], measurements[1]
+    );
+    Ok(())
+}
+
+#[test]
 fn settings_tab_is_unique_and_local() {
     let mut counter = 2;
     let mut tabs = vec![Tab::new(1), Tab::new(2)];
@@ -1146,7 +1438,7 @@ fn verify_incognito(
     );
     dashboard::inspect(
         &normal,
-        events.create_proxy(),
+        tearoff::Replies(events.create_proxy(),None),
         71,
         Some("https://dashboard.invalid".into()),
     );
@@ -1463,7 +1755,7 @@ fn profile_video_progress() -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     let _page = WebViewBuilder::new_with_web_context(&mut context)
         .with_visible(false)
-        .with_initialization_script(include_str!("video_progress.js"))
+        .with_initialization_script(video_progress::site_script(false, false))
         .with_ipc_handler(move |req| { let _ = tx.send(req.body().clone()); })
         .with_html(r#"<!doctype html><body><script>
           try {
@@ -1496,6 +1788,141 @@ fn profile_video_progress() -> Result<()> {
     Ok(())
 }
 
+// Run the real WebView2 media pipeline against a local feed. Only the
+// hostname and path checks are substituted. No network or account required.
+#[test]
+fn feed_previews_and_scrolling() -> Result<()> {
+    use base64::prelude::*;
+    let temp = tempfile::tempdir()?;
+    let mut events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let proxy = events.create_proxy();
+    let mut ctx = WebContext::new(Some(temp.path().join("Feed")));
+    let script = video_progress::site_script(false, true)
+        .replace("location.hostname", "'www.youtube.com'")
+        .replace("location.pathname", "'/'");
+    let html = include_str!("feed_test.html")
+        .replace("WEBM_DATA", &BASE64_STANDARD.encode(include_bytes!("test-wallpaper.webm")));
+    let _page = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_bounds(rect(0, 0, 1200, 760))
+        .with_initialization_script(&script)
+        .with_ipc_handler(move |req| send(&proxy, "feed", req.body()))
+        .with_html(&html)
+        .build_as_child(&parent)?;
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut result = String::new();
+    events.run_return(|event, _, flow| {
+        *flow = ControlFlow::WaitUntil(end);
+        if Instant::now() >= end {
+            *flow = ControlFlow::Exit;
+        }
+        if let Event::UserEvent(Msg::Command(op, arg)) = event && op == "feed" {
+            result = arg;
+            *flow = ControlFlow::Exit;
+        }
+    });
+    eprintln!("Local feed {result}");
+    assert!(result.starts_with("ok "), "Feed test failed or timed out: {result}");
+    Ok(())
+}
+
+#[test]
+fn background_music_is_excluded_from_preview_pausing() -> Result<()> {
+    use base64::prelude::*;
+    let temp = tempfile::tempdir()?;
+    let mut events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let proxy = events.create_proxy();
+    let mut context = WebContext::new(Some(temp.path().join("Music")));
+    let script = video_progress::site_script(false, true).replace("location.hostname", "'music.youtube.com'");
+    // WebView2 itself may suspend silent video. Verify that our script never
+    // calls pause on it, and that the separate audio clock keeps advancing.
+    let html = r#"<!doctype html><ytd-video-preview>
+        <video width="240" height="120" loop muted playsinline></video>
+        </ytd-video-preview><script>
+        if(window[Symbol.for('naut.vpRead')])window.ipc.postMessage('progress on music site')
+        const v = document.querySelector('video')
+        let requestedPause = false
+        v.pause = ()=>{requestedPause = true; HTMLMediaElement.prototype.pause.call(v)}
+        v.muted = true
+        v.src = 'data:video/webm;base64,WEBM_DATA'
+        const audio = new Audio()
+        const wav = new Uint8Array(44 + 80000)
+        const header = new DataView(wav.buffer)
+        const label = (off,s)=>wav.set(new TextEncoder().encode(s),off)
+        label(0,'RIFF')
+        label(8,'WAVEfmt ')
+        label(36,'data')
+        for(const [off,val] of [[4,wav.length-8],[16,16],[24,8000],[28,16000],[40,80000]])
+            header.setUint32(off,val,true)
+        for(const [off,val] of [[20,1],[22,1],[32,2],[34,16]])
+            header.setUint16(off,val,true)
+        audio.src = URL.createObjectURL(new Blob([wav],{type:'audio/wav'}))
+        audio.loop = true
+        document.addEventListener('visibilitychange',()=>{
+            const start = audio.currentTime
+            if(document.hidden)setTimeout(()=>{
+                window.ipc.postMessage(requestedPause ? 'preview hook paused video' :
+                    audio.paused || audio.currentTime <= start ? 'audio clock stopped' : 'ok')
+            },800)
+        })
+        Promise.all([v.play(),audio.play()]).then(()=>window.ipc.postMessage('playing'))
+            .catch(e=>window.ipc.postMessage(String(e)))
+        </script>"#.replace("WEBM_DATA", &BASE64_STANDARD.encode(include_bytes!("test-wallpaper.webm")));
+    let music = WebViewBuilder::new_with_web_context(&mut context)
+        .with_bounds(rect(0, 0, 800, 600))
+        .with_additional_browser_args("--autoplay-policy=no-user-gesture-required")
+        .with_initialization_script(&script)
+        .with_ipc_handler(move |req| send(&proxy, "music", req.body()))
+        .with_html(&html)
+        .build_as_child(&parent)?;
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut result = String::new();
+    events.run_return(|event, _, flow| {
+        *flow = ControlFlow::WaitUntil(end);
+        if Instant::now() >= end {
+            *flow = ControlFlow::Exit;
+        }
+        if let Event::UserEvent(Msg::Command(op, arg)) = event && op == "music" {
+            if arg == "playing" {
+                music.set_visible(false).unwrap();
+                return;
+            }
+            result = arg;
+            *flow = ControlFlow::Exit;
+        }
+    });
+    assert_eq!(result, "ok");
+    Ok(())
+}
+
+#[test]
+fn private_progress_is_omitted_but_activity_still_works() -> Result<()> {
+    let events = EventLoopBuilder::<Msg>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let temp = tempfile::tempdir()?;
+    let mut context = WebContext::new(Some(temp.path().join("PrivateProgress")));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let script = video_progress::site_script(true, false);
+    assert!(!script.contains("collectShadowVideos"));
+    let _page = WebViewBuilder::new_with_web_context(&mut context)
+        .with_visible(false)
+        .with_initialization_script(script)
+        .with_ipc_handler(move |req| {let _ = tx.send(req.body().clone());})
+        .with_html(r#"<video></video><script>
+            if(window[Symbol.for('naut.vpRead')]||window[Symbol.for('naut.vpResume')])window.ipc.postMessage('tracker');
+            const v=document.querySelector('video');
+            Object.defineProperty(v,'paused',{value:false});
+            v.dispatchEvent(new Event('playing'));
+            window.ipc.postMessage('done');
+        </script>"#)
+        .build_as_child(&parent)?;
+    assert_eq!(webview2_com::wait_with_pump(rx)?, "naut-video-active");
+    Ok(())
+}
+
 #[test]
 fn video_progress_tracks_and_resumes() -> Result<()> {
     let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
@@ -1519,6 +1946,8 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
             if (read() !== null) throw Error('short clip should be ignored');
             dur = 1800; cur = 245;
             const snap = read();
+            const onSwitch=window[Symbol.for('naut.switchMedia')];
+            if(onSwitch(false)!==false||onSwitch(true)[1]?.t!==245)throw Error('combined media snapshot');
             if (!snap || snap.t !== 245 || snap.d !== 1800 || snap.ended !== false) throw Error('bad snapshot ' + JSON.stringify(snap));
             cur = 0;
             resume(612);
@@ -1558,9 +1987,7 @@ fn video_progress_tracks_and_resumes() -> Result<()> {
     </script></body>"#;
     let _page = WebViewBuilder::new_with_web_context(&mut context)
         .with_visible(false)
-        .with_initialization_script(concat!(
-            include_str!("idle_tab.js"), "\n", include_str!("video_progress.js"), include_str!("previews.js")
-        ))
+        .with_initialization_script(video_progress::site_script(false, true))
         .with_ipc_handler({
             let messages = std::cell::RefCell::new(Vec::new());
             move |req| {

@@ -137,6 +137,52 @@ impl Recovery {
         }
         Some(path.file_name()?.to_str()?.to_owned())
     }
+    // Users can opt out of session history and still restart after an update.
+    // Reuse a normal checkpoint when enabled. Otherwise hand off a protected,
+    // one-time snapshot. Never pass URLs or private tabs on the command line.
+    pub fn update_token(&self, tabs: &[Tab], active: usize) -> Result<Option<String>> {
+        if self.current.is_some() {
+            return Ok(self.resume_token());
+        }
+        let mut snapshot = Snapshot::collect(tabs, active);
+        if snapshot.urls.is_empty() {
+            return Ok(None);
+        }
+        snapshot.clean = true;
+        snapshot.time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&snapshot)?);
+        fs::create_dir_all(&self.dir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("update-")
+            .suffix(".bin")
+            .rand_bytes(20)
+            .tempfile_in(&self.dir)?;
+        file.write_all(&protect(&bytes, true)?)?;
+        file.as_file().sync_all()?;
+        let (_, path) = file.keep()?;
+        Ok(path.file_name().and_then(|s| s.to_str()).map(str::to_owned))
+    }
+    pub fn import_update(&mut self, token: Option<&str>) -> Result<()> {
+        let Some(token) = token else { return Ok(()) };
+        let Some(id) = token
+            .strip_prefix("update-")
+            .and_then(|s| s.strip_suffix(".bin"))
+        else {
+            return Ok(());
+        };
+        if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid restart token.".into());
+        }
+        let path = self.dir.join(token);
+        let snapshot = Snapshot::read(&path)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        if now.abs_diff(snapshot.time) > 3_600_000 {
+            remove(&path)?;
+            return Err("This update session has expired.".into());
+        }
+        self.previous.insert(0, Previous { path, snapshot });
+        Ok(())
+    }
     pub fn index_of(&self, token: &str) -> Option<usize> {
         self.previous
             .iter()
@@ -237,6 +283,172 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_restart_without_session_history() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut tabs = vec![Tab::new(1), Tab::new(2), Tab::new(3)];
+        tabs[0].url = "https://first.invalid/".into();
+        tabs[1].url = "https://private.invalid/".into();
+        tabs[1].private = true;
+        tabs[2].url = "https://last.invalid/".into();
+        let token = Recovery::new(tmp.path()).update_token(&tabs, 2)?.unwrap();
+        let mut new = Recovery::new(tmp.path());
+        assert!(new.import_update(Some("update-../other.bin")).is_err());
+        new.import_update(Some(&token))?;
+        let i = new.index_of(&token).unwrap();
+        let snapshot = &new.previous[i].snapshot;
+        assert_eq!(
+            snapshot.urls,
+            ["https://first.invalid/", "https://last.invalid/"]
+        );
+        assert_eq!(snapshot.active, 1);
+        new.forget(i)?;
+        assert!(!new.dir.join(&token).exists());
+        assert!(new.resume_token().is_none());
+        Ok(())
+    }
+    #[test]
+    #[ignore = "run the packaged browser with a temporary profile and a loopback site"]
+    fn packaged_update_restart() -> Result<()> {
+        use std::io::Read;
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM},
+            UI::WindowsAndMessaging::*,
+        };
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("Profile");
+        fs::create_dir_all(&data)?;
+        let exe = root.path().join("naut.exe");
+        fs::write(&exe, b"original")?;
+        let staged = tempfile::NamedTempFile::new_in(root.path())?.into_temp_path();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/naut.exe"),
+            &staged,
+        )?;
+        crate::updater::install_staged(staged, &exe, crate::updater::CURRENT_VERSION)?;
+        assert_eq!(fs::read(root.path().join("naut.exe.old"))?, b"original");
+        let prefs = crate::Settings {
+            theme: "Ocean".into(),
+            zoom: 110,
+            auto_update: false,
+            background: false,
+            startup_restore: false,
+            recover_tabs: true,
+            ublock: false,
+            sounds: false,
+            ..Default::default()
+        };
+        let settings = data.join("settings.json");
+        fs::write(&settings, serde_json::to_vec(&prefs)?)?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let mut tabs = vec![Tab::new(1), Tab::new(2), Tab::new(3)];
+        tabs[0].url = format!("{base}/first");
+        tabs[1].url = format!("{base}/private");
+        tabs[1].private = true;
+        tabs[2].url = format!("{base}/last");
+        let mut old = Recovery::new(&data);
+        old.configure(true)?;
+        old.save(&tabs, 2, true)?;
+        let token = old.update_token(&tabs, 2)?.unwrap();
+        let old_file = old.dir.join(&token);
+        drop(old);
+        let mut child = std::process::Command::new(exe)
+            .arg(format!("--data-dir={}", data.display()))
+            .arg(format!("--resume-naut={token}"))
+            .arg("--new-window")
+            .spawn()?;
+        struct Probe {
+            pid: u32,
+            window: HWND,
+        }
+        unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let info = &mut *(param.0 as *mut Probe);
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == info.pid && IsWindowVisible(hwnd).as_bool() {
+                    let mut buf = [0u16; 128];
+                    let n = GetWindowTextW(hwnd, &mut buf) as usize;
+                    if String::from_utf16_lossy(&buf[..n]) == "Naut" {
+                        info.window = hwnd;
+                        return false.into();
+                    }
+                }
+                true.into()
+            }
+        }
+        let mut probe = Probe {
+            pid: child.id(),
+            window: HWND::default(),
+        };
+        let start = Instant::now();
+        let mut loaded = None;
+        let mut native = false;
+        while start.elapsed() < Duration::from_secs(25) {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+                let mut b = [0u8; 2048];
+                let n = stream.read(&mut b).unwrap_or(0);
+                if b[..n].starts_with(b"GET /last ") {
+                    loaded = Some(Instant::now())
+                }
+                let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Naut local restart check</title><p>Local test</p>");
+            }
+            unsafe {
+                let _ = EnumWindows(Some(find), LPARAM((&mut probe as *mut Probe) as isize));
+                if !probe.window.is_invalid()
+                    && let Ok(bar) =
+                        FindWindowExW(Some(probe.window), None, windows::core::w!("STATIC"), None)
+                {
+                    native |= IsWindowVisible(bar).as_bool();
+                }
+            }
+            if loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) && !old_file.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !probe.window.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(probe.window),
+                    WM_CLOSE,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+        }
+        let stop = Instant::now();
+        while child.try_wait()?.is_none() && stop.elapsed() < Duration::from_secs(12) {
+            std::thread::sleep(Duration::from_millis(100))
+        }
+        if child.try_wait()?.is_none() {
+            child.kill()?;
+            let _ = child.wait();
+            return Err("Test browser did not close".into());
+        }
+        assert!(child.wait()?.success());
+        assert!(!old_file.exists() && loaded.is_some());
+        let mut restored = Recovery::new(&data);
+        restored.configure(true)?;
+        let s = &restored.previous[0].snapshot;
+        assert_eq!(s.urls, [tabs[0].url.as_str(), tabs[2].url.as_str()]);
+        assert_eq!(s.active, 1);
+        let actual: crate::Settings = serde_json::from_slice(&fs::read(settings)?)?;
+        assert_eq!(
+            (actual.theme.as_str(), actual.zoom, actual.startup_restore),
+            ("Ocean", 110, false)
+        );
+        eprintln!(
+            "Restart verified, 2 regular tabs, second selected, private excluded, settings intact, native header observed {native}"
+        );
+        Ok(())
+    }
     #[test]
     fn excludes_private_and_live_windows_and_recovers_after_crash() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -533,10 +533,8 @@ impl Entry {
         }
         Ok(self.uri.clone())
     }
-    fn summary(&self) -> serde_json::Value {
-        let name = self.name();
-        let status = self.status();
-        let (total, bytes, resumable) = match &self.kind {
+    fn progress(&self, status: &str, include_resume: bool) -> (i64, i64, bool) {
+        match &self.kind {
             EntryKind::Transfer(t) => {
                 let (mut total, mut bytes) = (t.initial_total, 0i64);
                 let mut res = windows::core::BOOL::default();
@@ -546,7 +544,7 @@ impl Entry {
                         total = live_total;
                     }
                     let _ = t.op.BytesReceived(&mut bytes);
-                    let _ = t.op.CanResume(&mut res);
+                    if include_resume { let _ = t.op.CanResume(&mut res); }
                 }
                 if t.disk.saved.get() {
                     let saved = t.disk.confirmed_bytes.get() as i64;
@@ -570,7 +568,12 @@ impl Entry {
             }
             EntryKind::Blocked => (0, 0, false),
             EntryKind::SentToIdm { total } => (*total, (*total).max(0), false),
-        };
+        }
+    }
+    fn summary(&self) -> serde_json::Value {
+        let name = self.name();
+        let status = self.status();
+        let (total, bytes, resumable) = self.progress(status,true);
         serde_json::json!({
             "id": self.id,
             "name": name,
@@ -581,6 +584,47 @@ impl Entry {
             "resume": resumable
         })
     }
+}
+
+// Only the open downloads menu needs file names, actions and completed rows.
+// The toolbar receives one value: null for idle, -1 for an unknown duration
+// or a fraction in the same range the existing SVG ring uses.
+#[derive(Default)]
+struct Ring {
+    active: bool,
+    extracting: bool,
+    bytes: u128,
+    total: u128,
+}
+impl Ring {
+    fn add(&mut self, status:&str, total:i64, bytes:i64) {
+        if !matches!(status,"Downloading"|"Extracting") {return}
+        self.active=true;
+        self.extracting|=status=="Extracting";
+        if total>0 {
+            self.total+=total as u128;
+            self.bytes+=bytes.clamp(0,total) as u128;
+        }
+    }
+    fn fraction(&self)->Option<f64>{
+        self.active.then(||if self.extracting||self.total==0{-1.0}
+            else{(self.bytes as f64/self.total as f64).clamp(0.03,1.0)})
+    }
+}
+#[test]
+fn native_ring_uses_only_live_transfers(){
+    let mut ring=Ring::default();
+    ring.add("Complete",500,500);
+    ring.add("Paused",500,250);
+    assert_eq!(ring.fraction(),None);
+    ring.add("Downloading",-1,123);
+    assert_eq!(ring.fraction(),Some(-1.0));
+    ring.add("Downloading",1000,0);
+    assert_eq!(ring.fraction(),Some(0.03));
+    ring.add("Downloading",1000,3000);
+    assert_eq!(ring.fraction(),Some(0.5));
+    ring.add("Extracting",1,1);
+    assert_eq!(ring.fraction(),Some(-1.0));
 }
 
 #[derive(Default)]
@@ -860,6 +904,18 @@ impl Downloads {
         }
         Ok(())
     }
+    pub fn update_ring(&self, ui:&WebView)->Result<()> {
+        let mut ring=Ring::default();
+        for e in self.items.borrow().iter(){
+            let status=e.status();
+            if matches!(status,"Downloading"|"Extracting"){
+                let (total,bytes,_)=e.progress(status,false);
+                ring.add(status,total,bytes);
+            }
+        }
+        ui.evaluate_script(&format!("updateDownloadRing({})",serde_json::to_string(&ring.fraction())?))?;
+        Ok(())
+    }
     pub fn update(&self, ui: &WebView, action: &str) -> Result<()> {
         self.release_finished();
         if action == "clear" {
@@ -953,9 +1009,14 @@ impl Downloads {
             }
         }
         let rows = items.iter().map(Entry::summary).collect::<Vec<_>>();
+        let mut ring=Ring::default();
+        for row in &rows {
+            ring.add(row["status"].as_str().unwrap_or(""),row["total"].as_i64().unwrap_or(0),
+                     row["bytes"].as_i64().unwrap_or(0));
+        }
         ui.evaluate_script(&format!(
-            "updateDownloads({})",
-            serde_json::to_string(&rows)?
+            "updateDownloads({},{})",
+            serde_json::to_string(&rows)?,serde_json::to_string(&ring.fraction())?
         ))?;
         Ok(())
     }
@@ -1112,6 +1173,8 @@ pub fn verify(web: &WebView, ui: &WebView, proxy: Proxy, root: &std::path::Path)
             );
         }
     }
+    // Resizing the hidden test window can dismiss popups asynchronously.
+    ui.evaluate_script("if(!document.querySelector('#downloadsMenu'))toggleDownloads()")?;
     downloads.update(ui, "")?;
     let (tx, rx) = std::sync::mpsc::channel();
     ui.evaluate_script_with_callback(

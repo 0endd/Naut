@@ -30,6 +30,15 @@
   update(large)
   result.largeTitle100=measure(100,i=>update({...large,tabs:many.map((t,k)=>k===5?{...t,title:'Updated '+i}:t)}))
   result.largeSelect60=measure(60,i=>update({...large,active:i%24}))
+  // Compare the same track change in the same WebView. Include decoding the
+  // JSON and painting the tab, but exclude Rust and process transfer time.
+  update(large)
+  const tracks=['First track','Second track'].map(title=>({...many[5],title}))
+  const full=tracks.map(t=>JSON.stringify({tabs:many.map((v,k)=>k===5?t:v)}))
+  const delta=tracks.map(t=>JSON.stringify([[5,t]]))
+  result.fullTracks500=measure(500,i=>receiveFrame(null,JSON.parse(full[i%2]),null,null))
+  result.rustTracks500=measure(500,i=>receiveBackground(JSON.parse(delta[i%2])))
+  if(slots.get(6).previousTab.title!=='Second track')throw Error('stale title')
   update(s)
   result.fit100=measure(100,()=>fitBookmarks())
   const banner=document.createElement('div')

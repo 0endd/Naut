@@ -24,8 +24,11 @@ const toolbarItems=[
 const toolDefaults=['back','forward','reload','extensions','downloads','incognito','stream','player']
 const toolNodes=new Map()
 let toolbarEditing=false, toolbarKey, toolbarDrag, quickDrag
-const quickEntries=()=>[['pageZoom','search','Page zoom'],...quickToggles,['history','history','History'],...quickSections]
-const completeOrder=(order,keys)=>[...new Set([...(order||[]),...keys])].filter(key=>keys.includes(key))
+let quickItems
+const quickEntries=()=>quickItems??=Array.from($('#quickTemplate').content.querySelectorAll('[data-quick-display]'),
+ el=>[el.dataset.quickDisplay,el.dataset.editorIcon||el.dataset.symbol,el.getAttribute('aria-label')])
+const defaultMenus=/*DEFAULT_MENUS*/
+const menuPlan=p=>p.menus||defaultMenus
 function moveWithin(order,key,before){
  const next=order.filter(item=>item!==key)
  const index=next.indexOf(before)
@@ -42,32 +45,13 @@ Object.assign(paths,{
  space:'M2 5v14M22 5v14M6 12h12m-9-3-3 3 3 3m6-6 3 3-3 3'
 })
 let toolLayout,toolUndo,toolResize
-const spareSlots=Array.from({length:8},(_,i)=>'space:'+i)
 function toolbarLayout(p){
+ const {toolNav,toolButtons,toolOverflow,toolbarPalette}=menuPlan(p)
  const entries=new Map(toolbarItems.map(([id,label,symbol])=>[id,{label,symbol}]))
- const links=p.toolbar_links||[]
- links.forEach(({name},i)=>entries.set('link:'+i,{label:name,symbol:'globe'}))
- const order=p.toolbar_order||[],hidden=new Set(p.toolbar_hidden||['history','library','volume','boost','mute','zoom'])
- const overflow=(p.toolbar_overflow||[]).filter(id=>entries.has(id))
- for(const id of spareSlots)if(order.includes(id))entries.set(id,{label:'Flexible Space',symbol:'space'})
- const listed=completeOrder(order,[...entries.keys(),'address']).filter(id=>id==='address'||!hidden.has(id)&&!overflow.includes(id))
- // Older layouts used fixed navigation and action groups. Preserve their order on upgrade.
- const nav=id=>toolbarItems.some(item=>item[0]===id&&item[4]==='nav')
- const visible=listed.filter(id=>toolDefaults.includes(id)||id.startsWith('link:')||order.includes(id)||toolbarItems.some(item=>item[0]===id&&item[3]))
- const split=listed.indexOf('address'),legacy=!order.includes('address')
- const left=legacy?visible.filter(nav):listed.slice(0,split).filter(id=>visible.includes(id))
- const right=legacy?visible.filter(id=>!nav(id)):listed.slice(split+1).filter(id=>visible.includes(id))
- // Keep the real bookmarks row intact, including its folder menus. Its
- // position survives hiding and re-enabling the bookmarks toolbar.
- const marker=order.indexOf('bookmarksBar')
- const side=marker>=0&&!legacy&&marker>order.indexOf('address')?right:left
- const after=marker<0?[]:order.slice(marker+1)
- const pos=side.findIndex(id=>after.includes(id))
- side.splice(pos<0?side.length:pos,0,'bookmarksBar')
- const palette=completeOrder(order,[...entries.keys()]).filter(id=>!left.includes(id)&&!right.includes(id)&&!overflow.includes(id)&&!id.startsWith('space:'))
- const spare=spareSlots.find(id=>!order.includes(id))
- if(spare){entries.set(spare,{label:'Flexible Space',symbol:'space'});palette.unshift(spare)}
- return {entries,toolNav:left,toolButtons:right,toolOverflow:overflow,toolbarPalette:palette,automatic:[]}
+ p.toolbar_links?.forEach(({name},i)=>entries.set('link:'+i,{label:name,symbol:'globe'}))
+ for(const id of [...toolNav,...toolButtons,...toolbarPalette])
+  if(id.startsWith('space:'))entries.set(id,{label:'Flexible Space',symbol:'space'})
+ return {entries,toolNav,toolButtons,toolOverflow,toolbarPalette,automatic:[]}
 }
 function makeToolTile(id){
  const {label,symbol}=toolLayout.entries.get(id)
@@ -88,9 +72,6 @@ function applyToolbar(p,force=false){
  document.body.classList.toggle('withTitle',!!p.toolbar_title)
  document.body.classList.toggle('touch',!!p.touch_density&&!p.compact)
  ;(p.toolbar_title?title:$('#strip')).append($('.caption'))
- $('#showTitle').checked=!!p.toolbar_title
- $('#toolDensity').value=p.compact?'compact':p.touch_density?'touch':'normal'
- $('#showBookmarks').value=p.bar?'on':'off'
  toolLayout=toolbarLayout(p)
  for(const [id,node] of toolNodes)if(id.includes(':')){node.remove();toolNodes.delete(id)}
  for(const [id,node] of toolNodes){
@@ -125,6 +106,12 @@ function applyToolbar(p,force=false){
   }
  }
  for(const node of toolNodes.values())if(node.hidden&&node.id!=='bookmarkBar')node.parentElement.append(node)
+ $('#toolMore').hidden=!toolLayout.toolOverflow.length&&!toolbarEditing
+ scheduleToolFit()
+ if(!settingsBuilt)return
+ $('#showTitle').checked=!!p.toolbar_title
+ $('#toolDensity').value=p.compact?'compact':p.touch_density?'touch':'normal'
+ $('#showBookmarks').value=p.bar?'on':'off'
  for(const lane of ['toolbarPalette','toolOverflow']){
   const target=$('#'+lane)
   target.replaceChildren()
@@ -136,7 +123,6 @@ function applyToolbar(p,force=false){
    target.append(tile)
   }
  }
- $('#toolMore').hidden=!toolLayout.toolOverflow.length&&!toolbarEditing
  const links=$('#toolbarLinksList')
  links.replaceChildren()
  ;(p.toolbar_links||[]).forEach(({name},i)=>{
@@ -145,7 +131,6 @@ function applyToolbar(p,force=false){
   edit.onclick=()=>showToolLink(i);links.append(edit)
  })
  $('#toolbarAddLink').disabled=links.childElementCount>=6
- scheduleToolFit()
 }
 function scheduleToolFit(){
  if(toolResize)return
@@ -217,7 +202,7 @@ function assignToolbar(id,lane,before){
 function saveTools(values){
  toolUndo=null
  $('#toolUndo').hidden=true
- send('settings',JSON.stringify({...state.prefs,...values}))
+ send('settings',JSON.stringify(values))
 }
 function showToolLink(index=null){
  const form=$('#toolbarLinkForm')
@@ -238,16 +223,19 @@ function customizeToolbar(open){
  $('#overflowCard').hidden=false
  $('#toolMore').setAttribute('aria-expanded',String(open))
  $('#pages').inert=$('nav').inert=open
- ;(open?$('#toolShelf'):$('#toolbarInline')).append($('#toolbarContents'))
+ ;(open?$('#toolShelf'):$('#directTools')).append($('#toolbarContents'))
  $('#toolbarLinkForm').hidden=true
+ syncToolbarEditor()
  if(open)$('#toolDone').focus()
  else if(!settings.hidden)$('#startCustomize').focus({preventScroll:true})
 }
 function syncToolbarEditor(){
  const page=$('#appearancePage')
- const editing=!!page&&!page.hidden&&!$('#settings').hidden&&$('#settingResults').hidden
+ const visible=!!page&&!page.hidden&&!$('#settings').hidden&&$('#settingResults').hidden
+ const full=$('#settings').classList.contains('editing')
+ if(!visible&&full){customizeToolbar(false);return}
+ const editing=visible&&(full||$('#directTools').open)
  if(editing===toolbarEditing)return
- if(!editing&&$('#settings').classList.contains('editing'))customizeToolbar(false)
  toolbarEditing=editing
  toolbarDrag?.cancel()
  document.body.classList.toggle('customizeTools',editing)
@@ -264,18 +252,21 @@ function buildToolbarEditor(page){
  const inline=document.createElement('div')
  inline.className='group'
  inline.id='toolbarInline'
- inline.innerHTML='<div class="row"><div><h3>Toolbar</h3><p>Drag buttons to the toolbar above or back here to remove them.</p></div><button class="outline" id="startCustomize">Customize toolbar</button></div>'+
+ inline.innerHTML='<div class="row"><div><h3>Toolbar</h3><p>Arrange buttons, shortcuts and spacing.</p></div><button class="outline" id="startCustomize">Customize toolbar</button></div>'+
+ '<details id="directTools"><summary>Drag buttons from this page</summary></details>'+
  '<div id="toolbarContents"><div id="toolbarPalette" aria-label="Available toolbar tools"></div>'+
  '<div id="toolLinks"><button id="toolbarAddLink">'+icon('plus')+'Add shortcut</button><div id="toolbarLinksList"></div></div>'+
  '<form id="toolbarLinkForm" class="customLinkForm" hidden><label>Name<input id="toolName" maxlength="32" required></label><label>Web address<input id="toolUrl" maxlength="2048" placeholder="https://example.org" required></label><button class="outline" id="toolRemove" type="button">Remove</button><button class="outline" id="toolCancel" type="button">Cancel</button><button class="outline primary">Save</button><p id="toolLinkError" role="status"></p></form></div>'
  page.querySelector('h1').after(inline)
+ $('#directTools').append($('#toolbarContents'))
+ $('#directTools').ontoggle=syncToolbarEditor
  const editor=document.createElement('div')
  editor.hidden=true;editor.id='toolbarEditor'
  editor.innerHTML='<div id="toolShelf"><h2>Drag items onto the toolbar or back here to remove them.</h2></div>'+
  '<div id="overflowCard"><h3>'+icon('more')+' Overflow Menu</h3><p>Drop buttons here to keep them in the » menu instead of on the toolbar.</p><div id="toolOverflow"></div></div>'+
- '<div id="toolFooter"><label><input id="showTitle" type="checkbox"> Title Bar</label><label>Toolbars<select aria-label="Bookmarks toolbar" id="showBookmarks"><option value="on">Show bookmarks</option><option value="off">Hide bookmarks</option></select></label>'+
+ '<div id="toolFooter"><label><input id="showTitle" type="checkbox"> Title bar</label><label>Bookmarks<select aria-label="Bookmarks toolbar" id="showBookmarks"><option value="on">Show</option><option value="off">Hide</option></select></label>'+
  '<label>Density<select id="toolDensity"><option value="compact">Compact</option><option value="normal">Normal</option><option value="touch">Touch</option></select></label>'+
- '<button id="manageThemes">Manage themes</button><div class="toolFinish"><button id="toolUndo" hidden>Undo</button><button id="toolbarDefaults">Restore Defaults</button><button id="toolDone" class="primary">Done</button></div></div>'
+ '<button id="manageThemes">Themes</button><div class="toolFinish"><button id="toolUndo" hidden>Undo</button><button id="toolbarDefaults">Restore defaults</button><button id="toolDone" class="primary">Done</button></div></div>'
  $('#settings').append(editor)
  $('#startCustomize').onclick=()=>customizeToolbar(true)
  $('#toolDone').onclick=()=>customizeToolbar(false)
@@ -312,7 +303,7 @@ function buildToolbarEditor(page){
   const defaults={toolbar_order:[],toolbar_hidden:[...toolLayout.entries.keys()].filter(id=>!toolDefaults.includes(id)&&!id.startsWith('space:')),toolbar_overflow:[],bar:true,toolbar_title:false,touch_density:false,compact:false}
   if(!toolUndo)toolUndo=Object.fromEntries(Object.keys(defaults).map(key=>[key,p[key]]))
   $('#toolUndo').hidden=false
-  send('settings',JSON.stringify({...p,...defaults}))
+  send('settings',JSON.stringify(defaults))
  }
  $('#toolUndo').onclick=()=>saveTools(toolUndo)
 }
@@ -350,6 +341,9 @@ function initToolbar(){
  const resize=new ResizeObserver(scheduleToolFit)
  for(const item of [$('#bookmarkBar'),$('#closeExtension'),bar])resize.observe(item)
  window.addEventListener('resize',scheduleToolFit)
+}
+function initToolbarEditor(){
+ const bar=$('#toolbar'),more=$('#toolMore'),bookmarks=$('#bookmarkBar')
  bar.addEventListener('click',e=>{
   if(bookmarks.contains(e.target)&&$('#toolbarEditor').hidden)return
   if(toolbarEditing&&e.target.closest('[data-tool]')){e.preventDefault();e.stopImmediatePropagation()}
@@ -517,12 +511,13 @@ function initToolbar(){
 function applyQuickEditor(prefs){
  const editor=$('#quickEditor')
  if(!editor)return
+ const ordered=menuPlan(prefs).quick
+ const key=JSON.stringify([ordered,prefs.quick_hidden])
+ if(editor.quickKey===key)return
+ editor.quickKey=key
  const hidden=new Set(prefs.quick_hidden||[])
  const items=new Map(quickEntries().map(([id,,label])=>[id,label]))
- const ordered=completeOrder(prefs.quick_order,[...items.keys()])
  const current=$('#quickActive'),available=$('#quickPalette')
- if(editor.quickKey===JSON.stringify([ordered,[...hidden]]))return
- editor.quickKey=JSON.stringify([ordered,[...hidden]])
  const focused=document.activeElement?.dataset.quickItem
  for(const id of ordered){
   const tile=editor.quickTiles.get(id)
@@ -540,13 +535,13 @@ function editQuickMenu(id,include,before=null){
  const p=state.prefs,hidden=new Set(p.quick_hidden||[])
  if(include)hidden.delete(id)
  else hidden.add(id)
- const quick_order=include?moveWithin(completeOrder(p.quick_order,keys),id,before):p.quick_order
- send('settings',JSON.stringify({...p,quick_order,quick_hidden:[...hidden]}))
+ const quick_order=include?moveWithin(menuPlan(p).quick,id,before):p.quick_order
+ send('settings',JSON.stringify({quick_order,quick_hidden:[...hidden]}))
 }
 function quickMenuEditor(page){
  const editor=document.createElement('div')
  editor.id='quickEditor'
- editor.innerHTML='<div class="row quickIntro"><p>Drag to reorder or move between lists. Click to add or remove. Use Alt + ↑ or ↓ to reorder with the keyboard.</p><button class="outline" id="quickDefaults">Restore defaults</button></div>'+
+ editor.innerHTML='<div class="row quickIntro"><p>Click to show or hide items. Drag or use Alt + ↑ / ↓ to reorder.</p><button class="outline" id="quickDefaults">Restore defaults</button></div>'+
  '<div class="quickColumns"><div class="customZone"><h3>In the menu</h3><div id="quickActive"></div></div><div class="customZone"><h3>Available items</h3><div id="quickPalette"></div></div></div>'
  page.append(editor)
 
@@ -599,5 +594,5 @@ function quickMenuEditor(page){
   })
   target.addEventListener('dragend',()=>{quickDrag=null;clearQuickDrop()})
  }
- $('#quickDefaults').onclick=()=>send('settings',JSON.stringify({...state.prefs,quick_hidden:[],quick_order:[]}))
+ $('#quickDefaults').onclick=()=>send('settings',JSON.stringify({quick_hidden:[],quick_order:[]}))
 }

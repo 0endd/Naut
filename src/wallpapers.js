@@ -13,7 +13,7 @@ function wallpaperControls(page){
  wallpapers.setAttribute('role','group')
  wallpapers.setAttribute('aria-labelledby','wallpaperHeading')
  wallpapers.innerHTML='<h2 id="wallpaperHeading">'+icon('landscape')+'Wallpapers</h2>'
- wallpapers.append(box,page.querySelector('[data-pref=wallpaper]').closest('.group'),page.querySelector('[data-pref=wallpaper_motion]').closest('.group'))
+ wallpapers.append(box,page.querySelector('[data-pref=wallpaper]').closest('.group'))
  page.querySelector('.customCard').after(wallpapers)
  $('#followDesktop').onclick=()=>change('wallpaper','Desktop')
  $('#desktopSource').onchange=e=>change('desktop_source',e.target.value)
@@ -27,6 +27,10 @@ function wallpaperControls(page){
 }
 function desktopReady(d){
  desktopInfo=d
+ if(settingsBuilt)showDesktopInfo(d)
+ syncWallpaper(state)
+}
+function showDesktopInfo(d){
  const source=$('#desktopSource')
  source.replaceChildren(new Option('Current monitor','Auto'),...d.monitors.map(id=>new Option('Monitor '+(Number(id.slice(7))+1),id)),new Option('Windows background','Windows'))
  source.value=state.prefs.desktop_source
@@ -35,7 +39,6 @@ function desktopReady(d){
  $('.desktopPreview span').textContent=d.kind==='windows'?'Windows':d.kind?'Wallpaper Engine  ·  Monitor '+(Number(d.monitor.slice(7))+1):'Refresh after selecting a background'
  syncPreview()
  $('#desktopInfo').textContent=({scene:d.dimensions?.join(' \u00d7 ')+' source artwork. Wallpaper Engine effects stay on the desktop.',preview:'Scene preview with optional pan and zoom. Wallpaper Engine effects stay on the desktop.',video:'The selected video plays locally without sound.',windows:'Using your Windows desktop image.'})[d.kind]||'No supported image or video found. Choose a local file below.'
- syncWallpaper(state)
 }
 function setArtwork(img,url){
  if(url){
@@ -43,6 +46,7 @@ function setArtwork(img,url){
  }else if(img.hasAttribute('src'))img.removeAttribute('src')
 }
 function syncPreview(){
+ if(!settingsBuilt)return
  const preview=$('.desktopPreview img')
  const active=!$('#settings').hidden&&!$('#appearancePage').hidden&&!document.body.classList.contains('minimised')
  preview.hidden=!desktopInfo?.poster
@@ -112,14 +116,14 @@ function syncWallpaper(s,force=false){
 }
 function initWallpapers(){
  const failure=()=>{
-  $('#videoNote').textContent='Playback failed. Try a different MP4 or WebM encoding.'
+  if(settingsBuilt)$('#videoNote').textContent='Playback failed. Try a different MP4 or WebM encoding.'
   $('#wallVideo').hidden=true
   if($('#desktopImage').hidden){$('#home').classList.remove('photo');manageLandscape()}
  }
  $('#wallVideo').onerror=()=>{if($('#wallVideo').hasAttribute('src'))failure()}
  $('#picture').onerror=()=>{
   if(!$('#picture').hasAttribute('src'))return
-  $('#imageNote').textContent='Could not display this picture. Choose another image.'
+  if(settingsBuilt)$('#imageNote').textContent='Could not display this picture. Choose another image.'
   $('#home').classList.remove('photo')
   $('#picture').hidden=true
   manageLandscape()

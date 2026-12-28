@@ -13,6 +13,13 @@
 .bmGhost{position:fixed;inset:0 auto auto 0;pointer-events:none;z-index:2147483647;display:flex;align-items:center;gap:7px;max-width:240px;padding:6px 10px;border-radius:8px;background:var(--surface);border:1px solid var(--accent);box-shadow:0 8px 24px #0008;color:var(--text);font-size:12.5px;opacity:.95}
 .bmGhost span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bmGhost svg{width:15px;height:15px;color:var(--accent);flex:none}
+.bmGhost.bmGroup::before{content:'New folder';color:var(--accent);white-space:nowrap}
+.bmGhost.bmGroup>:not(span){display:none}
+.bmGhost[data-hint]:not([data-hint=""])::before{content:attr(data-hint);color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:155px;flex:none}
+.bmPlaces{position:fixed;z-index:1000;display:flex;gap:4px;border-radius:8px;background:var(--surface);color:var(--text);font-size:12px;font-weight:500}
+.bmPlaces>div{display:block;text-align:center;align-content:center;flex:1;min-width:0;padding:0 8px;overflow:hidden;text-overflow:ellipsis;border:1px solid var(--line);border-radius:7px;white-space:nowrap;color:var(--sub)}
+.bmPlaces>div.dropInto{color:var(--text);background:color-mix(in srgb,var(--accent) 12%,var(--surface));border-color:color-mix(in srgb,var(--accent) 50%,transparent)}
+#currentFolder.dropInto,#bookmarkBar.dropInto,.bookmarkPopup.dropInto{background:color-mix(in srgb,var(--accent) 16%,var(--surface));box-shadow:inset 0 0 0 1px var(--accent);border-radius:7px}
 #bookmarkBar #bookmarkOverflow{width:28px;gap:0}
 #bookmarkBar span,.subfolder span,#currentFolder,.bookmarkPopup button span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bookmarkPopup{position:fixed;z-index:6;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;min-width:225px;max-width:min(400px,calc(100vw - 16px));max-height:calc(100vh - var(--header) - 8px);padding:5px;background:var(--surface);border:1px solid var(--line);border-radius:10px;color:var(--text);font-size:13px}
@@ -24,7 +31,6 @@
 
 #toolbar [data-op="privacy"][aria-expanded=true]{background:var(--hover);color:var(--accent)}
 #quickSettings{width:284px;padding:6px;border-radius:12px;max-height:calc(100vh - var(--header) - 14px)}
-#quickSettings .quickSection{padding:7px 10px 3px;color:var(--sub);font-weight:600;font-size:11px;letter-spacing:.05em;text-transform:uppercase}
 #quickSettings .quickLinks{display:grid;grid-template-columns:1fr 1fr}
 #quickSettings .quickLinks button{font-size:12px;gap:6px}
 #quickSettings [data-toggle]{min-height:30px;padding:5px 10px}

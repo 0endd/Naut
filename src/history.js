@@ -5,7 +5,6 @@ const visitDate=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'short',
 function historyPage(page){
  page.id='historyPage'
  page.insertAdjacentHTML('beforeend',
-  '<h2 class="sectionHeading">Browsing history</h2>'+
   '<div class="historyBar"><div role="group" aria-label="History source"><button id="windowVisits" aria-pressed="true">Recent</button><button id="savedVisits" aria-pressed="false">Imported</button></div>'+
   '<button id="clearVisits" class="outline" disabled>Clear recent</button></div>'+
   '<p id="historyNote"></p><label class="settingsSearch">'+icon('search')+'<input id="visitQuery" type="search" placeholder="Search history" aria-label="Search history" autocomplete="off" spellcheck="false"></label>'+

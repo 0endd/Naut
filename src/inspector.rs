@@ -5,7 +5,7 @@ mod network;
 
 pub(super) struct Session {
     source: u64,
-    token: u64,
+    pub(super) token: u64,
     network: Option<network::Monitor>,
     events: events::Events,
 }

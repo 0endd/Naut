@@ -75,6 +75,8 @@ function sessionControls(page){
  const list=document.createElement('div')
  list.id='savedSessions'
  page.querySelector('[data-pref=recover_tabs]').closest('.group').append(list)
+}
+function initRestorePrompt(){
  const prompt=document.createElement('button')
  prompt.id='restorePrompt'
  prompt.hidden=true
@@ -87,11 +89,18 @@ function syncSessions(s){
  const tab=s.tabs[s.active],key=JSON.stringify([enabled,entries,tab.private,!!tab.url,s.ubo,s.prefs.strict,s.prefs.signals,s.incognito])
  if(key===sessionKey)return
  sessionKey=key
+ const prompt=$('#restorePrompt')
+ prompt.hidden=!entries.length||!!tab.private||!!tab.url
+ if(!prompt.hidden){
+  const {count,clean,time}=entries[0]
+  prompt.textContent=(clean?'Restore ':'Recover ')+count+(count===1?' tab':' tabs')
+  prompt.title=(clean?'Previous session':'Unexpected shutdown')+' · '+new Date(time).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
+ }
+ if(!settingsBuilt)return
  $('.dashboard').hidden=!!s.incognito
  $('#protectionState').textContent=[s.ubo?'uBlock Origin on':'uBlock Origin off',s.prefs.strict?'Strict tracking prevention':'Balanced tracking prevention',s.prefs.signals?'Privacy signals on':'Privacy signals off'].join('  ·  ')
- const list=$('#savedSessions'),prompt=$('#restorePrompt')
+ const list=$('#savedSessions')
  list.hidden=!enabled||!entries.length
- prompt.hidden=list.hidden||!!tab.private||!!tab.url
  list.replaceChildren()
  entries.forEach(({count,clean,time},index)=>{
   const title=count+(count===1?' tab':' tabs'),label=clean?'Previous session':'Unexpected shutdown'
@@ -104,9 +113,5 @@ function syncSessions(s){
   row.querySelector('button').onclick=()=>send('restoreSession',index)
   row.querySelector('button:last-child').onclick=()=>send('forgetSession',index)
   list.append(row)
-  if(!index){
-   prompt.textContent=(clean?'Restore ':'Recover ')+title
-   prompt.title=label+' · '+date
-  }
  })
 }

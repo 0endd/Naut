@@ -39,6 +39,8 @@ body:has(#settings.editing) #bookmarkBar{cursor:grab}
 #toolMore[aria-expanded=true],.customizeTools #toolMore{color:var(--accent);background:var(--hover)}
 #toolbarPalette{display:grid;grid-template-columns:repeat(auto-fill,minmax(100px,1fr));align-content:start;gap:8px;padding:14px 0}
 #toolbarInline #toolbarPalette{grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:4px}
+#directTools>summary{color:var(--sub);font-size:13px;padding:11px 0;cursor:pointer}
+#directTools>summary:hover,#directTools[open]>summary{color:var(--accent)}
 #toolbarContents{display:flex;flex-direction:column;flex:1}
 #toolbarContents .customTile,#toolOverflow .customTile{font-size:13px;background:none;border:0;border-radius:5px;padding:8px;gap:9px;overflow-wrap:anywhere}
 #toolbarPalette .customTile{flex-direction:column;min-height:76px;justify-content:flex-start}
@@ -79,21 +81,59 @@ body:has(#settings.editing) #bookmarkBar{cursor:grab}
 #toolFooter input{accent-color:var(--accent);width:15px;height:15px}
 .toolFinish{margin-left:auto}
 #toolDone{min-width:78px}
-#settings nav{width:clamp(202px,21vw,260px);padding:18px 12px;scrollbar-width:thin}
-#settings nav h2{padding:0 9px 16px;font-size:19px}
-#settings nav button{padding:7px 11px;gap:12px;font-size:13.5px}
+/* Settings uses the current Naut palette, including custom colours. */
+#settings nav{width:clamp(198px,21vw,240px);padding:0 12px 14px;scrollbar-width:thin;scroll-padding-top:104px;flex:none}
+#settings .navHead{position:sticky;top:0;padding:20px 0 10px;background:var(--surface);z-index:1}
+#settings nav h2{padding:0 9px 15px;font-size:19px;letter-spacing:-.3px}
+#settings nav .settingsSearch{background:var(--field);border-radius:8px;margin:0;padding:8px 10px}
+#settingQuery{min-width:0}
+#settings nav button{padding:8px 12px;min-height:34px;gap:11px;font-size:13.5px;margin:1px 0;position:relative}
+#settings nav button.current{font-weight:600;color:var(--text)}
+#settings nav button.current:before{content:"";position:absolute;left:0;top:25%;height:50%;width:3px;background:var(--accent);border-radius:3px}
+#settings nav button.current svg{color:var(--accent)}
 #settings nav button svg{height:17px;width:17px}
-#settings .navGroup{margin:8px 0 3px;padding:8px 10px 3px;opacity:1;letter-spacing:.05em;font-size:10.5px}
-#pages{padding:25px clamp(18px,4vw,70px) 60px}
-#pages h1{font-size:25px;letter-spacing:-.5px;margin-bottom:20px}
-#pages .sectionHeading{margin:20px 0 8px 2px;font-size:13px;color:var(--sub);letter-spacing:0;text-transform:none}
-#pages .group{border-radius:12px;margin-bottom:14px}
-#pages .group>.row{padding-block:14px}
-#pages .group>.row>div:first-child{min-width:0}
-#pages .group p{line-height:1.5}
-#pages :is(select,.outline){font-size:13px}
+#settings .navGroup{margin:11px 0 4px;padding:11px 12px 3px;opacity:1;letter-spacing:0;font-size:12px;text-transform:none}
+#pages{padding:24px clamp(18px,4vw,60px) 52px}
+#pages h1{font-size:25px;letter-spacing:-.6px;margin-bottom:20px}
+#pages .sectionHeading{margin:21px 0 8px 2px;font-size:13px;color:var(--sub);letter-spacing:0;text-transform:none}
+#pages .group,#pages .prefMore{border-radius:11px;margin-bottom:12px}
+#pages .group{padding-inline:17px}
+#pages .group>.row{padding:12px 0;min-height:50px;gap:16px}
+#pages .group>.row>div:first-child{min-width:0;overflow-wrap:anywhere}
+#pages .group p{line-height:1.45;margin-top:4px;max-width:56ch}
+#pages p:empty{display:none}
+#pages :is(select,.outline){font-size:13px;padding:7px 11px;border-radius:7px}
 #pages .group [data-shortcut]{padding-block:10px}
 #pages .group [data-shortcut] kbd{color:var(--sub);font:12px 'Segoe UI',sans-serif}
+#pages .prefMore{background:var(--surface);border:1px solid var(--line)}
+#pages .prefMore>summary{display:flex;align-items:center;justify-content:space-between;cursor:pointer;list-style:none;padding:15px 17px;font-weight:600;border-radius:10px}
+#pages .prefMore>summary:hover{background:var(--hover)}
+#pages .prefMore>summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+#pages .prefMore>summary:after{content:"";width:6px;height:6px;transform:rotate(45deg);border:solid var(--sub);border-width:0 1.5px 1.5px 0;margin:-3px 4px 0 0}
+#pages .prefMore[open]>summary:after{transform:rotate(225deg);margin-top:4px}
+#pages .prefMore>.group{border:0;background:transparent;margin:0}
+#pages .prefMore>.group>.row:first-child{border-top:1px solid var(--line)}
+#pages .linkTools{justify-content:flex-end}
+#pages #storeSearch{gap:10px;padding-block:10px;border:0;margin:0}
+#pages #storeSearch input{min-width:0;flex:1;background:var(--field)}
+#pages #storeSearch input:focus{border-color:var(--accent)}
+#pages [data-category=puzzle]>.prefMore{margin-top:20px}
+@media(max-width:880px){
+ #settings nav{width:176px;padding-inline:8px}
+ #settings nav button{gap:9px;font-size:13px;padding-inline:10px}
+ #pages{padding:20px 16px 36px}
+ #pages .group{padding-inline:14px}
+ #pages .group>.row{gap:12px}
+ #pages .group>.row:has(>.linkTools,>.wallActions){flex-wrap:wrap}
+ #pages .linkTools{justify-content:flex-start}
+}
+@media(max-width:680px){
+ #settings nav{width:156px}
+ #pages{padding-inline:10px}
+ #pages .group>.row:has(>select,>.outline){flex-wrap:wrap}
+ #pages .choices{grid-template-columns:repeat(2,1fr)}
+ #pages .group>.row>div:first-child{max-width:100%}
+}
 .quickIntro{gap:16px;justify-content:space-between;margin-bottom:20px}
 .quickIntro p{line-height:1.5;margin:0}
 .quickColumns{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:stretch}
@@ -106,13 +146,22 @@ body:has(#settings.editing) #bookmarkBar{cursor:grab}
 .quickColumns svg{height:16px;width:16px;color:var(--sub)}
 .quickColumns svg.grip{stroke-width:3;width:13px;opacity:.65}
 .quickColumns i{margin-left:auto;display:flex;color:var(--accent)}
-#quickSettings{width:294px;padding:7px}
-#quickSettings .quickHeading{display:flex;justify-content:space-between;align-items:center;padding:2px 4px 7px 10px;border-bottom:1px solid var(--line);margin-bottom:5px}
+#quickSettings{width:282px;padding:7px;scrollbar-width:thin}
+#quickSettings .quickHeading{display:flex;justify-content:space-between;align-items:center;padding:1px 4px 6px 10px;font-size:14px;font-weight:600}
 #quickSettings .quickHeading button{width:28px;min-height:26px;padding:5px;justify-content:center}
-#quickSettings .quickSection{font-size:10.5px;padding:7px 10px 4px;opacity:.93}
-#quickSettings button{min-height:31px;padding:6px 10px;border-radius:6px}
-#quickSettings .quickLinks{padding:3px 0}
-#quickSettings .customizeAction{border-top:1px solid var(--line);margin-top:5px;border-radius:0;padding-top:9px}
-#quickSettings .allSettings{font-weight:600}
+#quickSettings .quickSection{height:1px;margin:5px 9px;background:var(--line)}
+#quickSettings .quickHeading+.quickSection,#quickSettings .quickZoom+.quickSection{display:none}
+#quickSettings button{min-height:31px;padding:6px 10px;border-radius:7px}
+#quickSettings .quickLinks{padding:2px 0}
+#quickSettings .customizeAction{border-top:1px solid var(--line);margin-top:3px;border-radius:0;padding-top:9px}
+#quickSettings .allSettings{font-weight:600;background:var(--field);margin-top:4px}
+#quickSettings .allSettings:hover{color:var(--accent);background:var(--hover)}
 @media(max-width:810px){.quickColumns{grid-template-columns:1fr}.quickColumns .customZone>div{max-height:35vh;overflow:auto}#toolbarEditor{gap:10px;padding-inline:12px}#toolFooter{margin-inline:-12px;gap:6px}#toolFooter label{gap:5px}#toolFooter select{max-width:120px}}
-@media(max-height:720px){#settings nav button{padding-block:6px}#settings .navGroup{padding-top:6px;margin-top:5px}#quickSettings button,#quickSettings [data-toggle]{min-height:27px;padding-block:4px}}
+@media(max-height:760px){
+ #settings .navHead{padding:12px 0 6px}
+ #settings nav h2{padding-bottom:10px}
+ #settings nav button{min-height:30px;padding-block:6px}
+ #settings .navGroup{padding-top:5px;margin-top:6px}
+ #quickSettings button,#quickSettings [data-toggle]{min-height:27px;padding-block:4px}
+}
+@media(max-height:650px){#settings .navGroup{font-size:0;padding:0;margin:6px 10px}}

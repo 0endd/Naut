@@ -200,7 +200,7 @@ struct Layout {
     dock: Option<DockTrack>,
     margins: [i32; 4],
 }
-thread_local! {static LIVE:RefCell<Option<Layout>>=const {RefCell::new(None)};}
+thread_local! {static LIVE:RefCell<Vec<Layout>>=const {RefCell::new(Vec::new())};}
 pub fn track(
     frame: HWND,
     ui: &WebView,
@@ -217,11 +217,21 @@ pub fn track(
         dock,
         margins,
     };
-    LIVE.with(|cell| cell.replace(Some(layout)));
+    LIVE.with(|cell| {
+        let mut frames=cell.borrow_mut();
+        if let Some(old)=frames.iter_mut().find(|f|f.frame==frame) {
+            *old=layout;
+        } else {
+            frames.push(layout);
+        }
+    });
 }
 thread_local! {static LAST:std::cell::Cell<(u32,u32)>=const {std::cell::Cell::new((0,0))};}
 pub fn current(dim: PhysicalSize<u32>) -> bool {
     LAST.with(|v| v.get() == (dim.width, dim.height))
+}
+pub fn invalidate() {
+    LAST.with(|v| v.set((0, 0)));
 }
 pub fn install(frame: HWND, proxy: Option<Proxy>) {
     HOTKEY_PROXY.with(|cell| cell.replace(proxy));
@@ -243,8 +253,12 @@ pub fn detach(frame: HWND) {
     unsafe {
         let _ = RemoveWindowSubclass(frame, Some(on_size), 1);
     }
-    LIVE.with(|cell| cell.take());
-    HOTKEY_PROXY.with(|cell| cell.take());
+    LIVE.with(|cell| {
+        let mut frames=cell.borrow_mut();
+        frames.retain(|f|f.frame!=frame);
+        if frames.is_empty() { HOTKEY_PROXY.with(|p|p.take()); }
+    });
+    invalidate();
 }
 unsafe extern "system" fn on_size(
     frame: HWND,
@@ -276,8 +290,7 @@ unsafe extern "system" fn on_size(
     if msg == WM_SIZE && w.0 != SIZE_MINIMIZED as usize {
         let width = (l.0 & 65535) as i32;
         let height = ((l.0 >> 16) & 65535) as i32;
-        if let Some(layout) = LIVE.with(|cell| cell.borrow().clone())
-            && layout.frame == frame
+        if let Some(layout) = LIVE.with(|cell| cell.borrow().iter().find(|f|f.frame==frame).cloned())
             && width > 0
             && height > 0
         {

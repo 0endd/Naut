@@ -1,13 +1,51 @@
 // The first level of a Firefox toolbar sits directly in the navigation row.
 // Keep the actual paths intact so Library edits and reimports refer to the same folders.
-let menuAnchor=null,menuTimer,barEntries=[],extraEntries=[],defaultFolder=[],bmDrag=null,springTimer=null,springTarget=null,reopenPaths=[],suppressBmClick=false
+let menuAnchor=null,menuTimer,barEntries=[],extraEntries=[],defaultFolder=[],bmDrag=null,springTimer=null,reopenPaths=[],suppressBmClick=false
 let deviceDialog=null,protocolDialog=null
 const panels=()=>Array.from(document.querySelectorAll('.bookmarkPopup:not(#devicePanel[data-request]):not(#protocolPanel)'))
 const folderEntry=id=>({path:folders[id],title:folders[id].at(-1)})
 const isDescendant=(parent,child)=>parent.length<=child.length&&parent.every((v,i)=>child[i]===v)
-function clearBmDrop(){
- clearTimeout(springTimer);springTimer=null;springTarget=null
- for(const el of all('.drop,.dropLeft,.dropRight,.dropTop,.dropBottom,.dropInto'))el.classList.remove('drop','dropLeft','dropRight','dropTop','dropBottom','dropInto')
+function clearBmDrop(d){
+ clearTimeout(springTimer);springTimer=null
+ for(const [el,cls] of d.paint||[])el.classList.remove(cls)
+ d.paint=[]
+}
+// The same edge line indicates an insertion in a popup, the Library or
+// the bar. Never insert a placeholder that could move the drop target.
+function paintBmDrop(d,el,cls,force=false){
+ if(!force&&d.lastEl===el&&d.lastClass===cls)return
+ d.lastEl=el;d.lastClass=cls
+ const next=[]
+ if(el&&cls)next.push([el,cls])
+ const drop=d.drop
+ if(drop&&cls==='dropInto'&&!drop.group){
+  const dest=drop.dest
+  const toolbar=(drop.bar||equal(dest,defaultFolder))&&!el.closest('#list,#folderActions')
+  const container=toolbar?$('#bookmarkBar'):panels().find(p=>equal(p.folderPath,dest))||
+    (state?.panel==='bookmarks'&&equal(folder,dest)?$('#list'):null)
+  if(container){
+   const before=toolbar?'dropLeft':'dropTop',after=toolbar?'dropRight':'dropBottom'
+   let last=null,firstLink=null,anchor=null
+   for(const row of container.children){
+    const item=row._bm?.entry
+    if(!item||row===d.el)continue
+    if(drop.anchor&&item.path&&equal(item.path,drop.anchor)){anchor=row;break}
+    if(d.kind==='folder'&&!item.path){firstLink=row;break}
+    last=row
+   }
+   let line=anchor||last||firstLink
+   let edge=anchor?(drop.after?after:before):last?after:before
+   if(toolbar&&(!line||line.hidden||d.kind==='mark'&&extraEntries.length)){
+    const more=$('#bookmarkOverflow')
+    if(more&&!more.hidden){line=more;edge=before}
+   }
+   if(line&&!line.hidden&&line!==el)next.push([line,edge])
+   if(line===el&&drop.out)next.splice(0,1,[line,edge])
+  }
+ }
+ for(const [node,name] of d.paint||[])if(!next.some(([n,k])=>n===node&&k===name))node.classList.remove(name)
+ for(const [node,name] of next)node.classList.add(name)
+ d.paint=next
 }
 function rememberOpenPopups(){
  reopenPaths=panels().filter(p=>Array.isArray(p.folderPath)).map(p=>p.folderPath)
@@ -32,6 +70,30 @@ function makeBmGhost(entry){
  document.body.append(g)
  return g
 }
+// The address field stays exposed even if the bookmarks bar is completely
+// full. Offer explicit destinations there only while dragging from a list.
+function folderDropPlaces(d){
+ const parent=d.parent,up=parent.slice(0,-1)
+ const tray=document.createElement('div')
+ tray.className='bmPlaces'
+ function add(label,path,key){
+  if(equal(path,parent)||(d.path&&isDescendant(d.path,path)))return
+  const el=document.createElement('div')
+  el.dataset.bmPlace=key;el.bmPath=path
+  el.textContent=label;el.title=pathName(path)
+  tray.append(el)
+ }
+ if(parent.length&&!equal(up,defaultFolder))add('↑ '+(up.at(-1)||'All bookmarks'),up,'up')
+ add('Bookmarks bar',defaultFolder,'bar')
+ if(!tray.childElementCount)return
+ const field=$('#bar').getBoundingClientRect(),strip=$('#strip').getBoundingClientRect()
+ const wide=field.width>=tray.childElementCount*115
+ const width=Math.min(innerWidth-16,wide?field.width:tray.childElementCount*150)
+ Object.assign(tray.style,{left:(wide?field.left:(innerWidth-width)/2)+'px',
+  top:(wide?field.top:strip.top+3)+'px',height:(wide?field.height:strip.height-4)+'px',width:width+'px'})
+ document.body.append(tray)
+ d.places=tray
+}
 function finishBmDrag(commit){
  const d=bmDrag
  if(!d)return
@@ -41,49 +103,42 @@ function finishBmDrag(commit){
  window.removeEventListener('pointercancel',onBmPointerCancel,true)
  window.removeEventListener('blur',onBmPointerCancel)
  window.removeEventListener('keydown',onBmKeyDown,true)
- clearBmDrop()
- try{d.el?.releasePointerCapture(d.pointerId)}catch{}
+ clearBmDrop(d)
+ try{document.documentElement.releasePointerCapture(d.pointerId)}catch{}
+ d.places?.remove()
  d.ghost?.remove()
  d.el?.classList.remove('bmDragging')
  document.body.classList.remove('bmMoving')
  if(!d.active)return
  suppressBmClick=true
  setTimeout(()=>suppressBmClick=false,120)
- if(!commit||!d.drop)return
- const drop=d.drop
- if(drop.keepOpen)rememberOpenPopups()
- if(drop.orderPaths){
-  send('order',JSON.stringify(drop.orderPaths))
-  return
- }
- if(d.kind==='mark'){
-  send('moveBookmark',JSON.stringify({
-   url:d.url,from:d.folder||[],dest:drop.dest||[],
-   targetUrl:drop.target?.url||null,targetFolder:drop.target?(drop.target.folder||[]):null,after:!!drop.after
-  }))
- }else if(d.kind==='folder'){
-  if(isDescendant(d.path,drop.dest||[]))return
-  send('moveFolder',JSON.stringify({
-   source:d.path,destParent:drop.dest||[],targetFolder:drop.target?.path||null,after:!!drop.after
-  }))
+ if(commit&&d.request){
+  if(d.keepOpen)rememberOpenPopups()
+  send('bookmarkDrop',JSON.stringify(d.request))
  }
 }
 function onBmPointerCancel(){finishBmDrag(false)}
 function onBmKeyDown(e){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();finishBmDrag(false)}}
 function onBmPointerUp(e){
  if(!bmDrag||e.pointerId!==bmDrag.pointerId)return
- if(bmDrag.active){e.preventDefault();e.stopImmediatePropagation()}
+ if(bmDrag.active){
+  // Use the actual release point, even if the last move was coalesced.
+  onBmPointerMove(e)
+  e.preventDefault();e.stopImmediatePropagation()
+ }
  finishBmDrag(true)
 }
 function findBmTarget(x,y){
  const hits=document.elementsFromPoint(x,y)
  for(const h of hits){
   if(h.classList?.contains('bmGhost'))continue
+  if(h.dataset?.bmPlace)return {type:'place',el:h,path:h.bmPath}
+  if(h.closest?.('#bookmarkOverflow'))return {type:'more',el:$('#bookmarkOverflow')}
   const item=h.closest?.('[data-bm-drag]')
   if(item&&item._bm)return {type:'item',el:item,meta:item._bm}
   const popup=h.closest?.('.bookmarkPopup')
   if(popup&&Array.isArray(popup.folderPath))return {type:'popup',el:popup,path:popup.folderPath}
-  if(h.id==='up'&&folder.length)return {type:'up',el:h}
+  if(folder.length&&h.closest?.('#up,#currentFolder'))return {type:'up',el:h.closest('#up,#currentFolder')}
   if(h.id==='bookmarkBar')return {type:'bar',el:h}
  }
  return null
@@ -94,96 +149,77 @@ function onBmPointerMove(e){
  if(!d.active){
   if(Math.hypot(e.clientX-d.startX,e.clientY-d.startY)<5)return
   d.active=true
-  try{d.el.setPointerCapture(d.pointerId)}catch{}
+  // A spring-open submenu can remove the source row mid-drag. Capture on
+  // the document so the eventual release still reaches this window.
+  try{document.documentElement.setPointerCapture(d.pointerId)}catch{}
+  clearTimeout(menuTimer)
   document.body.classList.add('bmMoving')
   d.el.classList.add('bmDragging')
   d.ghost=makeBmGhost(d.entry)
+  d.toolbarBottom=$('#toolbar').getBoundingClientRect().bottom
+  if(!d.horizontal)folderDropPlaces(d)
   if(d.horizontal&&d.entry.path)closeMenu()
  }
  e.preventDefault()
- d.ghost.style.transform='translate('+(e.clientX+12)+'px,'+(e.clientY+12)+'px)'
+ // Keep the insertion edge and first row of a newly opened menu visible.
+ const above=e.clientY>=40&&e.clientY<=d.toolbarBottom
+ const x=e.clientX>innerWidth-255?e.clientX-12:e.clientX+12
+ d.ghost.style.transform='translate('+x+'px,'+(above?e.clientY-39:e.clientY+12)+'px)'+(x<e.clientX?' translateX(-100%)':'')
  const hit=findBmTarget(e.clientX,e.clientY)
- d.drop=null
- let highlightEl=null,highlightCls='',springEl=null,springEntry=null,springDepth=0
- if(hit?.type==='item'){
-  const {el,meta}=hit
-  const {entry,horizontal,parentFolder,depth}=meta
-  const sameMark=d.kind==='mark'&&!entry.path&&d.url===entry.url&&equal(d.folder,entry.folder||[])
-  const badFolder=d.kind==='folder'&&entry.path&&isDescendant(d.path,entry.path)
-  if(!sameMark&&!badFolder){
-   const r=el.getBoundingClientRect()
-   const frac=horizontal?(e.clientX-r.left)/Math.max(1,r.width):(e.clientY-r.top)/Math.max(1,r.height)
-   const into=!!entry.path&&(d.kind==='mark'||(frac>=0.25&&frac<=0.75))
-   const after=!into&&frac>=0.5
-   const keepOpen=!horizontal&&depth>=0
-   if(into&&entry.path){
-    highlightEl=el;highlightCls='dropInto'
-    d.drop={dest:entry.path,target:null,after:false,keepOpen}
-    if(horizontal||depth>=0){springEl=el;springEntry=entry;springDepth=horizontal?0:depth+1}
-   }else if(entry.path&&d.kind==='folder'){
-    highlightEl=el;highlightCls=horizontal?(after?'dropRight':'dropLeft'):(after?'dropBottom':'dropTop')
-    let orderPaths=null
-    if(horizontal){
-     const paths=barEntries.filter(m=>m.path).map(m=>m.path)
-     const from=paths.findIndex(p=>equal(p,d.path)),to=paths.findIndex(p=>equal(p,entry.path))
-     if(from>=0&&to>=0&&equal(d.path.slice(0,-1),entry.path.slice(0,-1))){
-      const [moved]=paths.splice(from,1)
-      let ins=paths.findIndex(p=>equal(p,entry.path))
-      if(after)ins++
-      paths.splice(ins,0,moved)
-      orderPaths=paths
-     }
-    }
-    d.drop={dest:entry.path.slice(0,-1),target:entry,after,keepOpen,orderPaths}
-   }else if(!entry.path&&d.kind==='mark'){
-    highlightEl=el;highlightCls=horizontal?(after?'dropRight':'dropLeft'):(after?'dropBottom':'dropTop')
-    const dest=entry.folder||[]
-    d.drop={dest,target:entry,after,keepOpen}
-   }else if(!entry.path&&d.kind==='folder'&&!horizontal){
-    const dest=entry.folder||parentFolder||defaultFolder||[]
-    if(!isDescendant(d.path,dest)){
-     highlightEl=el.closest('.bookmarkPopup')||el;highlightCls='dropInto'
-     d.drop={dest,target:null,after:false,keepOpen}
-    }
-   }
-  }
- }else if(hit?.type==='popup'){
-  if(!(d.kind==='folder'&&isDescendant(d.path,hit.path))){
-   highlightEl=hit.el;highlightCls='dropInto'
-   d.drop={dest:hit.path,target:null,after:false,keepOpen:true}
-  }
- }else if(hit?.type==='bar'){
-  const dest=defaultFolder||[]
-  if(!(d.kind==='folder'&&isDescendant(d.path,dest))){
-   highlightEl=hit.el;highlightCls='dropInto'
-   d.drop={dest,target:null,after:false,keepOpen:false}
-  }
- }else if(hit?.type==='up'){
-  const dest=folder.slice(0,-1)
-  if(!(d.kind==='folder'&&isDescendant(d.path,dest))){
-   highlightEl=hit.el;highlightCls='dropInto'
-   d.drop={dest,target:null,after:false,keepOpen:false}
-  }
+ const el=hit?.el,meta=hit?.meta,entry=meta?.entry
+ let edge=0
+ if(entry){
+  const r=el.getBoundingClientRect()
+  const f=meta.horizontal?(e.clientX-r.left)/Math.max(r.width,1):(e.clientY-r.top)/Math.max(r.height,1)
+  const margin=entry.path ? .2 : .25
+  edge=f<margin?-1:f>1-margin?1:0
  }
- for(const prev of all('.drop,.dropLeft,.dropRight,.dropTop,.dropBottom,.dropInto')){
-  if(prev!==highlightEl)prev.classList.remove('drop','dropLeft','dropRight','dropTop','dropBottom','dropInto')
+ if(d.hit?.el===el&&d.edge===edge)return
+ d.hit=hit;d.edge=edge;d.ticket=++bmTicket
+ d.request=d.drop=null;d.keepOpen=false
+ clearBmDrop(d)
+ d.lastEl=null;d.lastClass=''
+ d.ghost.classList.remove('bmGroup')
+ delete d.ghost.dataset.hint
+ if(!hit)return
+ if(hit.type==='more'){
+  paintBmDrop(d,el,'dropInto')
+  springMenu(d,el,{more:true},0)
+  return
  }
- if(highlightEl&&highlightCls&&!highlightEl.classList.contains(highlightCls)){
-  highlightEl.classList.remove('drop','dropLeft','dropRight','dropTop','dropBottom','dropInto')
-  highlightEl.classList.add(highlightCls)
+ const bar=!!(meta?.horizontal||hit.type==='bar'||el.dataset.bmPlace==='bar'||el.closest('.bookmarkPopup')?.anchor?.id==='bookmarkOverflow')
+ const path=hit.type==='up'?folder.slice(0,-1):hit.path??defaultFolder
+ const target=entry?bmItem(entry):{kind:'container',path}
+ d.request={source:bmItem(d.entry),target,edge,bar}
+ d.keepOpen=hit.type==='popup'||(meta&&!bar&&meta.depth>=0)
+ if(e.type!=='pointerup')send('bookmarkPreview',JSON.stringify([d.ticket,d.request]))
+}
+let bmTicket=0
+function bmItem(entry){
+ return entry.path?{kind:'folder',path:entry.path}:{kind:'link',url:entry.url,folder:entry.folder||[]}
+}
+function springMenu(d,el,entry,depth){
+ springTimer=setTimeout(()=>{
+  springTimer=null
+  if(bmDrag===d&&el.isConnected&&panels()[depth]?.anchor!==el)showPopup(el,entry,depth)
+ },380)
+}
+function bmPreview(ticket,drop){
+ const d=bmDrag
+ if(!d||ticket!==d.ticket||!drop)return
+ const {el,meta}=d.hit,entry=meta?.entry
+ d.drop=drop
+ if(drop.out)d.keepOpen=false
+ let node=el,cls='dropInto'
+ if(drop.edge){
+  cls=meta.horizontal?(drop.after?'dropRight':'dropLeft'):(drop.after?'dropBottom':'dropTop')
+ }else if(drop.group)d.ghost.classList.add('bmGroup')
+ else{
+  if(!el.dataset.bmPlace&&!entry?.path)d.ghost.dataset.hint=drop.bar||equal(drop.dest,defaultFolder)?'To bookmarks bar':'To '+(drop.dest.at(-1)||'All bookmarks')
+  if(entry?.path&&!drop.out&&(meta.horizontal||meta.depth>=0))springMenu(d,el,entry,meta.horizontal?0:meta.depth+1)
+  if(entry?.url&&d.kind==='folder')node=el.closest('.bookmarkPopup')||el.closest('#bookmarkBar')||el
  }
- if(springEl&&springEntry){
-  if(springTarget!==springEl){
-   clearTimeout(springTimer)
-   springTarget=springEl
-   springTimer=setTimeout(()=>{
-    springTimer=null
-    if(!bmDrag?.active||!springEl.isConnected)return
-    const existing=panels()[springDepth]
-    if(!existing||!equal(existing.folderPath,springEntry.path))showPopup(springEl,springEntry,springDepth)
-   },380)
-  }
- }else if(springTimer){clearTimeout(springTimer);springTimer=null;springTarget=null}
+ paintBmDrop(d,node,cls)
 }
 function attachBmDrag(el,entry,horizontal,parentFolder,depth=-1){
  if(entry.more)return
@@ -196,6 +232,7 @@ function attachBmDrag(el,entry,horizontal,parentFolder,depth=-1){
   bmDrag={
    el,entry,kind:entry.path?'folder':'mark',
    url:entry.url||'',folder:entry.folder||[],path:entry.path||null,
+   parent:entry.path?entry.path.slice(0,-1):entry.folder||[],
    horizontal,parentFolder,depth,
    startX:e.clientX,startY:e.clientY,active:false,ghost:null,drop:null,pointerId:e.pointerId
   }
@@ -221,14 +258,20 @@ function catalog([paths,links,visible,primary]){
  folders=paths;defaultFolder=paths[primary]||[]
  if(folder.length&&!paths.some(f=>equal(f,folder)))folder=[]
  barEntries=[...visible.map(folderEntry),...links]
+ // The initial toolbar plan can run before the asynchronous catalog arrives.
+ // Restore visibility before measuring the freshly populated buttons.
+ if(state)$('#bookmarkBar').hidden=!state.prefs.bar||(!toolbarEditing&&!barEntries.length)
  renderBookmarks()
+ scheduleToolFit()
  if(reopen.length)restoreOpenPopups(reopen)
  if(state?.panel==='bookmarks')fetchRows()
 }
 const siteIcons=new Map()
 function setIcons(batch){
- for(const [key,data] of Object.entries(batch))siteIcons.set(key,data)
- for(const el of all('.siteIcon'))if(Object.hasOwn(batch,el.dataset.site))el.replaceWith(siteIcon(el.dataset.site))
+ if(!batch.length)return
+ const changed=new Set(batch)
+ for(const site of changed)siteIcons.set(site,(siteIcons.get(site)||0)+1)
+ for(const el of all('.siteIcon'))if(changed.has(el.dataset.site))el.replaceWith(siteIcon(el.dataset.site))
 }
 function siteIcon(url){
  const el=document.createElement('i')
@@ -237,10 +280,10 @@ function siteIcon(url){
  try{const u=new URL(url);el.dataset.site=u.origin;host=u.hostname.replace(/^www\./,'')}catch{return el}
  const letter=()=>{el.textContent=host[0]?.toUpperCase()||'•';el.classList.add('letter')
   el.style.background='hsl('+([...host].reduce((h,c)=>(h*31+c.charCodeAt(0))%360,0))+' 43% 37%)'}
- const png=siteIcons.get(el.dataset.site)
- if(png){
+ const version=siteIcons.get(el.dataset.site)
+ if(version){
   const img=new Image();img.alt='';img.draggable=false;img.onerror=letter
-  img.src='data:image/png;base64,'+png
+  img.src='http://naut.localhost/site-icon?site='+encodeURIComponent(el.dataset.site)+'&v='+version
   el.append(img)
  }else letter()
  return el
@@ -309,7 +352,7 @@ function fitBookmarks(){
 }
 function connectMenu(button,entry){
  button.onclick=()=>{if(menuAnchor===button)closeMenu();else showPopup(button,entry,0)}
- button.onmouseenter=()=>{if(!$('.markMenu')&&menuAnchor?.closest('#bookmarkBar')&&menuAnchor!==button)showPopup(button,entry,0)}
+ button.onmouseenter=()=>{if(!bmDrag&&!$('.markMenu')&&menuAnchor?.closest('#bookmarkBar')&&menuAnchor!==button)showPopup(button,entry,0)}
  button.onkeydown=e=>{if(e.key==='ArrowDown'){e.preventDefault();showPopup(button,entry,0,true)}}
 }
 function updateHoles(){
@@ -432,7 +475,10 @@ function showPopup(anchor,entry,depth,focus=false){
 }
 function folderLinks([depth,path,links,children]){
  const el=panels()[depth]
- if(el&&equal(path,el.folderPath)&&el.finish){el.finish(links,children);el.finish=null}
+ if(el&&equal(path,el.folderPath)&&el.finish){
+  el.finish(links,children);el.finish=null
+  if(bmDrag?.active)paintBmDrop(bmDrag,bmDrag.lastEl,bmDrag.lastClass,true)
+ }
 }
 document.addEventListener('pointerdown',e=>{
  if(e.target.closest('#downloadsBtn,#extensionsBtn,#scheme,#toolMore,.enginePicker,#customTools'))return

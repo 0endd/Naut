@@ -57,6 +57,14 @@ impl Library {
             return Err("That folder name is already in use here.".into());
         }
         if let Some(old) = old {
+            if dest.len() > old.len()
+                && self
+                    .folders
+                    .iter()
+                    .any(|p| p.starts_with(&old) && p.len() - old.len() + dest.len() > 40)
+            {
+                return Err("This move would put subfolders more than 40 levels deep.".into());
+            }
             for path in self
                 .folders
                 .iter_mut()
@@ -107,6 +115,50 @@ impl Library {
         }
         Ok(())
     }
+    pub fn drop_bookmark(&mut self, req: crate::bookmark_drop::Plan) -> Result<()> {
+        let target = req.target_url.as_deref().zip(req.target_folder.as_ref());
+        if !req.group {
+            return self.move_mark(&req.url, &req.from, req.dest, target, req.after);
+        }
+        let (url, parent) = target
+            .filter(|(_, path)| **path == req.dest)
+            .ok_or("Select a bookmark to group with.")?;
+        if req.url == url {
+            return Err("Choose two different bookmark addresses.".into());
+        }
+        let find = |link: &str, path: &Folder| {
+            self.marks
+                .iter()
+                .position(|m| m.url == link && &m.folder == path)
+        };
+        let source = find(&req.url, &req.from).ok_or("Dragged bookmark no longer exists.")?;
+        let dest = find(url, parent).ok_or("Target bookmark no longer exists.")?;
+
+        // Keep both links under the target's parent. Never merge with a folder
+        // that happens to have the default name, including imported folders.
+        let siblings: BTreeSet<&str> = self
+            .folders
+            .iter()
+            .filter(|p| p.len() == parent.len() + 1 && p.starts_with(parent))
+            .map(|p| p[parent.len()].as_str())
+            .collect();
+        let mut name = "New folder".to_string();
+        let mut n = 2;
+        while siblings.contains(name.as_str()) {
+            name = format!("New folder ({n})");
+            n += 1;
+        }
+        self.folder_change(None, parent.clone(), &name)?;
+        let mut path = req.dest;
+        path.push(name);
+        // Target first, dragged bookmark second, without reordering other links.
+        let mut moved = self.marks.remove(source);
+        let dest = dest - usize::from(source < dest);
+        self.marks[dest].folder = path.clone();
+        moved.folder = path;
+        self.marks.insert(dest + 1, moved);
+        Ok(())
+    }
     pub fn move_mark(
         &mut self,
         url: &str,
@@ -148,11 +200,7 @@ impl Library {
                 .position(|m| m.url == t_url && &m.folder == t_folder)
         {
             t_idx + usize::from(after)
-        } else if let Some(last) = self
-            .marks
-            .iter()
-            .rposition(|m| m.folder == dest_folder)
-        {
+        } else if let Some(last) = self.marks.iter().rposition(|m| m.folder == dest_folder) {
             last + 1
         } else {
             self.marks.len()
@@ -161,6 +209,9 @@ impl Library {
         Ok(())
     }
     pub fn move_folder(&mut self, source: Folder, dest_parent: Folder) -> Result<Folder> {
+        if !self.folders.contains(&source) || !self.valid_parent(&dest_parent) {
+            return Err("The folder or destination no longer exists.".into());
+        }
         let name = source
             .last()
             .cloned()
@@ -174,19 +225,102 @@ impl Library {
         next.push(name);
         Ok(next)
     }
+
+    pub fn drop_folder(
+        &mut self,
+        source: Folder,
+        parent: Folder,
+        target: Option<&Folder>,
+        after: bool,
+        order: &mut Vec<Folder>,
+    ) -> Result<()> {
+        if let Some(t) = target
+            && (t == &source
+                || t.len() != parent.len() + 1
+                || !t.starts_with(&parent)
+                || !self.folders.contains(t))
+        {
+            return Err("Choose an existing neighbouring folder.".into());
+        }
+        let moved = self.move_folder(source.clone(), parent.clone())?;
+        rename_in_order(order, &source, &moved);
+        self.rebuild_paths();
+        let adjacent = |p: &Folder| p.len() == parent.len() + 1 && p.starts_with(&parent);
+        let mut seen = BTreeSet::new();
+        let mut siblings = Vec::new();
+        for path in order.iter().chain(&self.folders) {
+            if adjacent(path)
+                && *path != moved
+                && self.folders.binary_search(path).is_ok()
+                && seen.insert(path)
+            {
+                siblings.push(path.clone());
+            }
+        }
+        let at = target
+            .and_then(|t| siblings.iter().position(|p| p == t))
+            .map(|i| i + usize::from(after))
+            .unwrap_or(siblings.len());
+        siblings.insert(at, moved);
+        order.retain(|p| !adjacent(p) && self.folders.binary_search(p).is_ok());
+        order.extend(siblings);
+        Ok(())
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn folder_drag_preserves_children_and_rejects_invalid_moves() -> Result<()> {
+        let p = |s: &str| s.split('/').map(String::from).collect::<Folder>();
+        let mut lib = Library::default();
+        lib.folders = vec![p("A/Kid/Leaf"), p("B"), p("C/Kid"), vec!["x".into(); 39]];
+        lib.marks.push(Bookmark {
+            folder: p("A/Kid/Leaf"),
+            title: "A bookmark".into(),
+            url: "https://site.test/".into(),
+        });
+        lib.rebuild_paths();
+        let mut order = vec![p("A/Kid/Leaf")];
+        let before = serde_json::to_vec(&lib)?;
+        for parent in [p("A/Kid/Leaf"), p("C"), p("Missing"), vec!["x".into(); 39]] {
+            assert!(
+                lib.drop_folder(p("A/Kid"), parent, None, false, &mut order)
+                    .is_err()
+            );
+            assert_eq!(before, serde_json::to_vec(&lib)?);
+        }
+        lib.drop_folder(p("A/Kid"), p("B"), None, false, &mut order)?;
+        assert!(order.contains(&p("B/Kid/Leaf")));
+        assert_eq!(lib.marks[0].folder, p("B/Kid/Leaf"));
+        lib.drop_folder(p("B/Kid"), vec![], Some(&p("A")), true, &mut order)?;
+        let mut idx = crate::bookmarks::Index::new(&lib);
+        idx.apply_order(&lib, &order);
+        let (_, _, ids) = idx.page(&lib, &vec![], 0);
+        assert_eq!(lib.folders[ids[1]], p("Kid"));
+        assert_eq!(lib.marks[0].folder, p("Kid/Leaf"));
+        assert!(lib.folders.contains(&p("B")));
+        Ok(())
+    }
+    #[test]
     fn renamed_folder_keeps_its_place() {
         let path = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Folder>();
-        let mut order = vec![path(&["B"]), path(&["A"]), path(&["A", "Sub"]), path(&["Ab"])];
+        let mut order = vec![
+            path(&["B"]),
+            path(&["A"]),
+            path(&["A", "Sub"]),
+            path(&["Ab"]),
+        ];
         assert!(!rename_in_order(&mut order, &path(&["A"]), &path(&["A"])));
         assert!(rename_in_order(&mut order, &path(&["A"]), &path(&["C"])));
         assert_eq!(
             order,
-            [path(&["B"]), path(&["C"]), path(&["C", "Sub"]), path(&["Ab"])]
+            [
+                path(&["B"]),
+                path(&["C"]),
+                path(&["C", "Sub"]),
+                path(&["Ab"])
+            ]
         );
     }
     #[test]
@@ -211,6 +345,65 @@ mod tests {
         assert!(l.remove_empty(path.clone()).is_err());
         l.folder_change(Some(path), vec![], "Songs").unwrap();
         assert_eq!(l.marks[0].folder, ["Songs", "Live"]);
+    }
+    #[test]
+    fn grouped_drop_round_trips_and_preserves_siblings() -> Result<()> {
+        let mut lib = Library::default();
+        for (name, parent) in [("one", "Other"), ("two", "Work"), ("three", "Work")] {
+            lib.marks.push(Bookmark {
+                title: name.to_string(),
+                url: format!("https://{name}.example/"),
+                folder: vec![parent.into()],
+            });
+        }
+        lib.folders.push(vec!["Work".into(), "New folder".into()]);
+        lib.rebuild_paths();
+        let msg = serde_json::json!({"url":"https://one.example/", "from":["Other"],
+            "dest":["Work"],"targetFolder":["Work"],"targetUrl":"https://two.example/","group":true});
+        lib.drop_bookmark(serde_json::from_value(msg)?)?;
+        lib.rebuild_paths();
+        let temp = tempfile::tempdir()?;
+        std::fs::write(temp.path().join("library.json"), serde_json::to_vec(&lib)?)?;
+        let (loaded, warning) = crate::load_library(temp.path())?;
+        assert!(warning.is_empty());
+        let index = crate::bookmarks::Index::new(&loaded);
+        let (rows, _) = index.menu(&loaded, &vec!["Work".into(), "New folder (2)".into()]);
+        assert_eq!(
+            rows.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(),
+            ["two", "one"]
+        );
+        let (siblings, children) = index.menu(&loaded, &vec!["Work".into()]);
+        assert_eq!(children.len(), 2);
+        assert_eq!(siblings[0].title, "three");
+        assert_eq!(loaded.marks.len(), 3);
+        Ok(())
+    }
+    #[test]
+    fn invalid_group_does_not_move_either_link() {
+        let mut lib = Library::default();
+        let deep = vec![String::from("nested"); 40];
+        for (url, folder) in [
+            ("https://a.test/", vec![]),
+            ("https://b.test/", deep.clone()),
+        ] {
+            lib.marks.push(Bookmark {
+                title: url.into(),
+                url: url.into(),
+                folder,
+            });
+        }
+        lib.rebuild_paths();
+        let before = serde_json::to_vec(&lib).unwrap();
+        for (link, parent) in [
+            ("https://a.test/", vec![]),
+            ("https://gone.test/", vec![]),
+            ("https://b.test/", deep),
+        ] {
+            let msg = serde_json::json!({"url":"https://a.test/", "from":[], "dest":parent,
+                "targetFolder":parent, "targetUrl":link, "group":true});
+            assert!(lib.drop_bookmark(serde_json::from_value(msg).unwrap()).is_err());
+            assert_eq!(serde_json::to_vec(&lib).unwrap(), before);
+        }
     }
     #[test]
     fn drag_reorder_and_move_marks_into_folders() {
@@ -246,8 +439,14 @@ mod tests {
             ["Three", "One", "Two"]
         );
         // Move One into Work folder, then move Two into Work before One
-        l.move_mark("https://one.example/", &vec![], vec!["Work".into()], None, false)
-            .unwrap();
+        l.move_mark(
+            "https://one.example/",
+            &vec![],
+            vec!["Work".into()],
+            None,
+            false,
+        )
+        .unwrap();
         l.move_mark(
             "https://two.example/",
             &vec![],
@@ -264,7 +463,9 @@ mod tests {
             .collect();
         assert_eq!(in_work, ["Two", "One"]);
         // Move folder Sub to root
-        let moved = l.move_folder(vec!["Work".into(), "Sub".into()], vec![]).unwrap();
+        let moved = l
+            .move_folder(vec!["Work".into(), "Sub".into()], vec![])
+            .unwrap();
         assert_eq!(moved, ["Sub"]);
     }
 }

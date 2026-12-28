@@ -1,9 +1,5 @@
 // Track and restore playback position for long-form videos across top frames and iframes.
-;(()=>{
- const MARK=Symbol.for('naut.vpInstalled')
- if(window[MARK])return
- window[MARK]=true
- const isTop=window===window.top
+function installProgress(isTop,onFeed){
  const youtube=/(^|\.)youtube\.com$/i.test(location.hostname)
  const MIN_DURATION=60
  let childKey=''
@@ -11,9 +7,7 @@
  let childProg=null
  let pendingSeek=null
  let seekToken=0
- let lastActivity=-Infinity
  let lastReport=-Infinity
- let readyNotified=false
 
  function ytUrlId(){
   try{
@@ -90,8 +84,7 @@
  }
  function readLocal(force=false){
   // Never store a scrolling YouTube preview as playback progress for the feed.
-  if((location.hostname==='www.youtube.com'||location.hostname==='m.youtube.com')&&
-    (location.pathname==='/'||['feed','results','shorts'].includes(location.pathname.split('/')[1])))return null
+  if(onFeed())return null
   if(isYouTubeAd())return null
   const wantYt=ytUrlId()
   let ytPlayer=null
@@ -141,16 +134,6 @@
     try{f.contentWindow?.postMessage(msg,'*')}catch{}
    }
   }catch{}
- }
- function signalActivity(){
-  const now=performance.now()
-  if(now-lastActivity<8000)return
-  lastActivity=now
-  if(isTop){
-   // Web messaging can be disabled by the site-view privacy settings.
-   try{window.ipc?.postMessage('naut-video-active')}catch{}
-  }
-  else window.top.postMessage({__nautVp:'active'},'*')
  }
  function reportToTop(force){
   const now=performance.now()
@@ -220,41 +203,33 @@
   },900)
  }
 
- document.addEventListener('loadedmetadata',e=>{
-  if(!(e.target instanceof HTMLVideoElement))return
-  if(!isTop&&!readyNotified){
-   readyNotified=true
-   try{window.top.postMessage({__nautVp:'ready'},'*')}catch{}
-  }
-  tryApplySeek()
- },{capture:true,passive:true})
- document.addEventListener('durationchange',e=>{
-  if(e.target instanceof HTMLVideoElement)tryApplySeek()
- },{capture:true,passive:true})
- document.addEventListener('canplay',e=>{
-  if(e.target instanceof HTMLVideoElement)tryApplySeek()
- },{capture:true,passive:true})
- function trackPlayback(e){
-  const video=e.target
-  if(!(video instanceof HTMLVideoElement)||video.paused||video.ended||video.muted&&video.loop)return
-  signalActivity()
-  if(!isTop)reportToTop(false)
+ // Most pages never receive a resume request. Install seek listeners once
+ // and only after Rust (or the parent frame) supplies a saved position.
+ let listening=false
+ function watchSeek(){
+  if(listening)return
+  listening=true
+  const retry=e=>{if(e.target instanceof HTMLVideoElement)tryApplySeek()}
+  for(const name of ['loadedmetadata','durationchange','canplay','playing'])
+   document.addEventListener(name,retry,{capture:true,passive:true})
+  document.addEventListener('seeking',onSeek,{capture:true,passive:true})
  }
- document.addEventListener('playing',e=>{
-  if(e.target instanceof HTMLVideoElement)tryApplySeek()
-  trackPlayback(e)
- },{capture:true,passive:true})
- document.addEventListener('timeupdate',trackPlayback,{capture:true,passive:true})
- document.addEventListener('seeking',e=>{
+ function onSeek(e){
   if(!(e.target instanceof HTMLVideoElement))return
   if(pendingSeek&&pendingSeek.appliedAt>0&&Date.now()-pendingSeek.appliedAt>1200){
    if(Math.abs(e.target.currentTime-pendingSeek.t)>5&&e.target.currentTime>3){
     markResumed(pendingSeek.token)
    }
   }
- },{capture:true,passive:true})
+ }
 
  if(!isTop){
+  function notifyReady(e){
+   if(!(e.target instanceof HTMLVideoElement))return
+   document.removeEventListener('loadedmetadata',notifyReady,true)
+   try{window.top.postMessage({__nautVp:'ready'},'*')}catch{}
+  }
+  document.addEventListener('loadedmetadata',notifyReady,{capture:true,passive:true})
   for(const ev of ['pause','seeked','ended']){
    document.addEventListener(ev,e=>{
     if(e.target instanceof HTMLVideoElement)reportToTop(true)
@@ -269,21 +244,19 @@
     broadcastToIframes({__nautVp:'ping'})
    }else if(d.__nautVp==='seek'&&typeof d.t==='number'&&Number.isFinite(d.t)&&d.t>=3&&typeof d.token==='number'){
     pendingSeek={t:d.t,token:d.token,done:false,rechecked:false,appliedAt:0}
+    watchSeek()
     tryApplySeek()
     broadcastToIframes({__nautVp:'seek',t:d.t,token:d.token})
    }
   })
   try{window.top.postMessage({__nautVp:'ready'},'*')}catch{}
-  return
+  return reportToTop
  }
-
- childKey=pageKey()
- childUrl=location.href
 
  window.addEventListener('message',e=>{
   const d=e.data
   if(e.source===window||!d||typeof d!=='object')return
-  if(d.__nautVp==='active'){signalActivity();return}
+  if(d.__nautVp==='ready'&&(!pendingSeek||pendingSeek.done))return
   if(!['prog','ready','resumed'].includes(d.__nautVp))return
   const key=pageKey()
   if(key!==childKey){childKey=key;childUrl=location.href;childProg=null}
@@ -300,10 +273,9 @@
  })
 
  Object.defineProperty(window,Symbol.for('naut.vpRead'),{value:(force=false)=>{
-  const key=pageKey()
-  if(key!==childKey){childKey=key;childUrl=location.href;childProg=null}
   const local=readLocal(force)
   if(local)return {t:local.t,d:local.d,ended:local.ended,url:location.href}
+  if(childProg&&pageKey()!==childKey)childProg=null
   if(childProg)return {t:childProg.t,d:childProg.d,ended:childProg.ended,url:childUrl||location.href}
   return null
  }})
@@ -313,6 +285,7 @@
   seekToken++
   const tok=seekToken
   pendingSeek={t:target,key,token:tok,done:false,rechecked:false,appliedAt:0}
+  watchSeek()
   tryApplySeek()
   broadcastToIframes({__nautVp:'seek',t:target,token:tok})
   setTimeout(()=>{
@@ -322,4 +295,4 @@
    }
   },1200)
  }})
-})()
+}

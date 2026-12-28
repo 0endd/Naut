@@ -10,6 +10,8 @@ pub struct Index {
     by_folder: Vec<Vec<usize>>,
     children: Vec<Vec<usize>>,
     roots: Vec<usize>,
+    library_roots: Vec<usize>,
+    root_marks: Vec<usize>,
     toolbar_links: Vec<usize>,
     default_folder: Option<usize>,
 }
@@ -44,11 +46,15 @@ impl Index {
             .collect();
         let default_folder = paths.iter().position(|p| p.len() == 1 && toolbar(&p[0]));
         let mut roots = vec![];
+        let mut library_roots = vec![];
         let mut children = vec![vec![]; paths.len()];
         for (id, path) in paths.iter().enumerate() {
             let Some((name, parent)) = path.split_last() else {
                 continue;
             };
+            if parent.is_empty() {
+                library_roots.push(id);
+            }
             if let Some(&i) = lookup.get(parent) {
                 children[i].push(id);
                 if parent.len() == 1 && toolbar(&parent[0]) {
@@ -60,7 +66,11 @@ impl Index {
         }
         let mut by_folder = vec![vec![]; paths.len()];
         let mut toolbar_links = vec![];
+        let mut root_marks = vec![];
         for (id, mark) in lib.marks.iter().enumerate() {
+            if mark.folder.is_empty() {
+                root_marks.push(id);
+            }
             if let Some(&i) = lookup.get(mark.folder.as_slice()) {
                 by_folder[i].push(id);
             }
@@ -76,6 +86,8 @@ impl Index {
             by_folder,
             children,
             roots,
+            library_roots,
+            root_marks,
             toolbar_links,
             default_folder,
         }
@@ -114,59 +126,190 @@ impl Index {
         )
     }
 
-    pub fn menu_ordered<'a>(
+    // Build the order once when the profile loads or the user edits the library.
+    // Opening a submenu never reads the order file or sorts the folder tree.
+    pub fn load(lib: &Library, path: &std::path::Path) -> Self {
+        let mut idx = Self::new(lib);
+        let order = read_order(path);
+        if !order.is_empty() {
+            idx.apply_order(lib, &order)
+        }
+        idx
+    }
+    pub fn apply_order(&mut self, lib: &Library, order: &[Folder]) {
+        let mut rank = vec![usize::MAX; lib.folders.len()];
+        for (i, p) in order.iter().enumerate().rev() {
+            if let Ok(id) = lib.folders.binary_search(p) {
+                rank[id] = i;
+            }
+        }
+        for children in self
+            .children
+            .iter_mut()
+            .chain([&mut self.roots, &mut self.library_roots])
+        {
+            children.sort_unstable_by_key(|&id| (rank[id], id));
+        }
+    }
+    pub fn directory<'a>(&'a self, lib: &Library, folder: &Folder) -> (&'a [usize], &'a [usize]) {
+        if folder.is_empty() {
+            return (&self.root_marks, &self.library_roots);
+        }
+        match lib.folders.binary_search(folder) {
+            Ok(i) => (&self.by_folder[i], &self.children[i]),
+            Err(_) => (&[], &[]),
+        }
+    }
+    pub fn page<'a>(
         &'a self,
         lib: &'a Library,
         folder: &Folder,
-        order: &[Folder],
-    ) -> (Vec<&'a Bookmark>, Vec<usize>) {
-        let (links, raw_children) = self.menu(lib, folder);
-        let mut children = raw_children.to_vec();
-        if !order.is_empty() && children.len() > 1 {
-            let priority: HashMap<_, _> = order
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(i, path)| (path, i))
-                .collect();
-            children.sort_by_key(|&id| {
-                priority
-                    .get(&lib.folders[id])
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        (links, children)
+        page: usize,
+    ) -> (Vec<(usize, &'a Bookmark)>, bool, &'a [usize]) {
+        let (ids, children) = self.directory(lib, folder);
+        let remaining = ids.get(page.saturating_mul(50)..).unwrap_or_default();
+        let rows = remaining
+            .iter()
+            .take(50)
+            .map(|&i| (i, &lib.marks[i]))
+            .collect();
+        (rows, remaining.len() > 50, children)
+    }
+    pub fn catalog<'a>(
+        &'a self,
+        lib: &'a Library,
+    ) -> (&'a [Folder], Vec<&'a Bookmark>, &'a [usize], Option<usize>) {
+        let links = self.toolbar_links.iter().map(|&i| &lib.marks[i]).collect();
+        (&lib.folders, links, &self.roots, self.default_folder)
     }
 
-    pub fn catalog<'a>(
-        &self,
-        lib: &'a Library,
-        order: &[Folder],
-    ) -> (&'a [Folder], Vec<&'a Bookmark>, Vec<usize>, Option<usize>) {
-        let mut visible = self.roots.clone();
-        if !order.is_empty() {
-            let priority: HashMap<_, _> = order
-                .iter()
-                .enumerate()
-                .rev()
-                .map(|(i, path)| (path, i))
-                .collect();
-            visible.sort_by_key(|&id| {
-                priority
-                    .get(&lib.folders[id])
-                    .copied()
-                    .unwrap_or(usize::MAX)
-            });
+    // Imported browser bars can show folders with different physical parents.
+    // Dragging along the bar changes their display order without reparenting.
+    pub fn bar_order(&self, lib: &Library) -> Vec<Folder> {
+        self.roots.iter().map(|&i| lib.folders[i].clone()).collect()
+    }
+
+    pub fn anchor_bar_link(&self, lib: &Library, plan: &mut crate::bookmark_drop::Plan) {
+        if let Some(last) = self
+            .toolbar_links
+            .iter()
+            .rev()
+            .map(|&i| &lib.marks[i])
+            .find(|m| m.url != plan.url || m.folder != plan.from)
+        {
+            plan.target_url = Some(last.url.clone());
+            plan.target_folder = Some(last.folder.clone());
+            plan.after = true;
         }
-        let links = self.toolbar_links.iter().map(|&i| &lib.marks[i]).collect();
-        (&lib.folders, links, visible, self.default_folder)
+    }
+
+    pub fn reorder_bar(
+        &self,
+        lib: &Library,
+        from: &Folder,
+        target: &Folder,
+        after: bool,
+        order: &mut Vec<Folder>,
+    ) -> bool {
+        let visible = self.bar_order(lib);
+        if from == target || !visible.contains(from) || !visible.contains(target) {
+            return false;
+        }
+        insert_on_bar(visible, from, from.clone(), Some(target), after, order);
+        true
     }
 }
-
+pub fn insert_on_bar(
+    mut visible: Vec<Folder>,
+    from: &Folder,
+    moved: Folder,
+    target: Option<&Folder>,
+    after: bool,
+    order: &mut Vec<Folder>,
+) {
+    visible.retain(|p| p != from && p != &moved);
+    let at = target
+        .and_then(|t| visible.iter().position(|p| p == t))
+        .map_or(visible.len(), |i| i + usize::from(after));
+    visible.insert(at, moved);
+    let on_bar: HashSet<_> = visible.iter().collect();
+    order.retain(|p| !on_bar.contains(p));
+    order.extend(visible);
+}
+pub fn read_order(path: &std::path::Path) -> Vec<Folder> {
+    std::fs::read(path.with_file_name("toolbar-order.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_drop_preserves_imported_bar_order_on_disk() -> crate::Result<()> {
+        let p = |s: &str| s.split('/').map(String::from).collect::<Folder>();
+        let mut lib = Library::default();
+        lib.folders = vec![p("toolbar/A/Kid/Leaf"), p("toolbar/B"), p("Loose")];
+        lib.rebuild_paths();
+        let mut order = vec![p("toolbar/B"), p("Loose"), p("toolbar/A")];
+        let mut index = Index::new(&lib);
+        index.apply_order(&lib, &order);
+        let before = index.bar_order(&lib);
+        let source = p("toolbar/A/Kid");
+        lib.drop_folder(source.clone(), p("toolbar"), None, false, &mut order)?;
+        insert_on_bar(before, &source, p("toolbar/Kid"), None, false, &mut order);
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("library.json");
+        std::fs::write(&file, serde_json::to_vec(&lib)?)?;
+        std::fs::write(
+            tmp.path().join("toolbar-order.json"),
+            serde_json::to_vec(&order)?,
+        )?;
+        let (loaded, warning) = crate::load_library(tmp.path())?;
+        assert!(warning.is_empty());
+        let idx = Index::load(&loaded, &file);
+        assert_eq!(
+            idx.bar_order(&loaded),
+            [p("toolbar/B"), p("Loose"), p("toolbar/A"), p("toolbar/Kid")]
+        );
+        assert!(loaded.folders.contains(&p("toolbar/Kid/Leaf")));
+        Ok(())
+    }
+    #[test]
+    fn directory_pages_keep_ids_and_the_saved_folder_order() {
+        let mut lib = Library::default();
+        let path = |s: &str| s.split('/').map(String::from).collect::<Folder>();
+        lib.folders = vec![path("toolbar/A"), path("toolbar/B"), path("Other")];
+        for i in 0..103 {
+            lib.marks.push(Bookmark {
+                title: i.to_string(),
+                url: format!("https://site.test/{i}"),
+                folder: if i % 2 == 0 {
+                    vec![]
+                } else {
+                    path("toolbar/B")
+                },
+            });
+        }
+        lib.rebuild_paths();
+        let mut index = Index::new(&lib);
+        let mut order = vec![path("toolbar/B"), path("toolbar/A")];
+        index.apply_order(&lib, &order);
+        let (rows, more, roots) = index.page(&lib, &vec![], 0);
+        assert!(more);
+        assert_eq!(rows[49].0, 98);
+        assert_eq!(roots.len(), 2);
+        let (rows, more, _) = index.page(&lib, &path("toolbar/B"), 1);
+        assert!(!more);
+        assert_eq!(rows[0].0, 101);
+        assert!(index.page(&lib, &vec![], usize::MAX).0.is_empty());
+        let (_, _, sub) = index.page(&lib, &path("toolbar"), 0);
+        assert_eq!(lib.folders[sub[0]], path("toolbar/B"));
+        assert!(index.reorder_bar(&lib, &path("Other"), &path("toolbar/A"), false, &mut order));
+        index.apply_order(&lib, &order);
+        let (_, _, bar, _) = index.catalog(&lib);
+        assert_eq!(lib.folders[bar[1]], path("Other"));
+    }
     #[test]
     fn native_catalog_preserves_order_children_and_duplicate_urls() {
         let path = |s: &str| s.split('/').map(String::from).collect::<Folder>();
@@ -179,9 +322,9 @@ mod tests {
             });
         }
         lib.rebuild_paths();
-        let index = Index::new(&lib);
-        let (paths, links, ids, default) =
-            index.catalog(&lib, &[path("Toolbar/B"), path("Toolbar/A")]);
+        let mut index = Index::new(&lib);
+        index.apply_order(&lib, &[path("Toolbar/B"), path("Toolbar/A")]);
+        let (paths, links, ids, default) = index.catalog(&lib);
         assert_eq!(paths[default.unwrap()], ["Toolbar"]);
         assert_eq!(
             ids.iter()

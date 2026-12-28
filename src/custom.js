@@ -26,7 +26,7 @@ function buildCustom(page){
    return prefs
   }
   picker.oninput=preview
-  picker.onchange=()=>send('settings',JSON.stringify(preview()))
+  picker.onchange=()=>{preview();send('settings',JSON.stringify({theme:'Custom',[key]:picker.value}))}
   edits.append(wrap)
  }
  card.querySelector('button').onclick=()=>change('theme','Custom')
@@ -47,24 +47,25 @@ function pictureControls(){
 }
 function dimPicture(value){
  document.body.style.setProperty('--brightness',(100-value)+'%')
- $('#pictureOptions output').textContent=value+'%'
+ if(settingsBuilt)$('#pictureOptions output').textContent=value+'%'
 }
 function applyCustom(s){
  const p=s.prefs,has=!!s.picture,active=has&&p.wallpaper==='Picture'
  paintColours(p)
+ $('#picture').hidden=!active
+ const dimKey=p.wallpaper==='Desktop'?'desktop_dim':'picture_dim'
+ dimPicture(p[dimKey]??0)
+ document.body.style.setProperty('--picture-fit',p.picture_fit==='Fit'?'contain':'cover')
+ if(!settingsBuilt)return
  $('#useColours').setAttribute('aria-pressed',p.theme==='Custom')
  for(const c of all('.colours input'))c.nextElementSibling.textContent=p[c.dataset.pref].toUpperCase()
- $('#picture').hidden=!active
  $('#previewImage').hidden=$('#removePicture').hidden=!has
  $('#pictureOptions').hidden=!active
  $('#choosePicture').disabled=$('#removePicture').disabled=!!s.processing
  $('#choosePicture').textContent=s.processing?'Preparing…':has?'Change image…':'Choose image…'
  $('[data-pref=wallpaper] option[value=Picture]').disabled=!has
  $('#imageNote').textContent=has?'Saved on this PC. Removing it leaves your original file untouched.':'JPG, PNG or WebP up to 32 MB. Saved on this PC.'
- const dimKey=p.wallpaper==='Desktop'?'desktop_dim':'picture_dim'
  $('#pictureOptions input').dataset.pref=dimKey
- dimPicture(p[dimKey]??0)
- document.body.style.setProperty('--picture-fit',p.picture_fit==='Fit'?'contain':'cover')
 }
 function tintHeader(s){
  const t=s.tabs[s.active],header=$('header')

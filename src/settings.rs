@@ -87,6 +87,104 @@ pub struct Settings {
     pub wallpaper_saver: bool,
     pub wallpaper_motion: bool,
 }
+impl Settings {
+    // Only edited values cross the bridge. Apply the entire edit to a copy
+    // of the newest state, including preferences changed in other windows.
+    pub fn patched(&self, input: &str) -> crate::Result<Self> {
+        let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(input)?;
+        let mut next = self.clone();
+        for (key, value) in fields {
+            macro_rules! assign {
+                ($($field:ident),*) => {
+                    match key.as_str() {
+                        $(stringify!($field) => next.$field=serde_json::from_value(value)?,)*
+                        _ => return Err("Unknown setting.".into())
+                    }
+                }
+            }
+            assign!(
+                theme,
+                base_colour,
+                accent_colour,
+                picture_fit,
+                picture_dim,
+                desktop_dim,
+                wallpaper,
+                engine,
+                toolbar_config,
+                remember_sites,
+                match_site,
+                compact,
+                touch_density,
+                toolbar_title,
+                toolbar_overflow,
+                save_previews,
+                saver,
+                music_memory,
+                video_low_memory,
+                steady_playback,
+                popout_quality,
+                unload_idle,
+                warm,
+                prepare_input,
+                bar,
+                motion,
+                shortcuts,
+                quick_hidden,
+                quick_order,
+                key_bindings,
+                toolbar_order,
+                toolbar_hidden,
+                toolbar_links,
+                quick_links,
+                clock,
+                sounds,
+                tone,
+                volume,
+                zoom,
+                protect_downloads,
+                idm,
+                idm_min_mb,
+                winrar_extract,
+                winrar_delete,
+                auto_clear_downloads_days,
+                auto_clear_history_days,
+                strip_tracking,
+                devtools,
+                auto_update,
+                ublock,
+                signals,
+                strict,
+                ask,
+                camera_prompt,
+                microphone_prompt,
+                https,
+                cloudflare_dns,
+                tor,
+                tor_kill_switch,
+                stream_start,
+                stream_border,
+                stream_border_mode,
+                stream_border_colour,
+                stream_border_width,
+                mute_start,
+                close_last,
+                new_foreground,
+                resume_video,
+                auto_pip,
+                minimise_pip,
+                background,
+                dark_sites,
+                recover_tabs,
+                startup_restore,
+                desktop_source,
+                wallpaper_saver,
+                wallpaper_motion
+            );
+        }
+        Ok(next)
+    }
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -121,7 +219,14 @@ impl Default for Settings {
             quick_order: Vec::new(),
             key_bindings: Default::default(),
             toolbar_order: Vec::new(),
-            toolbar_hidden: vec!["history".into(), "library".into(), "volume".into(), "boost".into(), "mute".into(), "zoom".into()],
+            toolbar_hidden: vec![
+                "history".into(),
+                "library".into(),
+                "volume".into(),
+                "boost".into(),
+                "mute".into(),
+                "zoom".into(),
+            ],
             toolbar_links: Vec::new(),
             quick_links: None,
             clock: false,
@@ -198,14 +303,55 @@ impl Settings {
         let valid_keys = |keys: &[String], valid: &[&str]| {
             let mut seen = std::collections::HashSet::new();
             keys.len() <= valid.len()
-                && keys.iter().all(|key| valid.contains(&key.as_str()) && seen.insert(key))
+                && keys
+                    .iter()
+                    .all(|key| valid.contains(&key.as_str()) && seen.insert(key))
         };
-        const TOOLS: &[&str] = &["back", "forward", "reload", "extensions", "downloads", "incognito", "stream", "player", "history", "library", "volume", "boost", "mute", "zoom",
-            "address", "bookmarksBar", "reopen", "duplicate", "fullscreen", "zoomout", "zoomreset", "new",
-            "prev", "next", "togglebar", "hardreload", "lockPlayer", "privacy",
-            "space:0", "space:1", "space:2", "space:3", "space:4", "space:5", "space:6", "space:7",
-            "link:0", "link:1", "link:2", "link:3", "link:4", "link:5"];
-        const QUICK: &[&str] = &["pageZoom", "tor", "tor_kill_switch", "ublock", "saver", "dark_sites", "match_site", "wallpaper_saver", "auto_pip", "minimise_pip", "background", "sounds", "history", "puzzle", "palette", "shield", "globe"];
+        const TOOLS: &[&str] = &[
+            "back",
+            "forward",
+            "reload",
+            "extensions",
+            "downloads",
+            "incognito",
+            "stream",
+            "player",
+            "history",
+            "library",
+            "volume",
+            "boost",
+            "mute",
+            "zoom",
+            "address",
+            "bookmarksBar",
+            "reopen",
+            "duplicate",
+            "fullscreen",
+            "zoomout",
+            "zoomreset",
+            "new",
+            "prev",
+            "next",
+            "togglebar",
+            "hardreload",
+            "lockPlayer",
+            "privacy",
+            "space:0",
+            "space:1",
+            "space:2",
+            "space:3",
+            "space:4",
+            "space:5",
+            "space:6",
+            "space:7",
+            "link:0",
+            "link:1",
+            "link:2",
+            "link:3",
+            "link:4",
+            "link:5",
+        ];
+        use crate::menu_plan::QUICK;
         self.toolbar_config.len() <= 16384
             && self.quick_hidden.len() <= 32
             && self.quick_hidden.iter().all(|s| s.len() <= 40)
@@ -214,7 +360,9 @@ impl Settings {
             && valid_keys(&self.toolbar_order, TOOLS)
             && valid_keys(&self.toolbar_hidden, TOOLS)
             && valid_keys(&self.toolbar_overflow, TOOLS)
-            && self.toolbar_overflow.iter().all(|id| !matches!(id.as_str(), "address" | "bookmarksBar") && !id.starts_with("space:"))
+            && self.toolbar_overflow.iter().all(|id| {
+                !matches!(id.as_str(), "address" | "bookmarksBar") && !id.starts_with("space:")
+            })
             && self.toolbar_links.len() <= 6
             && self.toolbar_links.iter().all(|link| {
                 !link.name.trim().is_empty()
@@ -273,18 +421,44 @@ impl Settings {
             && matches!(self.tone.as_str(), "Chime" | "Bubble" | "Arcade" | "Custom")
             && matches!(self.popout_quality, 0 | 480 | 720 | 1080)
             && matches!(self.zoom, 75 | 80 | 90 | 100 | 110 | 125 | 150 | 175 | 200)
-            && matches!(self.idm_min_mb, 0 | 100 | 250 | 500 | 1024 | 1536 | 2048 | 2560 | 3072)
+            && matches!(
+                self.idm_min_mb,
+                0 | 100 | 250 | 500 | 1024 | 1536 | 2048 | 2560 | 3072
+            )
             && matches!(self.auto_clear_downloads_days, 0 | 1 | 2 | 7 | 30)
             && matches!(self.auto_clear_history_days, 0 | 1 | 2 | 7 | 30)
     }
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn partial_edits_preserve_changes_from_other_windows() {
+        let mut prefs = super::Settings::default();
+        prefs.theme = "Ocean".into();
+        let updated = prefs.patched(r#"{"zoom":110,"bar":false}"#).unwrap();
+        let newer = updated.patched(r#"{"clock":false}"#).unwrap();
+        assert!(newer.validate() && !newer.clock && !newer.bar);
+        assert_eq!((newer.zoom, newer.theme.as_str()), (110, "Ocean"));
+        assert!(updated.patched(r#"{"clock":"yes"}"#).is_err());
+        assert!(updated.patched(r#"{"bar":true,"bogus":0}"#).is_err());
+        assert!(!updated.bar);
+        assert!(!updated.patched(r#"{"zoom":1}"#).unwrap().validate());
+    }
     use super::*;
     #[test]
     fn customizable_toolbar_round_trip() {
         let mut s = Settings::default();
-        s.toolbar_order = ["new", "space:0", "address", "forward", "bookmarksBar", "prev", "next"].map(String::from).to_vec();
+        s.toolbar_order = [
+            "new",
+            "space:0",
+            "address",
+            "forward",
+            "bookmarksBar",
+            "prev",
+            "next",
+        ]
+        .map(String::from)
+        .to_vec();
         s.toolbar_overflow = vec!["downloads".into(), "zoomout".into()];
         let json = serde_json::to_string(&s).unwrap();
         let restored: Settings = serde_json::from_str(&json).unwrap();

@@ -137,7 +137,7 @@ function parseTools(raw){
  return {nodes,css}
 }
 function setupToolbarEditor(page){
- page.insertAdjacentHTML('beforeend','<h2 class="sectionHeading">Custom toolbar</h2><div class="group"><div class="row"><div id="toolEditor"><h3>Toolbar buttons and styles</h3><p>Use JSON to add buttons. Set click and right to a command, HTTPS link or list of menu items. Use an icon name or emoji. Choose Add button on an installed extension to insert its action here.</p><details><summary>Commands and styles</summary><p></p></details><textarea spellcheck="false" aria-label="Toolbar JSON" maxlength="16384" placeholder="{}"></textarea><button class="outline">Example</button> <button class="outline">Reset</button> <button class="primary outline">Apply</button> <output role="status"></output></div></div></div>')
+ page.insertAdjacentHTML('beforeend','<details class="prefMore"><summary>Custom toolbar buttons</summary><div class="group"><div class="row"><div id="toolEditor"><h3>Toolbar JSON</h3><p>Set click and right to commands, links or menus. Use an icon name or emoji.</p><details><summary>Commands and styles</summary><p></p></details><textarea spellcheck="false" aria-label="Toolbar JSON" maxlength="16384" placeholder="{}"></textarea><button class="outline">Example</button> <button class="outline">Reset</button> <button class="primary outline">Apply</button> <output role="status"></output></div></div></div></details>')
  const el=$('#toolEditor'),input=el.querySelector('textarea'),out=el.querySelector('output')
  el.querySelector('details p').textContent=toolCommands.join(', ')+'. Style areas include '+Object.keys(toolAreas).join(', ')+'. Use color, background-color, border-color or border-radius. Icons include '+Object.keys(paths).join(', ')+'.'
  const [example,reset,apply]=el.querySelectorAll('button')
@@ -160,12 +160,12 @@ function renderCustomTools(raw){
  const host=$('#customTools')
  if(host.contains(menuAnchor))closeMenu()
  let tools
- try{tools=parseTools(raw)}catch(e){tools=parseTools('');$('#toolEditor output').textContent=e.message}
+ try{tools=parseTools(raw)}catch(e){tools=parseTools('');if(settingsBuilt)$('#toolEditor output').textContent=e.message}
  const style=document.createElement('style')
  style.textContent=tools.css
  host.replaceChildren(style,...tools.nodes)
  host.hidden=!tools.nodes.length
- $('#toolEditor textarea').value=raw
+ if(settingsBuilt)$('#toolEditor textarea').value=raw
  appliedTools=raw
  fitBookmarks()
 }

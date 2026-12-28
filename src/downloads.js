@@ -12,34 +12,29 @@ function toggleDownloads(){
  showPopup(anchor,{downloads:true},0,true)
 }
 let dlRingPoll
-function updateDownloadRing(rows){
+function updateDownloadRing(pct){
  clearTimeout(dlRingPoll)
- const active=rows.filter(r=>r.status==='Downloading'||r.status==='Extracting')
- if(!active.length){
+ if(pct==null){
   downloadsBtn.classList.remove('downloading','indeterminate')
   downloadsBtn.style.removeProperty('--dl-offset')
   return
  }
  downloadsBtn.classList.add('downloading')
- const extracting=active.some(r=>r.status==='Extracting')
- const total=active.reduce((sum,r)=>sum+(r.total>0?r.total:0),0)
- const bytes=active.reduce((sum,r)=>sum+(r.total>0?Math.min(r.bytes,r.total):0),0)
- if(extracting||total<=0){
+ if(pct<0){
   downloadsBtn.classList.add('indeterminate')
   downloadsBtn.style.removeProperty('--dl-offset')
  }else{
   downloadsBtn.classList.remove('indeterminate')
-  const pct=Math.max(0.03,Math.min(1,bytes/total))
   downloadsBtn.style.setProperty('--dl-offset',(DL_RING_CIRC*(1-pct)).toFixed(2))
  }
- if(!$('#downloadsMenu'))dlRingPoll=setTimeout(()=>send('downloadList'),500)
+ if(!$('#downloadsMenu'))dlRingPoll=setTimeout(()=>send('downloadProgress'),500)
 }
 function downloadStarted(id=0,name='',total=0){
  if(typeof id==='string'){total=typeof name==='number'?name:0;name=id;id=0}
  if($('#downloadsMenu'))send('downloadList')
  else{
   downloadsBtn.classList.add('unread')
-  if(id>0)send('downloadList')
+  if(id>0)send('downloadProgress')
  }
 }
 function downloadSize(n){
@@ -82,7 +77,8 @@ function fillDownloads(menu,place){
  const list=menu.querySelector('.files')
  let timer,layout=''
  list.onscroll=()=>{if(panels().length>1){trimMenus(1);updateHoles()}}
- menu.dispose=()=>clearTimeout(timer)
+ send('downloadMenu','open')
+ menu.dispose=()=>{clearTimeout(timer);send('downloadMenu','close')}
  menu.update=rows=>{
   clearTimeout(timer)
   clearBtn.hidden=!rows.some(r=>!['Downloading','Paused','Extracting'].includes(r.status))
@@ -195,4 +191,4 @@ function fillDownloads(menu,place){
  }
  send('downloadList')
 }
-function updateDownloads(rows){updateDownloadRing(rows);$('#downloadsMenu')?.update(rows)}
+function updateDownloads(rows,pct=null){updateDownloadRing(pct);$('#downloadsMenu')?.update(rows)}

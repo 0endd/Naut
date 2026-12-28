@@ -218,7 +218,7 @@ pub fn reset_device(
     page: &WebView,
     origin: &str,
     device: &str,
-    proxy: crate::Proxy,
+    proxy: crate::tearoff::Replies,
 ) -> crate::Result<()> {
     if crate::icons::origin(origin).as_deref() != Some(origin) {
         return Err("Invalid site address.".into());

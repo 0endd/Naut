@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -19,6 +20,8 @@ struct Handler {
     proxy: Proxy,
     icon: NOTIFYICONDATAW,
     restart: u32,
+    armed_at: Option<Instant>,
+    reopen_sent: bool,
 }
 thread_local! {static HANDLER:RefCell<Option<Handler>>=const{RefCell::new(None)};}
 fn key(dir: &Path) -> HSTRING {
@@ -62,6 +65,8 @@ impl Tray {
                     proxy,
                     icon,
                     restart: RegisterWindowMessageW(w!("TaskbarCreated")),
+                    armed_at: None,
+                    reopen_sent: false,
                 }))
             });
             SetPropW(hwnd, &tray.property, Some(HANDLE(ID as _)))?;
@@ -70,6 +75,22 @@ impl Tray {
             added.ok()?;
             Ok(tray)
         }
+    }
+    pub fn arm(&self) {
+        HANDLER.with(|h| {
+            if let Some(handler) = h.borrow_mut().as_mut() {
+                handler.armed_at = Some(Instant::now());
+                handler.reopen_sent = false;
+            }
+        });
+    }
+    pub fn is_settled(&self) -> bool {
+        HANDLER.with(|h| {
+            h.borrow()
+                .as_ref()
+                .and_then(|handler| handler.armed_at)
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(600))
+        })
     }
 }
 impl Drop for Tray {
@@ -146,20 +167,50 @@ unsafe extern "system" fn callback(
         1
     } else if msg == CALLBACK && wparam.0 == ID {
         match lparam.0 as u32 {
-            WM_LBUTTONUP => 1,
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => 1,
             WM_RBUTTONUP => menu(hwnd),
             _ => 0,
         }
     } else {
+        let mut external_restore = false;
         HANDLER.with(|h| {
-            if let Some(handler) = h.borrow().as_ref()
-                && msg != 0
-                && msg == handler.restart
-                && !unsafe { Shell_NotifyIconW(NIM_ADD, &handler.icon) }.as_bool()
-            {
-                let _ = handler.proxy.send_event(Msg::TrayOpen);
+            if let Some(handler) = h.borrow_mut().as_mut() {
+                if msg != 0
+                    && msg == handler.restart
+                    && !unsafe { Shell_NotifyIconW(NIM_ADD, &handler.icon) }.as_bool()
+                {
+                    let _ = handler.proxy.send_event(Msg::TrayOpen);
+                } else if let Some(armed_at) = handler.armed_at
+                    && !handler.reopen_sent
+                {
+                    let settled = armed_at.elapsed() >= Duration::from_millis(600);
+                    let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+                    let triggered = (msg == WM_SHOWWINDOW && wparam.0 != 0 && settled)
+                        || (msg == WM_WINDOWPOSCHANGED && visible && settled)
+                        || (msg == WM_ACTIVATE
+                            && (wparam.0 & 0xFFFF) != WA_INACTIVE as usize
+                            && visible
+                            && armed_at.elapsed() >= Duration::from_millis(250))
+                        || (msg == WM_SYSCOMMAND
+                            && matches!((wparam.0 & 0xFFF0) as u32, SC_RESTORE | SC_MAXIMIZE))
+                        || (visible
+                            && matches!(
+                                msg,
+                                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN | WM_KEYDOWN
+                            ));
+                    if triggered {
+                        handler.reopen_sent = true;
+                        external_restore = true;
+                        let _ = handler.proxy.send_event(Msg::TrayOpen);
+                    }
+                }
             }
         });
+        if external_restore {
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETREDRAW, Some(WPARAM(1)), None);
+            }
+        }
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     };
     HANDLER.with(|h| {

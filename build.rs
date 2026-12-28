@@ -1,4 +1,6 @@
 use std::{env, fs::File, path::PathBuf};
+#[path = "src/settings_markup.rs"]
+mod settings_markup;
 // Render the same ringed planet as the toolbar, with a dark tile for Windows.
 fn pixel(x: f32, y: f32) -> [u32; 4] {
     let edge = ((x - 12.).abs() - 6.6)
@@ -22,6 +24,58 @@ fn pixel(x: f32, y: f32) -> [u32; 4] {
     } else {
         [29, 25, 53, 255]
     }
+}
+// Prepare the bundled search logos once. The native bar can use them without
+// asking a suspended WebView for an image or decoding ICO files while painting.
+fn native_art(out: &std::path::Path) {
+    use std::fmt::Write;
+    let mut code =
+        String::from("fn engine_pixels(name:&str)->Option<&'static [u8]>{ match name {\n");
+    for name in [
+        "DuckDuckGo",
+        "Google",
+        "Bing",
+        "Brave",
+        "Wikipedia",
+        "Startpage",
+    ] {
+        let ext = if name == "Startpage" { "png" } else { "ico" };
+        let file = format!("vendor/engines/{name}.{ext}");
+        println!("cargo:rerun-if-changed={file}");
+        let rgba = if ext == "png" {
+            image::open(&file).unwrap().into_rgba8()
+        } else {
+            let dir = ico::IconDir::read(File::open(&file).unwrap()).unwrap();
+            let img = dir
+                .entries()
+                .iter()
+                .min_by_key(|e| e.width().abs_diff(32))
+                .unwrap()
+                .decode()
+                .unwrap();
+            image::RgbaImage::from_raw(img.width(), img.height(), img.into_rgba_data()).unwrap()
+        };
+        let scaled = image::imageops::resize(&rgba, 28, 28, image::imageops::FilterType::Lanczos3);
+        std::fs::write(out.join(format!("{name}.rgba")), scaled.as_raw()).unwrap();
+        writeln!(code, r#""{name}" => Some(include_bytes!("{name}.rgba")),"#).unwrap();
+    }
+    code.push_str("_=>None }}\n");
+    // Extract whole keys, so the close button "x" can never match "max".
+    println!("cargo:rerun-if-changed=src/ui.html");
+    let paths = include_str!("src/ui.html")
+        .split_once("const paths={")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    code.push_str("fn path(name:&str)->&'static str{ match name {\n");
+    for item in paths.split("',") {
+        let (key, value) = item.trim().split_once(":'").expect("named toolbar path");
+        writeln!(code, "{key:?} => {:?},", value.trim_end_matches('\'')).unwrap();
+    }
+    code.push_str("_=>\"\" }}\n");
+    std::fs::write(out.join("native-art.rs"), code).unwrap();
 }
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -50,6 +104,8 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=vendor/fmhy.png");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    settings_markup::generate(&out);
+    native_art(&out);
     image::open("vendor/fmhy.png")
         .unwrap()
         .resize(144, 144, image::imageops::FilterType::Lanczos3)

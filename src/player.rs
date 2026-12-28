@@ -6,21 +6,26 @@ use std::{
 use tao::event_loop::EventLoopWindowTarget;
 use windows::Win32::Foundation::{POINT, RECT};
 
-const AUTO_VIDEO_FINDER: &str = r#"
+pub(super) const AUTO_VIDEO_FINDER: &str = r#"
 function findAutoVideo(){
  if(location.hostname==='music.youtube.com'||location.hostname==='open.spotify.com')return null
- const list=[...document.querySelectorAll('video')].filter(m=>{
-  if(m.paused||m.ended||m.readyState<2||m.mediaKeys||!(m.currentSrc||m.srcObject))return false
-  if(m.videoWidth<160||m.videoHeight<90)return false
+ const youtube=/^(?:(?:www|m)\.)?youtube\.com$/.test(location.hostname)
+ let best=null,area=0
+ for(const m of document.getElementsByTagName('video')){
+  if(m.paused||m.ended||m.readyState<2||m.mediaKeys||!(m.currentSrc||m.srcObject))continue
+  if(m.videoWidth<160||m.videoHeight<90)continue
+  if(youtube&&m.muted&&m.closest('ytd-video-preview,ytd-moving-thumbnail-renderer,yt-video-preview-view-model,#inline-preview-player,#video-preview'))continue
   const mutedPlayer=m.muted&&!m.loop&&(m.controls||!!m.closest('.html5-video-player,[data-a-target="video-player"],.video-js,.plyr'))
-  if(m.muted&&!mutedPlayer)return false
-  if(!m.muted&&!m.volume&&!document[Symbol.for('naut.tabVolume')])return false
+  if(m.muted&&!mutedPlayer)continue
+  if(!m.muted&&!m.volume&&!document[Symbol.for('naut.tabVolume')])continue
   const r=m.getBoundingClientRect()
-  if(r.width<200||r.height<112)return false
+  if(r.width<200||r.height<112||r.width*r.height<=area)continue
   const st=getComputedStyle(m)
-  return st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)>0
- })
- return list.sort((a,b)=>(b.clientWidth*b.clientHeight)-(a.clientWidth*a.clientHeight))[0]||null
+  if(st.display==='none'||st.visibility==='hidden'||!(parseFloat(st.opacity)>0))continue
+  best=m
+  area=r.width*r.height
+ }
+ return best
 }
 "#;
 
@@ -200,10 +205,27 @@ pub fn update_theme(view: &WebView, prefs: &Settings) -> Result<()> {
     Ok(())
 }
 fn expression(prefs: &Settings, docked: bool) -> String {
-    include_str!("player.js")
-        .replace("MUSIC_PANEL", include_str!("music.js"))
-        .replace("PLAYER_CSS", &json!(include_str!("player.css")).to_string())
-        .replace("PLAYER_PALETTE", include_str!("palette.js"))
+    player_script(
+        prefs,
+        docked,
+        include_str!("player.js"),
+        include_str!("music.js"),
+        include_str!("player.css"),
+        include_str!("palette.js"),
+    )
+}
+fn player_script(
+    prefs: &Settings,
+    docked: bool,
+    player: &str,
+    panel: &str,
+    css: &str,
+    palette: &str,
+) -> String {
+    player
+        .replace("MUSIC_PANEL", panel)
+        .replace("PLAYER_CSS", &json!(css).to_string())
+        .replace("PLAYER_PALETTE", palette)
         .replace("PLAYER_THEME", &theme(prefs).to_string())
         .replace("PLAYER_SAVER", if prefs.saver { "true" } else { "false" })
         .replace("PLAYER_MAX_HEIGHT", &prefs.popout_quality.to_string())
@@ -211,10 +233,31 @@ fn expression(prefs: &Settings, docked: bool) -> String {
         .replace("PLAYER_DOCKED", if docked { "true" } else { "false" })
         .replace("AUTO_VIDEO_FINDER", AUTO_VIDEO_FINDER)
 }
+#[cfg(test)]
+#[path = "player_benchmark.rs"]
+mod benchmark;
 pub fn probe_video(source: &WebView, done: impl Fn(bool) + Send + 'static) -> Result<()> {
     let script = format!("(()=>{{{AUTO_VIDEO_FINDER}return !!findAutoVideo()}})()");
     source.evaluate_script_with_callback(&script, move |data| {
         done(data.trim() == "true");
+    })?;
+    Ok(())
+}
+
+// Reuse the function installed in the source document. When switching tabs
+// a single WebView call handles both picture-in-picture and progress capture.
+pub(super) fn switch_media(source: &WebView, save: bool, proxy: Proxy, tab: u64, serial: u64) -> Result<()> {
+    let script = if save {
+        "window[Symbol.for('naut.switchMedia')]?.(true)"
+    } else {
+        "window[Symbol.for('naut.switchMedia')]?.(false)"
+    };
+    source.evaluate_script_with_callback(script, move |raw| {
+        let (found, progress) = video_progress::switch_result(&raw, save);
+        let _ = proxy.send_event(Msg::PipProbe(tab, serial, found));
+        if let Some((url,time,duration,ended)) = progress {
+            let _ = proxy.send_event(Msg::VideoProgress(url,time,duration,ended));
+        }
     })?;
     Ok(())
 }
@@ -283,40 +326,62 @@ pub fn surface_in(
         .with_permission_handler(|_| PermissionResponse::Deny)
         .with_navigation_handler(|url| url == "about:blank")
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_background_color((9, 9, 14, 255))
-        .with_ipc_handler(move |req| {
-            let msg = req.body().as_str();
-            if aspect(msg).is_some()
-                || msg
-                    .strip_prefix("size:")
-                    .is_some_and(|s| resize_edge(s).is_some())
-                || msg
-                    .strip_prefix("size-start:")
-                    .is_some_and(|s| resize_edge(s).is_some())
-                || matches!(
-                    msg,
-                    "music-layout"
-                        | "music-compact"
-                        | "music-full"
-                        | "return"
-                        | "detach"
-                        | "lock"
-                        | "drag"
-                        | "drag-start"
-                        | "drag-move"
-                        | "drag-end"
-                        | "size-move"
-                        | "size-end"
-                        | "close"
-                )
-            {
-                action(msg)
-            }
-        });
+        .with_background_color((9, 9, 14, 255));
     if !visible {
         builder = builder.with_bounds(rect(0, 0, 1, 1));
     }
-    Ok(builder.build_as_child(parent)?)
+    let view = builder.build_as_child(parent)?;
+    let music = RefCell::new(music::Music::default());
+    // Keep the data channel local to this surface. Use the sender supplied by
+    // WebView2 so the callback cannot keep a closed player alive.
+    unsafe {
+        let mut token = 0;
+        view.webview().add_WebMessageReceived(
+            &webview2_com::WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
+                let (Some(sender), Some(args)) = (sender, args) else {
+                    return Ok(());
+                };
+                let mut raw = windows::core::PWSTR::null();
+                if args.TryGetWebMessageAsString(&mut raw).is_err() {
+                    return Ok(());
+                }
+                let raw = webview2_com::take_pwstr(raw);
+                let msg = raw.as_str();
+                if let Some(reply) = music.borrow_mut().receive(msg) {
+                    return sender.PostWebMessageAsJson(&HSTRING::from(reply));
+                }
+                if aspect(msg).is_some()
+                    || msg
+                        .strip_prefix("size:")
+                        .is_some_and(|s| resize_edge(s).is_some())
+                    || msg
+                        .strip_prefix("size-start:")
+                        .is_some_and(|s| resize_edge(s).is_some())
+                    || matches!(
+                        msg,
+                        "music-layout"
+                            | "music-compact"
+                            | "music-full"
+                            | "return"
+                            | "detach"
+                            | "lock"
+                            | "drag"
+                            | "drag-start"
+                            | "drag-move"
+                            | "drag-end"
+                            | "size-move"
+                            | "size-end"
+                            | "close"
+                    )
+                {
+                    action(msg)
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(view)
 }
 impl Browser {
     pub fn content_box(&self) -> [i32; 4] {
@@ -366,7 +431,10 @@ impl Browser {
                         let _ = page.set_visible(false);
                     }
                 }
-                if (self.prefs.saver || self.tray.is_some()) && (tab.id != active_id || self.tray.is_some()) && !keep_source_visible {
+                if (self.prefs.saver || self.tray.is_some())
+                    && (tab.id != active_id || self.tray.is_some())
+                    && !keep_source_visible
+                {
                     tab.sleep_at = Some(Instant::now() + MEMORY_DELAY);
                 }
             }
@@ -1098,12 +1166,14 @@ pub fn verify_players(
               thumb.className='image'
               bar.append(thumb)
               document.body.append(bar)
-              for(const [i,title] of ['In Orbit','Night Drive','Light Years','Afterglow','Midnight','Deep Blue','Closing Time'].entries()){
+              const queue=document.createElement('ytmusic-player-queue')
+              document.body.append(queue)
+              for(const [i,title] of ['Sample track','New song','Light Years','Afterglow','Midnight','Deep Blue','Closing Time'].entries()){
                 const row=document.createElement('ytmusic-player-queue-item')
                 const label=document.createElement('span')
                 label.className='song-title';label.textContent=title
                 const image=new Image();image.src=i%2?second:first
-                row.append(label,image);row.onclick=()=>window.played=i;document.body.append(row)
+                row.append(label,image);row.onclick=()=>window.played=i;queue.append(row)
               }
               const expand=document.createElement('button')
               expand.id='expand-player'
@@ -1318,17 +1388,31 @@ pub fn verify_players(
                     &child,
                     r#"(async()=>{
                   const before=document.querySelector('.cover').src
+                  const list=document.querySelector('.queue')
+                  list.scrollTop=49
+                  const offset=list.scrollTop
+                  const buttons=[...list.querySelectorAll('.song')]
+                  if(!buttons[0]?.matches('[aria-current]'))return 'initial highlight'
                   document.querySelector('.next').click()
                   for(let i=0;i<50;i++){
                      await new Promise(resolve=>setTimeout(resolve,30))
-                     if(document.querySelector('.cover').src!==before)break
+                     if(document.querySelector('.cover').src!==before&&buttons[1].matches('[aria-current]'))break
                   }
+                  if(buttons[0].matches('[aria-current]')||!buttons[1].matches('[aria-current]'))return 'wrong next highlight'
+                  if(list.scrollTop!==offset||buttons.some((b,i)=>list.children[i]!==b))return 'unchanged rows replaced'
                   if(document.querySelector('strong').textContent!=='New song'||document.querySelector('.cover').src===before)return false
                   document.querySelector('.previous').click()
                   for(let i=0;i<50;i++){
                     await new Promise(resolve=>setTimeout(resolve,30))
-                    if(document.querySelector('.cover').src===before)break
+                    if(document.querySelector('.cover').src===before&&buttons[0].matches('[aria-current]'))break
                   }
+                  const source=window.opener.document.querySelectorAll('ytmusic-player-queue-item')
+                  source[4].querySelector('.song-title').textContent='Changed song'
+                  for(let i=0;i<50&&buttons[4].isConnected;i++)await new Promise(resolve=>setTimeout(resolve,30))
+                  if(list.children[4]?.title!=='Changed song'||list.scrollTop!==offset)return 'queue edit missing'
+                  if(buttons.some((b,i)=>i!==4&&list.children[i]!==b))return 'unrelated row replaced'
+                  list.children[4].click()
+                  if(window.opener.played!==4)return 'queue click stale'
                   return document.querySelector('strong').textContent==='Sample track' && document.querySelector('.cover').src===before
                 })()"#,
                 )?;

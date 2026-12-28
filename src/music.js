@@ -38,7 +38,23 @@ function musicPanel(){
  const ytNext='ytd-compact-video-renderer,ytd-watch-next-secondary-results-renderer yt-lockup-view-model'
  const spotifyRow='[data-testid="tracklist-row"],[data-testid="queue-item"],[role="listitem"]'
  const spotifyTitle='[data-testid="internal-track-link"],a[href*="/track/"],[data-testid="track-title"]'
- let queueCheck=0,queueTitle=''
+ let queueCheck=0,queueTitle='',covers=new Map(),coverId=0,queuePending=false,dirty=false
+ let queueObserver,watchedQueue,queueTimer,resetQueue=true
+ // Observe the site's list only. A whole-document observer would wake up on
+ // every progress indicator and animated thumbnail.
+ function watchQueue(node){
+  if(watchedQueue===node)return
+  queueObserver?.disconnect()
+  watchedQueue=node
+  if(!node)return
+  queueObserver=new MutationObserver(()=>{
+   queueCheck=0
+   if(queueTimer||!words.hidden||body.classList.contains('compact')||cleaned||w.closed)return
+   queueTimer=w.setTimeout(()=>{queueTimer=0;if(!cleaned&&!w.closed&&words.hidden&&!body.classList.contains('compact'))renderQueue()},200)
+  })
+  queueObserver.observe(node,{childList:true,subtree:true,characterData:true,
+   attributes:true,attributeFilter:['selected','playing','aria-current','src','srcset']})
+ }
  let rows=null,lastTitle='',lastWords='',pending,activeTrack,oldMode
  let openedQueue=false,openedLyrics=false
  function later(){
@@ -73,12 +89,17 @@ function musicPanel(){
   }
   later()
  }
- function renderQueue(){
+ async function renderQueue(){
   // Avoid rebuilding the source queue on every timer tick during a long track.
   const now=performance.now(),title=copy.firstChild.textContent
-  if(rows&&queueTitle===title&&now<queueCheck)return
+  const fresh=rows&&!resetQueue&&now<queueCheck&&(!watchedQueue||watchedQueue.isConnected)
+  if(fresh&&queueTitle===title)return
+  if(queuePending){dirty=true;return}
   queueTitle=title
-  queueCheck=now+3500
+  if(fresh&&watchedQueue&&rows.length){
+   // The list observer invalidates this shortcut whenever the site changes a row.
+   return reconcileQueue(rows,musicData('track',{title}))
+  }
   const container=one(queueRoot)
   let nodes=many(ytRow)
   if(!nodes.length){
@@ -86,31 +107,42 @@ function musicPanel(){
    if(!nodes.length)nodes=many('ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer')
    if(!nodes.length)nodes=many(ytNext)
   }
+  watchQueue(nodes[0]?.closest('ytmusic-player-queue,ytmusic-playlist-panel-renderer,ytd-playlist-panel-renderer,ytmusic-playlist-shelf-renderer,[data-testid="queue"],[data-testid="queue-panel"],[data-testid="playlist-tracklist"],[data-testid="track-list"]')||container)
+  queueCheck=now+(watchedQueue?.isConnected?20000:3500)
   const items=[]
   for(const node of nodes){
    const name=text(node.querySelector('.song-title,#video-title,yt-formatted-string.title,.title-column a,h3 a,.yt-lockup-metadata-view-model__title,'+spotifyTitle))
    if(!name)continue
    const img=node.querySelector('img')
    const src=img?.currentSrc||img?.src||''
-   const active=node.matches('[selected],[playing],[aria-current=true]')||name===copy.firstChild.textContent
+   const active=node.matches('[selected],[playing],[aria-current=true]')
    items.push({node,name,src,active})
   }
-  const unchanged=rows?.length===items.length&&items.every(({name,src},i)=>
-   rows[i].name===name&&rows[i].src===src)
-  if(unchanged&&!items.length&&list.firstChild)return
-  if(unchanged&&items.length){
-   items.forEach(({active},i)=>{
-    if(rows[i].active===active)return
-    if(active)list.children[i].setAttribute('aria-current','true')
-    else list.children[i].removeAttribute('aria-current')
-   })
-   rows=items
-   return
-  }
-  rows=items
+  // Keep the origin's large artwork strings and click targets in the page.
+  // Retain cover identifiers only for the current queue.
+  const nextCovers=new Map()
+  const snapshot=items.map(({name,src,active})=>{
+   const id=nextCovers.get(src)??covers.get(src)??++coverId
+   nextCovers.set(src,id)
+   return [name,id,active]
+  })
+  covers=nextCovers
+  return reconcileQueue(items,musicData('queue',{title,rows:snapshot,reset:resetQueue}))
+ }
+ async function reconcileQueue(items,reply){
+  queuePending=true
+  const changes=await reply
+  queuePending=false
+  if(cleaned||w.closed)return
+  if(dirty){dirty=false;later()}
+  if(!changes){queueCheck=0;resetQueue=true;return}
+  resetQueue=false
   const scroll=list.scrollTop
-  list.replaceChildren()
+  const prev=rows
+  rows=items
   if(!items.length){
+   if(prev&&!prev.length&&list.firstChild)return
+   list.replaceChildren()
    const label=el('div','empty',list)
    if(one(queueButton)||one('ytmusic-player-bar')){
     const open=el('button','fetch',label,'Show queue')
@@ -118,8 +150,17 @@ function musicPanel(){
    }else label.textContent='No playlist on this page'
    return
   }
+  if(!prev?.length)list.replaceChildren()
+  while(list.childElementCount>items.length)list.lastChild.remove()
   const fragment=d.createDocumentFragment()
-  items.forEach(({name,src,active},i)=>{
+  for(const [i,replace,active] of changes){
+   const existing=list.children[i]
+   if(!replace&&existing){
+    if(active)existing.setAttribute('aria-current','true')
+    else existing.removeAttribute('aria-current')
+    continue
+   }
+   const {name,src}=items[i]
    const item=el('button','song',fragment)
    item.title=name;item.onclick=()=>pick(rows[i]?.node)
    if(active)item.setAttribute('aria-current','true')
@@ -131,9 +172,10 @@ function musicPanel(){
     image.onerror=()=>image.remove();image.src=src
    }
    el('span','songName',item,name)
-  })
-  list.append(fragment)
-  list.scrollTop=scroll
+   if(existing)existing.replaceWith(item)
+  }
+  if(fragment.childElementCount)list.append(fragment)
+  if(list.scrollTop!==scroll)list.scrollTop=scroll
  }
  // Automatically fetch synced lyrics while lyrics are open; only keep the current song.
  let request=null,requestKey='',timed=[],active=-1,manualUntil=0
@@ -162,18 +204,7 @@ function musicPanel(){
   }
   return {title,artist}
  }
- function readTimed(source){
-  const lines=[]
-  for(const row of source.split(/\r?\n/)){
-   const line=row.replace(/\[\d+:\d+(?:\.\d+)?\]/g,'').trim()
-   if(!line)continue
-   for(const stamp of row.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)){
-    const at=Number(stamp[1])*60+Number(stamp[2])
-    if(Number.isFinite(at))lines.push({at,line})
-   }
-  }
-  return lines.sort((a,b)=>a.at-b.at)
- }
+
  function showTime(now=media.currentTime){
   if(!timed.length||words.hidden||d.body.classList.contains('compact'))return
   let lo=0,hi=timed.length
@@ -235,35 +266,33 @@ function musicPanel(){
    headers:{'Lrclib-Client':'Naut v0.1.0 (naut://settings)'}
   }
   const duration=media.duration
-  const fitsDuration=item=>!(Number.isFinite(duration)&&duration>0&&item?.duration&&Math.abs(item.duration-duration)>10)
+  const fields=item=>({
+   duration:Number(item?.duration)||null,
+   syncedLyrics:String(item?.syncedLyrics||''),
+   plainLyrics:String(item?.plainLyrics||'')
+  })
+  const choose=(primary,results)=>musicData('lyrics',{duration,primary,results})
   try{
-   let result=null
+   let primary=null,result=null
    if(artist){
     const query=new URLSearchParams({artist_name:artist.slice(0,180),track_name:name.slice(0,220)})
     const res=await fetch('https://lrclib.net/api/get?'+query,opts)
     if(res.ok){
-     const item=await res.json()
-     if(fitsDuration(item))result=item
+     primary=fields(await res.json())
+     if(primary.syncedLyrics)result=await choose(primary,[])
     }
    }
    if(generation!==currentGeneration||cleaned)return
-   if(!result?.syncedLyrics){
+   if(!result?.timed?.length){
     const search=new URLSearchParams({q:(artist?artist+' '+name:name).slice(0,220)})
     const res=await fetch('https://lrclib.net/api/search?'+search,opts)
-    if(res.ok){
-     const list=await res.json()
-     if(Array.isArray(list)){
-      result=list.find(item=>item?.syncedLyrics&&fitsDuration(item))
-       ||result
-       ||list.find(item=>item?.plainLyrics&&fitsDuration(item))
-       ||null
-     }
-    }
+    const list=res.ok?await res.json():[]
+    result=await choose(primary,Array.isArray(list)?list.map(fields):[])
    }
    if(generation!==currentGeneration||cleaned)return
    if(result){
-    plain=String(result.plainLyrics||'')
-    timed=readTimed(String(result.syncedLyrics||''))
+    plain=result.plain
+    timed=result.timed
    }
   }catch{
   }finally{
@@ -393,10 +422,12 @@ function musicPanel(){
     if(b.hidden!==hidden)b.hidden=hidden
     if(b.getAttribute('aria-pressed')!==pressed)b.setAttribute('aria-pressed',pressed)
    }
-   if(words.hidden)renderQueue()
+   if(words.hidden)return renderQueue()
    else updateWords()
   },
   dispose(){
+   queueObserver?.disconnect()
+   if(!w.closed)w.clearTimeout(queueTimer)
    rows=null
    list.replaceChildren()
    cancelRequest()

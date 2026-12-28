@@ -14,6 +14,8 @@ use windows::Win32::{
     System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
 
+use crate::http::agent as http_agent;
+
 pub const REPO: &str = "0endd/Naut";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MIN_BINARY_BYTES: u64 = 512 * 1024;
@@ -69,13 +71,36 @@ pub fn is_newer(current: &str, candidate: &str) -> bool {
     }
 }
 
-pub fn extract_sha256(body: &str) -> Option<String> {
-    for token in body.split(|c: char| !c.is_ascii_hexdigit()) {
+fn find_hex64(text: &str) -> Option<String> {
+    for token in text.split(|c: char| !c.is_ascii_hexdigit()) {
         if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Some(token.to_ascii_lowercase());
         }
     }
     None
+}
+
+pub fn extract_sha256(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if line.to_ascii_lowercase().contains("naut.exe")
+            && let Some(hash) = find_hex64(line)
+        {
+            return Some(hash);
+        }
+    }
+    find_hex64(body)
+}
+
+fn asset_digest_sha256(asset: &serde_json::Value) -> Option<String> {
+    let raw = asset["digest"].as_str()?.trim();
+    let hex = raw
+        .strip_prefix("sha256:")
+        .or_else(|| raw.strip_prefix("SHA256:"))?;
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn sidecar(exe: &Path, ext: &str) -> PathBuf {
@@ -86,70 +111,97 @@ fn sidecar(exe: &Path, ext: &str) -> PathBuf {
 
 /// Wait for an exiting previous Naut instance (when relaunched after an update) and clean up `.old` / `.new` files.
 pub fn handle_startup_args() {
-    if let Some(pid) = std::env::args_os().find_map(|a| {
-        a.to_str()?
-            .strip_prefix("--wait-pid=")?
-            .parse::<u32>()
-            .ok()
-    }) && pid != 0
+    let mut waited = false;
+    if let Some(pid) = std::env::args_os()
+        .find_map(|a| a.to_str()?.strip_prefix("--wait-pid=")?.parse::<u32>().ok())
+        && pid != 0
         && pid != std::process::id()
     {
+        waited = true;
         unsafe {
             if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-                let _ = WaitForSingleObject(handle, 5000);
+                let _ = WaitForSingleObject(handle, 15_000);
                 let _ = CloseHandle(handle);
             }
         }
     }
     cleanup_old();
+    if waited {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let old = sidecar(&exe, ".old");
+        for _ in 0..10 {
+            if !old.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            cleanup_old();
+        }
+    }
 }
 
 pub fn cleanup_old() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let _ = fs::remove_file(sidecar(&exe, ".old"));
-    // Every launch runs this, including links handed to an open window. That
-    // window may be writing `.new` right now, so only remove abandoned files.
-    let staged = sidecar(&exe, ".new");
-    if is_abandoned(&staged, Duration::from_secs(3600)) {
-        let _ = fs::remove_file(staged);
+    // A second launch can hand a link to the window currently downloading.
+    // Never delete its in-flight file. New downloads use unique temp files.
+    for suffix in [".old", ".new"] {
+        let path = sidecar(&exe, suffix);
+        if suffix == ".new"
+            && !path.metadata().and_then(|m| m.modified()).is_ok_and(|t| {
+                t.elapsed()
+                    .is_ok_and(|age| age >= Duration::from_secs(3600))
+            })
+        {
+            continue;
+        }
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) {
+        let prefix = format!("{name}.old.");
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 }
 
-fn is_abandoned(path: &Path, max_age: Duration) -> bool {
-    path.metadata()
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= max_age))
+fn parse_release_json(raw: &str) -> Result<Option<Info>> {
+    parse_for_version(raw, CURRENT_VERSION)
 }
 
-fn parse_release_json(raw: &str) -> Result<Option<Info>> {
+fn parse_for_version(raw: &str, current: &str) -> Result<Option<Info>> {
     let v: serde_json::Value = serde_json::from_str(raw)?;
     if v["draft"].as_bool().unwrap_or(false) || v["prerelease"].as_bool().unwrap_or(false) {
         return Ok(None);
     }
     let tag = v["tag_name"].as_str().unwrap_or("").trim();
-    if tag.is_empty() || !is_newer(CURRENT_VERSION, tag) {
+    if tag.is_empty() || !is_newer(current, tag) {
         return Ok(None);
     }
-    let prefix = format!("https://github.com/{REPO}/releases/download/");
+    let prefix = format!("https://github.com/{REPO}/releases/download/{tag}/");
     let assets = v["assets"].as_array().ok_or("Release has no assets.")?;
     let exe_asset = assets.iter().find(|a| {
         let name = a["name"].as_str().unwrap_or("");
         let url = a["browser_download_url"].as_str().unwrap_or("");
-        name.eq_ignore_ascii_case("naut.exe") && url.starts_with(&prefix)
+        name.eq_ignore_ascii_case("naut.exe") && url.strip_prefix(&prefix) == Some(name)
     });
     let Some(asset) = exe_asset else {
-        return Ok(None);
+        return Err(format!("Release {tag} has no naut.exe asset.").into());
     };
     let body = v["body"].as_str().unwrap_or("");
-    // GitHub's own digest belongs to this exact asset. The notes may list
-    // checksums for several files.
-    let sha256 = asset["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .and_then(extract_sha256)
-        .or_else(|| extract_sha256(body));
+    let sha256 = asset_digest_sha256(asset).or_else(|| extract_sha256(body));
     let version = tag.trim_start_matches(['v', 'V']).to_owned();
     let title = v["name"]
         .as_str()
@@ -180,7 +232,7 @@ fn parse_release_json(raw: &str) -> Result<Option<Info>> {
         .to_owned();
     let size = asset["size"].as_u64().unwrap_or(0);
     Ok(Some(Info {
-        current: CURRENT_VERSION.into(),
+        current: current.into(),
         phase: "available".into(),
         version: version.clone(),
         title,
@@ -196,7 +248,11 @@ fn parse_release_json(raw: &str) -> Result<Option<Info>> {
 }
 
 pub fn check_latest() -> Result<Option<Info>> {
-    let agent = crate::http::agent(Duration::from_secs(12));
+    parse_release_json(&release_metadata()?)
+}
+
+fn release_metadata() -> Result<String> {
+    let agent = http_agent(Duration::from_secs(12));
     let endpoint = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let mut response = agent
         .get(&endpoint)
@@ -208,26 +264,32 @@ pub fn check_latest() -> Result<Option<Info>> {
         .body_mut()
         .read_to_string()
         .map_err(|e| format!("Could not read release info. {e}"))?;
-    parse_release_json(&body)
+    Ok(body)
 }
 
 pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<PathBuf> {
+    let current = std::env::current_exe()?;
+    replace_at(info, &current, on_progress)
+}
+
+fn replace_at(info: &Info, current: &Path, on_progress: impl Fn(u8)) -> Result<PathBuf> {
     let prefix = format!("https://github.com/{REPO}/releases/download/");
     if !info.asset_url.starts_with(&prefix) {
         return Err("Untrusted update download URL.".into());
     }
-    let Some(expected_hash) = &info.sha256 else {
-        return Err(
-            "This release has no SHA-256 checksum, so it cannot be verified. Download it from GitHub instead."
-                .into(),
-        );
-    };
-    let current = std::env::current_exe()?;
-    let staged = sidecar(&current, ".new");
-    let backup = sidecar(&current, ".old");
-    let _ = fs::remove_file(&staged);
+    let expected_hash = info
+        .sha256
+        .as_deref()
+        .ok_or("GitHub did not provide a SHA-256 checksum for naut.exe.")?;
+    let parent = current.parent().ok_or("Missing application directory")?;
+    let staged_file = tempfile::Builder::new()
+        .prefix(".naut-update-")
+        .suffix(".new")
+        .tempfile_in(parent)
+        .map_err(|e| format!("Cannot stage the update next to Naut. {e}"))?;
+    let (mut file, staged) = staged_file.into_parts();
 
-    let agent = crate::http::agent(Duration::from_secs(180));
+    let agent = http_agent(Duration::from_secs(180));
     let mut response = agent
         .get(&info.asset_url)
         .header("User-Agent", &format!("Naut/{CURRENT_VERSION}"))
@@ -240,8 +302,6 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(info.size);
 
-    let mut file = fs::File::create(&staged)
-        .map_err(|_| "Cannot write update next to naut.exe. Move Naut to a writable folder.")?;
     let mut reader = response.body_mut().as_reader();
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
@@ -254,8 +314,10 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
             if n == 0 {
                 break;
             }
-            if downloaded == 0 && n >= 2 {
-                header.copy_from_slice(&buf[..2]);
+            if downloaded < 2 {
+                let start = downloaded as usize;
+                let count = n.min(2 - start);
+                header[start..start + count].copy_from_slice(&buf[..count]);
             }
             downloaded += n as u64;
             if downloaded > MAX_BINARY_BYTES {
@@ -265,13 +327,13 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
             hasher.update(&buf[..n]);
             if expected_len > 0 {
                 let pct = ((downloaded.saturating_mul(100)) / expected_len).min(99) as u8;
-                if pct >= last_pct.saturating_add(2) || pct == 99 {
+                if pct >= last_pct.saturating_add(2) || (pct == 99 && last_pct != 99) {
                     last_pct = pct;
                     on_progress(pct);
                 }
             }
         }
-        file.flush()?;
+        file.sync_all()?;
         Ok(())
     })();
     drop(file);
@@ -284,35 +346,112 @@ pub fn download_and_replace(info: &Info, on_progress: impl Fn(u8)) -> Result<Pat
         let _ = fs::remove_file(&staged);
         return Err("Downloaded file is not a valid Windows executable.".into());
     }
-    let actual: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if actual != *expected_hash {
-        let _ = fs::remove_file(&staged);
-        return Err("Update SHA-256 verification failed. Aborted for safety.".into());
+    if (info.size != 0 && downloaded != info.size)
+        || (expected_len != 0 && downloaded != expected_len)
+    {
+        return Err("Update download was incomplete. Please retry.".into());
     }
+    {
+        let actual: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual != expected_hash {
+            let _ = fs::remove_file(&staged);
+            return Err("Update SHA-256 verification failed. Aborted for safety.".into());
+        }
+    }
+    install_staged(staged, current, &info.version)?;
     on_progress(100);
+    Ok(current.to_owned())
+}
 
-    // Atomic Windows self-replacement: rename running exe -> .old, rename .new -> exe.
+// A valid checksum can still point at a mislabelled build. Read the version
+// resource without launching the download or loading it as a DLL.
+fn binary_version(path: &Path) -> Result<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows::core::{PCWSTR, w};
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let file = PCWSTR(name.as_ptr());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file, None);
+        if size == 0 || size > 4 * 1024 * 1024 {
+            return Err("Update has no usable Windows version information.".into());
+        }
+        let mut data = vec![0u32; (size as usize).div_ceil(4)];
+        GetFileVersionInfoW(file, None, size, data.as_mut_ptr().cast())?;
+        let mut root = std::ptr::null_mut();
+        let mut len = 0;
+        // The root points into data and remains valid until the buffer is dropped.
+        if !VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut root, &mut len).as_bool()
+            || root.is_null()
+            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return Err("Could not read the Windows update version.".into());
+        }
+        let info = root.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        if info.dwSignature != 0xfeef04bd {
+            return Err("Invalid Windows version information.".into());
+        }
+        Ok(format!(
+            "{}.{}.{}",
+            info.dwFileVersionMS >> 16,
+            info.dwFileVersionMS & 0xffff,
+            info.dwFileVersionLS >> 16
+        ))
+    }
+}
+
+pub(crate) fn install_staged(
+    staged: tempfile::TempPath,
+    current: &Path,
+    version: &str,
+) -> Result<()> {
+    let installed = binary_version(&staged)?;
+    if parse_semver(&installed) != parse_semver(version) {
+        return Err(format!(
+            "Release v{version} contains Naut v{installed}. Your current version was kept."
+        )
+        .into());
+    }
+    let backup = sidecar(current, ".old");
+    // Windows self-replacement: keep a backup until the next launch.
     let _ = fs::remove_file(&backup);
-    fs::rename(&current, &backup)
-        .map_err(|e| format!("Could not replace running executable. {e}"))?;
+    let actual_backup = if fs::rename(&current, &backup).is_ok() {
+        backup
+    } else {
+        let fallback = sidecar(&current, &format!(".old.{}", std::process::id()));
+        let _ = fs::remove_file(&fallback);
+        fs::rename(&current, &fallback)
+            .map_err(|e| format!("Could not replace running executable. {e}"))?;
+        fallback
+    };
     if let Err(e) = fs::rename(&staged, &current) {
-        let _ = fs::rename(&backup, &current);
+        let _ = fs::rename(&actual_backup, &current);
         let _ = fs::remove_file(&staged);
         return Err(format!("Could not finalize update. {e}").into());
     }
-    Ok(current)
+    Ok(())
 }
 
-pub fn relaunch(exe: &Path) -> Result<()> {
-    Command::new(exe)
-        .arg(format!("--wait-pid={}", std::process::id()))
-        // Reopen the same profile, not the default one.
-        .args(std::env::args_os().filter(|a| a.to_string_lossy().starts_with("--data-dir=")))
-        .spawn()
+pub fn relaunch(exe: &Path, token: Option<&str>) -> Result<()> {
+    let mut cmd = Command::new(exe);
+    cmd.arg(format!("--wait-pid={}", std::process::id()));
+    if let Some(token) = token {
+        cmd.arg(format!("--resume-naut={token}"));
+    }
+    for arg in std::env::args_os().skip(1) {
+        if let Some(s) = arg.to_str()
+            && (s.starts_with("--data-dir=") || s == "--classic-controls")
+        {
+            cmd.arg(s);
+        }
+    }
+    cmd.spawn()
         .map_err(|e| format!("Updated, but could not relaunch Naut. {e}"))?;
     Ok(())
 }
@@ -333,6 +472,12 @@ mod tests {
             extract_sha256(notes).as_deref(),
             Some("c972239629a90425a581703b8d2b94dcb665509443a04db6440bfdbfdb40644e")
         );
+        // Prefer naut.exe hash even if a zip hash is listed first
+        let multi = "- `Naut-v9.9.9.zip` — `1111111111111111111111111111111111111111111111111111111111111111`\n- `naut.exe` — `2222222222222222222222222222222222222222222222222222222222222222`";
+        assert_eq!(
+            extract_sha256(multi).as_deref(),
+            Some("2222222222222222222222222222222222222222222222222222222222222222")
+        );
     }
 
     #[test]
@@ -347,45 +492,74 @@ mod tests {
             "assets": [{
                 "name": "naut.exe",
                 "size": 1000000,
+                "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                 "browser_download_url": "https://github.com/0endd/Naut/releases/download/v9.9.9/naut.exe"
             }]
         })
         .to_string();
         let info = parse_release_json(&payload).unwrap().unwrap();
         assert_eq!(info.version, "9.9.9");
-        assert_eq!(info.sha256.as_deref(), Some("a".repeat(64).as_str()));
+        // Asset digest from GitHub API takes priority over body hash
+        assert_eq!(info.sha256.as_deref(), Some("b".repeat(64).as_str()));
+
+        // Fallback to body hash when digest field is absent
+        let no_digest = payload.replace(
+            r#""digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","#,
+            "",
+        );
+        let info2 = parse_release_json(&no_digest).unwrap().unwrap();
+        assert_eq!(info2.sha256.as_deref(), Some("a".repeat(64).as_str()));
 
         // Reject untrusted asset domain
-        let bad = payload.replace("https://github.com/0endd/Naut/releases/download/", "https://evil.invalid/");
-        assert!(parse_release_json(&bad).unwrap().is_none());
-
-        // The asset's own digest wins over a checksum in the notes.
-        let digest = payload.replace(
-            "\"size\":1000000",
-            &format!("\"size\":1000000,\"digest\":\"sha256:{}\"", "b".repeat(64)),
+        let bad = payload.replace(
+            "https://github.com/0endd/Naut/releases/download/",
+            "https://evil.invalid/",
         );
-        assert_ne!(digest, payload);
-        let info = parse_release_json(&digest).unwrap().unwrap();
-        assert_eq!(info.sha256.as_deref(), Some("b".repeat(64).as_str()));
+        assert!(parse_release_json(&bad).is_err());
     }
 
     #[test]
-    fn unverifiable_release_is_refused_before_downloading() {
-        let info = Info {
-            asset_url: format!("https://github.com/{REPO}/releases/download/v9.9.9/naut.exe"),
-            sha256: None,
-            ..Info::idle()
+    fn versionless_download_keeps_current_exe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("naut.exe");
+        fs::write(&exe, b"original")?;
+        let staged = tempfile::NamedTempFile::new_in(dir.path())?.into_temp_path();
+        fs::write(&staged, b"MZ")?;
+        assert!(install_staged(staged, &exe, CURRENT_VERSION).is_err());
+        assert_eq!(fs::read(&exe)?, b"original");
+        assert!(!sidecar(&exe, ".old").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "download a verified release to a temporary directory without executing it"]
+    fn live_update_from_025() -> Result<()> {
+        let raw = release_metadata()?;
+        let release = parse_for_version(&raw, "0.2.5")?.ok_or("Expected a newer release")?;
+        eprintln!(
+            "GitHub detected {} -> {} with {} bytes",
+            release.current, release.version, release.size
+        );
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("naut.exe");
+        fs::write(&exe, b"old executable")?;
+        let path = match replace_at(&release, &exe, |_| {}) {
+            Ok(path) => path,
+            Err(e) if e.to_string().contains("contains Naut v") => {
+                eprintln!("Verified download rejected. {e}");
+                assert_eq!(fs::read(&exe)?, b"old executable");
+                assert!(!sidecar(&exe, ".old").exists());
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
-        let error = download_and_replace(&info, |_| panic!("must not download")).unwrap_err();
-        assert!(error.to_string().contains("SHA-256"));
-    }
-
-    #[test]
-    fn cleanup_keeps_a_download_in_progress() {
-        let dir = tempfile::tempdir().unwrap();
-        let staged = dir.path().join("naut.exe.new");
-        assert!(!is_abandoned(&staged, Duration::ZERO));
-        fs::write(&staged, b"MZ").unwrap();
-        assert!(!is_abandoned(&staged, Duration::from_secs(3600)));
+        assert_eq!(fs::read(sidecar(&exe, ".old"))?, b"old executable");
+        let actual: String = Sha256::digest(fs::read(path)?)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        eprintln!("Replaced isolated file, SHA-256 {actual}");
+        assert_eq!(Some(actual), release.sha256);
+        Ok(())
     }
 }

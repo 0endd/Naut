@@ -42,13 +42,24 @@ function beginTabDrag(e){
  const nodes=state.tabs.map(t=>slots.get(t.id))
  const from=nodes.indexOf(slot)
  if(from<0||nodes.length<2)return
- draggingTab={slot,nodes,from,to:from,x:e.clientX,start:e.clientX,scroll:stripTabs.scrollLeft,pointer:e.pointerId}
+ draggingTab={slot,nodes,from,to:from,x:e.clientX,start:e.clientX,y:e.clientY,startY:e.clientY,scroll:stripTabs.scrollLeft,pointer:e.pointerId}
  if(e.isTrusted)slot.firstChild.setPointerCapture(e.pointerId)
 }
 function previewTabDrag(){
  const drag=draggingTab
  if(!drag||!drag.moved)return
  const {nodes,from,rects,slot,x,box}=drag
+ // Keep ordinary reordering and edge scrolling inside the strip. Pointer
+ // capture lets the release arrive even over the page or another monitor.
+ drag.detach=Number.isFinite(drag.y)&&(drag.y<box.top-22||drag.y>box.bottom+32||
+    x< -24||x>innerWidth+24)
+ slot.style.opacity=drag.detach?'.55':''
+ if(drag.detach){
+  drag.frame=0
+  drag.to=from
+  for(const el of nodes)el.style.transform=''
+  return
+ }
  const edge=x<box.left+24?-1:x>box.right-24?1:0
  const before=stripTabs.scrollLeft
  // Transforms can expand scrollWidth. Use only the real tab layout captured before dragging.
@@ -83,8 +94,9 @@ function moveTabDrag(e){
  const drag=draggingTab
  if(!drag||drag.pointer!==e.pointerId)return
  drag.x=e.clientX
+ drag.y=e.clientY
  if(!drag.moved){
-  if(Math.abs(drag.x-drag.start)<5)return
+  if(Math.hypot(drag.x-drag.start,(drag.y-drag.startY)||0)<5)return
   drag.moved=true
   drag.rects=drag.nodes.map(el=>el.getBoundingClientRect())
   drag.box=stripTabs.getBoundingClientRect()
@@ -111,7 +123,12 @@ function endTabDrag(commit){
  const left=slot.getBoundingClientRect().left
  stripTabs.classList.remove('moving')
  slot.classList.remove('dragging')
+ slot.style.opacity=''
  for(const el of nodes)el.style.transform=''
+ if(commit&&drag.detach){
+  send('tearOff',slot.dataset.id)
+  return
+ }
  if(commit&&from!==to){
   stripTabs.insertBefore(slot,from<to?nodes[to].nextSibling:nodes[to])
   send('moveTab',JSON.stringify([Number(slot.dataset.id),to]))
@@ -126,6 +143,7 @@ stripTabs.addEventListener('pointermove',moveTabDrag)
 stripTabs.addEventListener('pointerup',e=>{
  if(e.pointerId!==draggingTab?.pointer)return
  draggingTab.x=e.clientX
+ draggingTab.y=e.clientY
  endTabDrag(true)
 })
 stripTabs.addEventListener('pointercancel',()=>endTabDrag(false))

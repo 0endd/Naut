@@ -40,20 +40,74 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+const MUSIC_HOSTS: [&str; 4] = [
+    "music.youtube.com",
+    "open.spotify.com",
+    "soundcloud.com",
+    "www.soundcloud.com",
+];
+
 fn is_music_host(host: &str) -> bool {
-    matches!(
-        host,
-        "music.youtube.com" | "open.spotify.com" | "soundcloud.com" | "www.soundcloud.com"
-    )
+    MUSIC_HOSTS.contains(&host)
+}
+
+// Cache at most four immutable scripts, shared by all tabs. Privacy follows
+// the lifetime of a WebView. The host and the video URL can change inside it.
+pub fn site_script(private: bool, previews: bool) -> &'static str {
+    use std::sync::OnceLock;
+    static SCRIPTS: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+    let index = usize::from(private) * 2 + usize::from(previews);
+    SCRIPTS[index].get_or_init(|| {
+        let hosts = serde_json::to_string(&MUSIC_HOSTS).expect("serializable music hosts");
+        let progress = if private {
+            "null"
+        } else {
+            include_str!("video_progress.js")
+        };
+        let preview = if previews {
+            include_str!("previews.js")
+        } else {
+            ""
+        };
+        [
+            include_str!("idle_tab.js"),
+            "\n",
+            include_str!("video_activity.js"),
+            "(\n",
+            progress,
+            "\n,",
+            &hosts,
+            ");\n",
+            "if(window===window.top){(()=>{",
+            crate::player::AUTO_VIDEO_FINDER,
+            r#"
+             const read=window[Symbol.for('naut.vpRead')]
+             Object.defineProperty(window,Symbol.for('naut.switchMedia'),{value:save=>{
+               let pip=false,snapshot=null
+               try{pip=!!findAutoVideo()}catch{}
+               if(save)try{snapshot=read?.()??null}catch{}
+               return snapshot?[pip,snapshot]:pip
+             }})
+            })()}
+            "#,
+            include_str!("store_page.js"),
+            "\n",
+            preview,
+        ]
+        .concat()
+    })
+}
+
+fn youtube_feed_or_short(host: &str, path: &str) -> bool {
+    matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com")
+        && (path == "/" || matches!(path.split('/').nth(1), Some("feed" | "results" | "shorts")))
 }
 
 // Don't wake a renderer for a snapshot the progress store will discard.
 pub fn supports_url(raw: &str) -> bool {
     privacy::web_url(raw).is_some_and(|url| {
         let host = url.host_str().unwrap_or_default();
-        !is_music_host(host)
-            && !(matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com")
-                && url.path().starts_with("/shorts/"))
+        !is_music_host(host) && !youtube_feed_or_short(host, url.path())
     })
 }
 
@@ -101,7 +155,7 @@ pub fn normalize_key(raw: &str) -> Option<String> {
     }
     if matches!(host.as_str(), "youtube.com" | "www.youtube.com" | "m.youtube.com") {
         let path = url.path();
-        if path.starts_with("/shorts/") {
+        if youtube_feed_or_short(&host, path) {
             return None;
         }
         if path == "/watch" {
@@ -152,8 +206,19 @@ pub fn normalize_key(raw: &str) -> Option<String> {
     (key.len() <= 2048).then_some(key)
 }
 
-pub fn parse_snapshot(raw: &str) -> Option<(String, f64, f64, bool)> {
-    let payload: SnapshotPayload = serde_json::from_str(raw).ok()?;
+type Progress = (String, f64, f64, bool);
+pub fn switch_result(raw: &str, save: bool) -> (bool, Option<Progress>) {
+    if raw == "true" { return (true,None); }
+    if !save || !raw.starts_with('[') { return (false,None); }
+    let Ok((pip, snapshot)) = serde_json::from_str::<(bool,SnapshotPayload)>(raw) else {
+        return (false,None);
+    };
+    (pip, checked_snapshot(snapshot))
+}
+pub fn parse_snapshot(raw: &str) -> Option<Progress> {
+    checked_snapshot(serde_json::from_str(raw).ok()?)
+}
+fn checked_snapshot(payload: SnapshotPayload) -> Option<Progress> {
     if !payload.t.is_finite() || !payload.d.is_finite() || !privacy::is_web(&payload.url) {
         return None;
     }
@@ -300,11 +365,17 @@ mod tests {
             "https://open.spotify.com/track/123",
             "https://www.soundcloud.com/song",
             "https://www.youtube.com/shorts/abc",
+            "https://www.youtube.com/?feature=home",
+            "https://youtube.com/feed/subscriptions",
+            "https://m.youtube.com/results?search_query=music",
             "about:blank",
         ] {
             assert!(!supports_url(url));
+            assert!(normalize_key(url).is_none());
         }
         assert!(supports_url("https://www.youtube.com/watch?v=abc"));
+        assert!(supports_url("https://www.youtube.com/live/example"));
+        assert!(supports_url("https://example.org/feed"));
         assert_eq!(
             normalize_key("https://www.youtube.com/watch?v=abc123XYZ&list=PL1&index=2&t=120s&si=track").as_deref(),
             Some("https://www.youtube.com/watch?v=abc123XYZ")

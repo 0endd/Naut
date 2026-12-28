@@ -19,15 +19,16 @@ function editEntry(entry){
   editBookmark(entry.id,entry.mark)
  }
 }
-function folderRows(){
+function folderRows(children){
  $('#folderActions').hidden=category!=='marks'
  $('#up').disabled=!folder.length
  $('#currentFolder').textContent=pathName(folder)
  $('#currentFolder').title=pathName(folder)
  if(category!=='marks'||queryText)return 0
  let n=0
- for(const path of folders){
-  if(path.length!==folder.length+1||!equal(path.slice(0,-1),folder))continue
+ for(const id of children){
+  const path=folders[id]
+  if(!path||path.length!==folder.length+1||!isDescendant(folder,path))continue
   const el=document.createElement('div');el.className='row'
   el.innerHTML='<button class="subfolder">'+icon('folder')+'<span></span></button><button class="x" aria-label="Edit folder" title="Edit folder">'+icon('pencil')+'</button>'
   el.querySelector('span').textContent=path.at(-1);el.firstChild.onclick=()=>openFolder(path)

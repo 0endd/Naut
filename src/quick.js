@@ -102,7 +102,7 @@ function editLink(index){
  $('#quickName').focus()
  $('#quickName').select()
 }
-function buildQuick(){
+function buildQuickEditor(){
  const block=document.createElement('div')
  block.id='siteLinkEditor'
  block.innerHTML='<div id="quickList"></div><div class="linkTools"><button class="outline" id="quickAdd">Add shortcut</button><button id="quickReset">Restore defaults</button></div><form id="quickForm" hidden><input id="quickName" aria-label="Shortcut name" placeholder="Name" maxlength="32" required><input id="quickUrl" aria-label="Shortcut address" placeholder="example.org" maxlength="2048" required><div class="linkTools"><button type="button" id="quickRemove">Remove</button><button type="button" id="quickCancel">Cancel</button><button class="outline primary">Save</button></div></form>'
@@ -111,6 +111,8 @@ function buildQuick(){
  $('#quickCancel').onclick=()=>$('#quickForm').hidden=true
  $('#quickAdd').onclick=()=>editLink(quickLinks(state.prefs).length)
  $('#quickReset').onclick=()=>{saveLinks(null);$('#quickForm').hidden=true}
+}
+function buildQuick(){
  $('#homeQuickUrl').oninput=e=>e.target.setCustomValidity('')
  $('#homeQuickCancel').onclick=closeQuickModal
  $('#quickModal').onmousedown=e=>{if(e.target===$('#quickModal'))closeQuickModal()}
@@ -123,13 +125,29 @@ function buildQuick(){
  window.addEventListener('blur',closeQuickMenu)
  window.addEventListener('resize',closeQuickMenu)
 }
+let homeLinksKey,editLinksKey
 function refreshLinks(s){
- if(state&&(s.prefs===state.prefs||JSON.stringify(s.prefs.quick_links)===JSON.stringify(state.prefs.quick_links)))return
+ const key=JSON.stringify(s.prefs.quick_links??null)
+ const home=(homeLinksKey!==undefined||!$('#home').hidden)&&homeLinksKey!==key
+ const editor=settingsBuilt&&editLinksKey!==key
+ if(!home&&!editor)return
  closeQuickMenu()
  const links=quickLinks(s.prefs)
- $('#quick').replaceChildren();$('#quickList').replaceChildren()
- $('#quickAdd').disabled=links.length>=10
- $('#quickReset').disabled=!s.prefs.quick_links
+ if(editor){
+  editLinksKey=key
+  $('#quickList').replaceChildren()
+  $('#quickAdd').disabled=links.length>=10
+  $('#quickReset').disabled=!s.prefs.quick_links
+  links.forEach(({name,url},i)=>{
+   const row=document.createElement('button')
+   row.title=url;row.innerHTML=icon('pencil');row.append(document.createTextNode(name))
+   row.onclick=()=>editLink(i)
+   $('#quickList').append(row)
+  })
+ }
+ if(!home)return
+ homeLinksKey=key
+ $('#quick').replaceChildren()
  links.forEach(({name,url},i)=>{
   const b=document.createElement('button')
   b.className='shortcut';b.title=url+' · Right-click to edit or remove'
@@ -151,10 +169,6 @@ function refreshLinks(s){
   b.onclick=()=>{closeQuickMenu();note('tap');send('go',url)}
   b.oncontextmenu=e=>openQuickMenu(e,i)
   $('#quick').append(b)
-  const row=document.createElement('button')
-  row.title=url;row.innerHTML=icon('pencil');row.append(document.createTextNode(name))
-  row.onclick=()=>editLink(i)
-  $('#quickList').append(row)
  })
  if(links.length<10){
   const add=document.createElement('button')

@@ -79,6 +79,12 @@
  if(!music&&media.mediaKeys)return 'unsupported'
  const w=window.open('about:blank','_blank','popup')
  if(!w)return 'unsupported'
+ // The popup can exist one event loop turn before WebView2 attaches
+ // its message channel. Never post a queue to the opener by mistake.
+ const expires=performance.now()+2000
+ while(!w.closed&&!w.chrome?.webview&&performance.now()<expires)
+  await new Promise(resolve=>setTimeout(resolve,10))
+ if(w.closed||!w.chrome?.webview)return 'unsupported'
  return await build(music)
  async function build(music){
  const d=w.document
@@ -258,6 +264,23 @@
   root.onfocusin=()=>reveal()
  }
  MUSIC_PANEL
+ // Send only plain music data to the native player. The site owns the
+ // media element, permissions, network requests and immediate input events.
+ const requests=new Map()
+ let requestId=0
+ function musicData(op,fields){
+  if(cleaned||w.closed)return Promise.resolve(null)
+  return new Promise(resolve=>{
+   const id=++requestId
+   const done=value=>{w.clearTimeout(timeout);requests.delete(id);resolve(value)}
+   const timeout=w.setTimeout(()=>done(null),2000)
+   requests.set(id,done)
+   try{send('music-data:'+id+':'+JSON.stringify({op,...fields}))}
+   catch{done(null)}
+  })
+ }
+ function onMusicData(e){requests.get(e.data?.nautMusic)?.(e.data.value)}
+ if(music)w.chrome.webview.addEventListener('message',onMusicData)
  const panel=music?musicPanel():null
  const format=n=>{
   const total=Math.max(0,Math.floor(n||0)),h=Math.floor(total/3600),m=Math.floor((total%3600)/60),s=String(total%60).padStart(2,'0')
@@ -550,17 +573,20 @@
   target.click()
   w.setTimeout(refreshTrack,120)
  }
- let lastArtwork='',imageGeneration=0
- function loadArtwork(meta){
-  const size=item=>parseInt(item.sizes,10)||0
-  // Prefer the smallest high-DPI cover before trying larger originals.
-  const candidates=Array.from(meta?.artwork||[]).sort((a,b)=>{
-   const x=size(a),y=size(b)
-   if(x>=400&&y>=400)return x-y
-   return y-x
-  }).map(item=>item.src)
+ let lastArtwork=null,imageGeneration=0
+ async function loadArtwork(meta){
+  const images=Array.from(meta?.artwork||[])
   const siteImage=document.querySelector('ytmusic-player-bar img.image,ytmusic-player-bar .thumbnail-image-wrapper img,ytmusic-player-bar img, [data-testid="cover-art-image"],[data-testid="now-playing-widget"] img, [data-testid="now-playing-bar"] img')
-  candidates.push(siteImage?.currentSrc||siteImage?.src,media.poster)
+  const fallback=siteImage?.currentSrc||siteImage?.src
+  if(lastArtwork&&lastArtwork.fallback===fallback&&lastArtwork.poster===media.poster&&
+     lastArtwork.images.length===images.length&&images.every((v,i)=>
+     v.src===lastArtwork.images[i].src&&v.sizes===lastArtwork.images[i].sizes))return
+  lastArtwork={images,fallback,poster:media.poster}
+  const generation=++imageGeneration
+  const order=images.length>1?await musicData('artwork',{sizes:images.map(i=>Math.max(0,parseInt(i.sizes,10)||0))}):null
+  if(cleaned||w.closed||generation!==imageGeneration)return
+  const candidates=(order||images.map((_,i)=>i)).map(i=>images[i].src)
+  candidates.push(fallback,media.poster)
   const sources=[]
   for(const source of candidates){
    if(!source)continue
@@ -571,10 +597,6 @@
     if(!sources.includes(u.href))sources.push(u.href)
    }catch{}
   }
-  const key=sources.join('\n')
-  if(lastArtwork===key)return
-  lastArtwork=key
-  const generation=++imageGeneration
   function tryNext(){
    if(w.closed||generation!==imageGeneration)return
    const url=sources.shift()
@@ -601,8 +623,26 @@
   }
   tryNext()
  }
+ let trackWatch,trackTimer,trackNode,trackTitle,trackBar,checkedAt=0
+ function scheduleTrack(){
+  if(trackTimer||cleaned||w.closed)return
+  trackTimer=w.setTimeout(()=>{trackTimer=0;refreshTrack()},100)
+ }
+ function observeTrack(){
+  const titleNode=document.querySelector('title')
+  const track=document.querySelector('ytmusic-player-bar .title,[data-testid="context-item-link"]')
+  const bar=document.querySelector('ytmusic-player-bar img.image,[data-testid="cover-art-image"]')
+  if(trackWatch&&titleNode===trackTitle&&track===trackNode&&bar===trackBar)return
+  trackWatch?.disconnect()
+  trackTitle=titleNode;trackNode=track;trackBar=bar
+  trackWatch=new MutationObserver(scheduleTrack)
+  for(const node of [trackTitle,trackNode])if(node)trackWatch.observe(node,{childList:true,characterData:true,subtree:true})
+  if(bar)trackWatch.observe(bar,{attributes:true,attributeFilter:['src','srcset']})
+ }
  function refreshTrack(){
   if(w.closed||cleaned||!music)return
+  checkedAt=performance.now()
+  observeTrack()
   const latest=metadata()
   if(isRemote){progress();audio();playback()}
   else if(youtube)audio()
@@ -614,7 +654,7 @@
   if(previous.disabled!==noPrevious)previous.disabled=noPrevious
   if(next.disabled!==noNext)next.disabled=noNext
   loadArtwork(latest)
-  panel.update()
+  return panel.update()
  }
  // Keep the source playing once, hide only its picture and restore its
  // exact styling on return. No second audio track is attached to the popup.
@@ -713,6 +753,10 @@
   if(cleaned)return
   cleaned=true
   ++imageGeneration
+  trackWatch?.disconnect()
+  if(!w.closed)w.clearTimeout(trackTimer)
+  if(music&&!w.closed)w.chrome.webview.removeEventListener('message',onMusicData)
+  for(const done of requests.values())done(null)
   clearInterval(timer)
   if(!w.closed){
    w.clearTimeout(sizing)
@@ -759,7 +803,8 @@
    }
   }
   if(w.closed){cleanup();return 'unsupported'}
-  syncAspect();progress();audio();playback();refreshTrack()
+  syncAspect();progress();audio();playback()
+  const firstQueue=refreshTrack()
   if(!music&&!root.matches(':hover'))body.classList.add('idle')
   restoreSource=coverSource()
   for(const [name,fn] of Object.entries(events))media.addEventListener(name,fn)
@@ -768,9 +813,18 @@
   timer=setInterval(()=>{
    if(w.closed){cleanup();return}
    if(!media.isConnected){close();return}
-   if(music)refreshTrack()
+   if(!music)return
+   // The page only needs a full scan on metadata changes. Keep the
+   // transport clock responsive even on sites with no media events.
+   const latest=navigator.mediaSession?.metadata
+   if(performance.now()-checkedAt>=4500||
+      (latest?.title&&latest.title!==copy.firstChild.textContent)||
+      (latest?.artist&&latest.artist!==copy.lastChild.textContent))refreshTrack()
+   else if(isRemote){progress();audio();playback()}
+   else if(youtube)audio()
   },music?1000:2000)
   w.addEventListener('pagehide',cleanup,{once:true})
+  if(firstQueue)await firstQueue
   return music?'music':'video'
  }catch{cleanup();return 'unsupported'}
  }

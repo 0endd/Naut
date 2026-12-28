@@ -1,6 +1,6 @@
 //! Aggregate blocked requests in memory. Read regular profile metadata only
 //! while the dashboard is open. Never request cookie values or log URLs.
-use crate::{Msg, Proxy, Result, icons};
+use crate::{Msg, Result, icons};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -125,7 +125,7 @@ fn permissions(list: ICoreWebView2PermissionSettingCollectionView) -> windows::c
     Ok(json!(rows))
 }
 
-pub fn inspect(page: &WebView, proxy: Proxy, id: u64, origin: Option<String>) {
+pub fn inspect(page: &WebView, proxy: crate::tearoff::Replies, id: u64, origin: Option<String>) {
     let core = page.webview();
     let cookies = proxy.clone();
     let perms = proxy.clone();

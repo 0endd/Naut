@@ -52,6 +52,9 @@ struct Pending {
 #[derive(Default, Clone)]
 pub struct Queue(Rc<RefCell<Pending>>);
 impl Queue {
+    pub fn first_tab(&self) -> Option<u64> {
+        self.0.borrow().items.front().map(|(_,id,_)| *id)
+    }
     pub fn push(&self, id: u64, request: Request, proxy: &Proxy) {
         let mut q = self.0.borrow_mut();
         if q.items.len() >= 8 {

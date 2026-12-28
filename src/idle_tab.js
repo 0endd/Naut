@@ -2,7 +2,9 @@
 (()=>{
  if(window!==window.top)return
  let interacted=false
- const editedEditables=new Set()
+ // A feed can remove entire comment editors as it scrolls. Don't retain
+ // a detached editor and all its descendants for the lifetime of the tab.
+ const seenEditors=new WeakSet(),editedEditables=new Set()
  const navKeys=new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End',' ','Shift','Control','Alt','Meta','Escape'])
  const editable=el=>el instanceof Element&&(el.matches('input,textarea,select')||el.isContentEditable)
  const isSearchBox=el=>el.type==='search'||el.name==='search_query'||el.name==='q'||el.getAttribute('role')==='combobox'||el.closest('[role="search"]')!==null
@@ -10,7 +12,10 @@
  const recordEditable=e=>{
   if(!e.isTrusted||!(e.target instanceof Element))return
   const host=e.target.closest('[contenteditable]:not([contenteditable="false"])')
-  if(host)editedEditables.add(host)
+  if(host&&!seenEditors.has(host)){
+   seenEditors.add(host)
+   editedEditables.add(new WeakRef(host))
+  }
  }
  const mark=e=>{if(e.isTrusted){interacted=true;recordEditable(e)}}
  for(const name of ['input','change','submit','drop','paste']){
@@ -41,9 +46,10 @@
   if(!document.hidden||document.readyState!=='complete'||window.onbeforeunload)return null
   if(navigator.mediaSession?.playbackState==='playing')return null
   if([...document.querySelectorAll('audio,video')].some(m=>!m.paused&&!m.ended))return null
-  for(const el of editedEditables){
-   if(!el.isConnected){editedEditables.delete(el);continue}
-   if(el.textContent.trim().length>0)return null
+  for(const ref of editedEditables){
+   const el=ref.deref()
+   if(!el){editedEditables.delete(ref);continue}
+   if(el.isConnected&&el.textContent.trim().length>0)return null
   }
   for(const el of document.querySelectorAll('input')){
    if(el.type==='file'&&el.files?.length>0)return null

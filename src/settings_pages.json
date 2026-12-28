@@ -1,0 +1,149 @@
+[
+  ["General", "globe", [
+    ["Browsing", [
+      ["engine","Search engine","",["DuckDuckGo","Brave","Google","Bing","Startpage","Wikipedia"]]
+    ]],
+    ["Startup and tabs", [
+      ["startup_restore","Continue where you left off","Reopen regular tabs when Naut starts."],
+      ["recover_tabs","Session recovery","Offer to restore tabs after a crash or restart. Turning this off clears saved sessions."],
+      ["new_foreground","Switch to new tabs when opening links",""],
+      ["close_last","Close the window with the last tab",""]
+    ]],
+    ["Updates", [
+      ["auto_update","Check for updates on startup","Paused in Incognito and while using Tor."]
+    ]],
+    ["Advanced", [
+      ["devtools","Developer tools","Press F12 on a page to open the inspector."],
+      ["reset","Reset settings","Keeps bookmarks and the current capture setting."]
+    ]]
+  ]],
+  ["Appearance", "palette", [
+    ["Browser", [
+      ["dark_sites","Dark mode for websites","Some sites use their own theme."],
+      ["match_site","Match toolbar to website colours",""],
+      ["motion","Animations","Respects Windows reduced motion."]
+    ]],
+    ["New tabs and zoom", [
+      ["bar","Bookmarks bar","Ctrl + Shift + B"],
+      ["shortcuts","Site shortcuts",""],
+      ["clock","Clock and date",""],
+      ["zoom","Default page zoom","",[75,80,90,100,110,125,150,175,200]]
+    ]],
+    ["", [
+      ["wallpaper","Background","",["Alpine","Aurora","Sunset","Midnight","Solid","Desktop","Picture","Video"]],
+      ["wallpaper_motion","Wallpaper motion","Requires animations. Still images move only in Fill mode."],
+      ["wallpaper_saver","Low-power wallpaper","Pause after 12 seconds and release video memory when you leave."]
+    ]]
+  ]],
+  ["Quick settings", "menu", [
+
+  ]],
+  ["Shortcuts", "keyboard", [
+    ["Mouse controls", [
+      ["keys","Tab volume","Scroll over a tab"],
+      ["keys","Scroll the tab strip","Shift + wheel"]
+    ]]
+  ]],
+  ["Extensions", "puzzle", [
+
+  ]],
+  ["Privacy", "shield", [
+    ["Private browsing", [
+      ["tor","Tor network","Route browsing and DNS through Tor and limit fingerprinting. Reload open pages after switching."],
+      ["tor_kill_switch","Kill switch","Block browsing until Tor connects, even when Tor is off."]
+    ]],
+    ["Tracking protection", [
+      ["ublock","uBlock Origin","Block ads and trackers. Reload open pages after switching."],
+      ["strict","Strict tracking prevention","Turn off to use balanced protection."]
+    ]],
+    ["Connections and links", [
+      ["https","HTTPS only","Block unencrypted navigation, including local HTTP sites."],
+      ["strip_tracking","Remove tracking parameters","Strip UTM tags, click IDs and sharing IDs from links."],
+      ["cloudflare_dns","Secure DNS with Cloudflare","Use DNS over HTTPS in new windows."],
+      ["signals","Send privacy signals","Request Global Privacy Control and Do Not Track. Sites may ignore these signals."]
+    ]],
+    ["Site permissions", [
+      ["camera_prompt","Camera","Ask before access. Turn off to block new requests."],
+      ["microphone_prompt","Microphone","Ask before access. Turn off to block new requests."],
+      ["ask","Other permissions","Ask before allowing location, notifications and other permissions."]
+    ]],
+    ["Site data", [
+      ["remember_sites","Keep me signed in","Save cookies, history and site data across restarts. Turning this off keeps existing saved data."],
+      ["info","This window",""]
+    ]]
+  ]],
+  ["History", "history", [
+    ["Automatic cleanup", [
+      ["auto_clear_history_days","Clear old history","",[[0,"Off"],[1,"Every day"],[2,"Every 2 days"],[7,"Every 7 days"],[30,"Every 30 days"]]]
+    ]]
+  ]],
+  ["Downloads", "download", [
+    ["Download safety", [
+      ["protect_downloads","Block risky downloads","Block common executables and scripts. Use Naut for downloads and extract archives manually."]
+    ]],
+    ["Internet Download Manager", [
+      ["idm_min_mb","Send to IDM above","",[[0,"All downloads"],[100,"100 MB"],[250,"250 MB"],[500,"500 MB"],[1024,"1 GB"],[1536,"1.5 GB"],[2048,"2 GB"],[2560,"2.5 GB"],[3072,"3 GB"]]]
+    ]],
+    ["Auto-extraction", [
+      ["winrar_extract","Extract archives automatically","Use WinRAR or 7-Zip to unpack ZIP, RAR and 7z files in separate folders. Excludes IDM downloads."],
+      ["winrar_delete","Delete original archive","Only after successful extraction."]
+    ]],
+    ["Downloads list", [
+      ["auto_clear_downloads_days","Clear finished downloads","Files stay on disk.",[[0,"Off"],[1,"Every day"],[2,"Every 2 days"],[7,"Every 7 days"],[30,"Every 30 days"]]]
+    ]]
+  ]],
+  ["Import", "import", [
+
+  ]],
+  ["Performance", "speed", [
+    ["Memory", [
+      ["saver","Memory saver","Let silent background tabs sleep and keep the start page still."],
+      ["unload_idle","Unload untouched tabs","Release unused pages after 8–11 seconds. They reload when selected. Edited pages and media stay open."]
+    ]],
+    ["Video & music", [
+      ["save_previews","Pause offscreen previews","Pause muted clips and defer distant YouTube thumbnails. Applies to new tabs."],
+      ["video_low_memory","Reduce video memory","Use smaller buffers and less playback cache. Restart to apply buffer changes."],
+      ["steady_playback","Steadier playback","Keep more data in memory to reduce interruptions."],
+      ["popout_quality","Pop-out resolution limit","Applies with Memory saver on.",[[0,"Fit window"],[480,"480p"],[720,"720p"],[1080,"1080p"]]],
+      ["music_memory","Music memory saver","Reclaim memory from sleeping tabs while YouTube Music or Spotify plays."]
+    ]],
+    ["Tab preparation", [
+      ["prepare_input","Prepare tabs while typing","Only contact the site once you submit the address."],
+      ["warm","Preload a blank tab","Use more memory to open pages faster."]
+    ]]
+  ]],
+  ["Playback", "player", [
+    ["Video", [
+      ["resume_video","Resume videos","Remember your position when you reopen a video."],
+      ["auto_pip","Pop out on tab switch","Keep video visible inside Naut until you switch back."],
+      ["minimise_pip","Pop out when minimised","Keep video above other apps until you restore Naut."]
+    ]],
+    ["Background", [
+      ["background","Keep Naut in the system tray","Music keeps playing after closing the window. Incognito tabs close. Press Ctrl + Shift + Q to quit."]
+    ]]
+  ]],
+  ["Sounds", "sound", [
+    ["Window audio", [
+      ["mute","Mute this window","Ctrl + Shift + M"],
+      ["mute_start","Start muted",""]
+    ]],
+    ["Interface sounds", [
+      ["sounds","Play interface sounds","Tab and button sounds can be heard during screen sharing."],
+      ["tone","Sound style","",["Chime","Bubble","Arcade","Custom"]],
+      ["volume","Sound volume"],
+      ["preview","Preview sound",""]
+    ]]
+  ]],
+  ["Streaming", "screen", [
+    ["Capture protection", [
+      ["stream","Streamproof mode","Hide this window from Windows screen capture. Press Ctrl + Shift + S to toggle."],
+      ["stream_start","Enable on startup",""],
+      ["info","Before sharing","Check the viewer feed first. Some capture methods, menus and dialogs can still be visible."]
+    ]],
+    ["Window border", [
+      ["stream_border","Show window border",""],
+      ["stream_border_mode","Show border when","",[["Protected","Streamproof is on"],["Unprotected","Streamproof is off (warning)"]]],
+      ["stream_border_width","Border thickness","",[1,2,3]]
+    ]]
+  ]]
+]

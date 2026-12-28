@@ -5,11 +5,11 @@ let category='marks',pageNo=0,queryText='',previewId='',clearTimer,detectedProfi
 function importPage(page){
  page.insertAdjacentHTML('beforeend',
   '<div class="importNotice" id="importNotice">'+
-   '<b>Import from your browsers</b>'+
-   '<p>Each profile lists the data Naut can import. Chrome, Edge, Brave and other browsers can share bookmarks, history and saved tabs even when Windows protects their cookies and logins.</p>'+
+   '<b>Browser profiles</b>'+
+   '<p>Choose one or more profiles. Windows may restrict access to cookies and logins.</p>'+
   '</div>'+
   '<div class="group" id="profileList">'+
-   '<div class="row"><div><h3>Quick import (2 clicks)</h3><p>Check the browser(s) you want — check multiple to stack them together — then click <b>Import selected</b>.</p></div>'+
+   '<div class="row"><div><h3>Detected browsers</h3></div>'+
    '<div class="linkTools"><button class="outline" id="selectAllProfiles" hidden>Select all</button><button class="outline" id="scanProfiles">Refresh</button><button class="outline" id="customScan">Scan folder</button></div></div>'+
    '<div id="profileRows" hidden></div>'+
    '<div class="quickCats" id="quickCats" hidden>'+
@@ -25,9 +25,9 @@ function importPage(page){
    '<div class="row" id="options" hidden></div>'+
    '<div class="row" id="confirm" hidden><div class="linkTools"><button class="outline" id="stackFolder">Add another folder…</button><button class="outline" id="stackFile">Add another file…</button></div><div class="linkTools"><button class="outline" data-op="cancel_import">Cancel</button><button class="outline primary" id="keep">Import selected</button></div></div>'+
   '</div>'+
-  '<h2 class="sectionHeading">Import from file or paste (Chrome / Edge / Brave)</h2>'+
+  '<h2 class="sectionHeading">Other ways to import</h2>'+
   '<div class="group">'+
-   '<div class="row"><div><h3>Manual file or cookie paste</h3><p>Import exported <code>cookies.txt</code>, Cookie-Editor JSON, bookmarks HTML/JSON, Firefox backups, or password CSVs (Chrome, Edge, Brave, Firefox, Bitwarden, 1Password).</p></div><div class="linkTools"><button class="outline" id="togglePasteCookies">Paste cookies…</button><button class="outline" id="file">Choose file…</button><button class="outline" id="folder">Choose folder…</button><button class="outline" id="loginImport">Password CSV…</button></div></div>'+
+   '<div class="row"><div><h3>Files and cookies</h3><p>Choose bookmark files, Firefox backups, cookie exports or password CSVs.</p></div><div class="linkTools"><button class="outline" id="togglePasteCookies">Paste cookies…</button><button class="outline" id="file">Choose file…</button><button class="outline" id="folder">Choose folder…</button><button class="outline" id="loginImport">Password CSV…</button></div></div>'+
    '<div id="pasteCookieBox" hidden><textarea id="pasteCookieText" rows="5" placeholder="Paste Cookie-Editor JSON ([{&quot;domain&quot;:&quot;.youtube.com&quot;,...}]) or Netscape cookies.txt here…"></textarea><div class="linkTools"><button class="outline" id="cancelPasteCookies">Cancel</button><button class="outline primary" id="stagePasteCookies">Import cookies</button></div></div>'+
    '<div class="row" id="exportRow" hidden><div><h3>Detected password exports</h3><p id="exportNote"></p></div><div class="linkTools"><select id="loginExport" aria-label="Password export"></select><button id="useExport" class="outline primary">Import logins</button></div></div>'+
    '<p id="exportHelp"></p>'+
@@ -313,11 +313,11 @@ function refreshImport(s){
 function fetchRows(){
  send('rows',JSON.stringify([category,queryText,pageNo,folder]))
 }
-function showRows([kind,q,page,rows,more,dir]){
+function showRows([kind,q,page,rows,more,dir,children=[]]){
  if(!equal(dir,folder)||kind!==category||q!==queryText||page!==pageNo)return
  if(!rows.length&&pageNo){pageNo--;fetchRows();return}
  $('#list').replaceChildren()
- const folderCount=folderRows()
+ const folderCount=folderRows(children)
  if(!rows.length&&!folderCount)$('#list').textContent=queryText?'No matches.':({marks:'Use Ctrl+D to bookmark a page.',history:'Only imported history appears here.',tabs:'Import saved tabs from Settings.'})[kind]
  for(const [i,m] of rows){
   let el=document.createElement('div');el.className='row'

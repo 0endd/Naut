@@ -62,7 +62,7 @@ impl Popups {
                         args,
                         deferral,
                     });
-                    let _ = proxy.send_event(Msg::NewWindow);
+                    let _ = proxy.send_event(Msg::NewWindow(source));
                     Ok(())
                 })),
                 &mut token,
