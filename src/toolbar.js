@@ -164,6 +164,8 @@ function scheduleToolFit(){
   }
   toolLayout.automatic=auto
   more.hidden=!toolbarEditing&&!overflowIds().length
+  // Recompute the star's position and the page cutout after overflow settles.
+  if(menuAnchor?.dataset.op==='bookmark')$('.quickBookmark')?.place()
  })
 }
 function overflowIds(){

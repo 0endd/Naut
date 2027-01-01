@@ -30,19 +30,24 @@ fn run(view: &WebView, expr: &str) -> Result<serde_json::Value> {
     Ok(response["result"]["value"].clone())
 }
 
-fn baseline() -> Result<zip::ZipArchive<std::io::Cursor<Vec<u8>>>> {
+type Archive = zip::ZipArchive<std::io::Cursor<Vec<u8>>>;
+
+fn baseline() -> Result<(Archive, &'static str)> {
     let path = std::env::var_os("NAUT_BASELINE_ZIP")
-        .ok_or("Set NAUT_BASELINE_ZIP to the original local v0.2.6 source ZIP")?;
+        .ok_or("Set NAUT_BASELINE_ZIP to the original local or GitHub v0.2.6 source ZIP")?;
     let bytes = fs::read(path)?;
-    if Sha256::digest(&bytes)
+    let digest = Sha256::digest(&bytes)
         .iter()
         .map(|b| format!("{b:02X}"))
-        .collect::<String>()
-        != "C8997FDC493A56CCFDCE88DB2776995D5BEF0B9B3C5C1884BDDC1A55AE297D65"
-    {
-        return Err("Unexpected baseline archive".into());
-    }
-    Ok(zip::ZipArchive::new(std::io::Cursor::new(bytes))?)
+        .collect::<String>();
+    // Only run archived JavaScript from a verified source. The GitHub
+    // tag archive wraps the project in a versioned top-level directory.
+    let prefix = match digest.as_str() {
+        "C8997FDC493A56CCFDCE88DB2776995D5BEF0B9B3C5C1884BDDC1A55AE297D65" => "",
+        "63D76604663AFF3AD85D1B5F0E5E86824C0525DFE0E66F3CB08B8BA9A4E84E3C" => "Naut-0.2.6/",
+        _ => return Err("Unexpected baseline archive".into()),
+    };
+    Ok((zip::ZipArchive::new(std::io::Cursor::new(bytes))?, prefix))
 }
 
 const SETUP: &str = r#"(()=>{
@@ -96,13 +101,20 @@ const LAYOUT: &str = r#"(async()=>{
 #[test]
 #[ignore = "compare the current music player against the previous source archive"]
 fn compare_player_workload_and_layout() -> Result<()> {
-    let mut archive = baseline()?;
+    let (mut archive, prefix) = baseline()?;
     let mut read = |name: &str| -> Result<String> {
         let mut text = String::new();
-        archive.by_name(name)?.read_to_string(&mut text)?;
+        archive
+            .by_name(&format!("{prefix}{name}"))?
+            .read_to_string(&mut text)?;
         Ok(text)
     };
+    // Use the same explicit colours in both players. Archived builds only
+    // understand custom colour pairs and use purple for the active song.
     let prefs = Settings {
+        theme: "Custom".into(),
+        base_colour: "#000000".into(),
+        accent_colour: "#9257ff".into(),
         motion: false,
         ..Default::default()
     };

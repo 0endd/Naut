@@ -66,6 +66,7 @@ struct Layout {
     tools: Vec<Tool>,
     tabs: Vec<Slot>,
     bar: u32,
+    tab_rest: u32,
     top: u32,
     #[serde(rename = "box")]
     box_: u32,
@@ -315,12 +316,22 @@ fn fallback_icon(p: &mut sk::Pixmap, icon: BoxPx, site: &str, l: &Layout, text: 
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Label(BoxPx, u32, String, i32, bool);
+#[derive(Clone, Copy, PartialEq)]
+enum TabPart { Body, Media, Close }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Press {
+    Tab(usize, TabPart, i32),
+    Tool(usize),
+    Address,
+}
+
 struct Surface {
     owner: tearoff::Replies,
     layout: Layout,
     tabs: Vec<TabFace>,
     canvas: Canvas,
-    pressed: Option<(usize, i32)>,
+    pressed: Option<Press>,
     hover_sent: bool,
 }
 // Detached tabs share an event loop, but never a toolbar or an input target.
@@ -434,62 +445,73 @@ impl Surface {
             let _ = self.owner.send_event(Msg::Command(name.into(), arg.into()));
         };
         let hit = l.tabs.iter().position(|t| inside(t.r, x, y));
-        if msg == WM_LBUTTONDOWN {
-            self.pressed = hit.map(|i| (i, x));
-            if inside(l.drag, x, y) {
-                dispatch("drag", "")
+        let tool = l.tools.iter().find(|t| inside(t.r, x, y));
+        let target = if let Some(i) = hit {
+            let dx = l.tabs[i].r[2] - x;
+            let part = if dx <= l.px(30.) {
+                TabPart::Close
+            } else if self.tabs[i].media && dx <= l.px(58.) {
+                TabPart::Media
+            } else {
+                TabPart::Body
+            };
+            Some(Press::Tab(i, part, x))
+        } else if let Some(t) = tool {
+            (!t.disabled).then_some(Press::Tool(t.index))
+        } else {
+            inside(l.field, x, y).then_some(Press::Address)
+        };
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            self.pressed = target;
+            if target.is_none() && inside(l.drag, x, y) {
+                if msg == WM_LBUTTONDBLCLK {
+                    dispatch("max", "");
+                } else {
+                    dispatch("drag", &json!([x, y]).to_string());
+                }
             }
             return;
         }
-        if msg == WM_LBUTTONDBLCLK && inside(l.drag, x, y) {
-            dispatch("max", "");
-            return;
-        }
-        if msg == WM_LBUTTONUP
-            && let Some((from, initial)) = self.pressed
-            && (y < l.strip[1] - l.px(22.)
-                || y > l.strip[3] + l.px(32.)
-                || x < -l.px(24.)
-                || x > l.strip[2] + l.px(24.))
-        {
-            self.pressed = None;
-            if self.tabs.len() > 1
-                && l.tabs[from].r[2] - initial > l.px(if self.tabs[from].media { 58. } else { 30. })
-            {
-                dispatch("tearOff", &self.tabs[from].id.to_string());
+        // Capture delivers mouse-up even over a different control. A tab drag
+        // must never activate the window close button, a tool, or another tab's X.
+        if msg == WM_LBUTTONUP {
+            let Some(start) = self.pressed.take() else { return };
+            if let Press::Tab(from, part, initial) = start {
+                let id = self.tabs[from].id;
+                if part == TabPart::Body && (y < l.strip[1] - l.px(22.)
+                    || y > l.strip[3] + l.px(32.)
+                    || x < -l.px(24.) || x > l.strip[2] + l.px(24.))
+                {
+                    dispatch("tearOff", &id.to_string());
+                } else if let Some(Press::Tab(to, end, _)) = target {
+                    if from != to && part == TabPart::Body && (x - initial).abs() > l.px(5.) {
+                        dispatch("moveTab", &json!([id, to]).to_string());
+                    } else if from == to && part == end {
+                        let op = match part {
+                            TabPart::Body => "select",
+                            TabPart::Media => "toggleMedia",
+                            TabPart::Close => "close",
+                        };
+                        dispatch(op, &id.to_string());
+                    }
+                }
+                return;
             }
-            return;
+            if target != Some(start) { return; }
         }
         if let Some(i) = hit {
             let tab = &self.tabs[i];
             if msg == WM_MBUTTONUP {
-                dispatch("close", &i.to_string());
+                dispatch("close", &tab.id.to_string());
                 return;
             }
             if msg == WM_RBUTTONUP {
                 dispatch("nativeTabMenu", &tab.id.to_string());
                 return;
             }
-            if msg != WM_LBUTTONUP {
-                return;
-            }
-            if let Some((from, initial)) = self.pressed.take() {
-                if from != i && (x - initial).abs() > l.px(5.) {
-                    dispatch("moveTab", &json!([self.tabs[from].id, i]).to_string());
-                    return;
-                }
-                let dx = l.tabs[i].r[2] - x;
-                if dx <= l.px(30.) {
-                    dispatch("close", &i.to_string())
-                } else if tab.media && dx <= l.px(58.) {
-                    dispatch("toggleMedia", &tab.id.to_string())
-                } else {
-                    dispatch("select", &i.to_string())
-                }
-            }
             return;
         }
-        if let Some(tool) = l.tools.iter().find(|t| inside(t.r, x, y)) {
+        if let Some(tool) = tool {
             if tool.disabled {
                 return;
             }
@@ -605,7 +627,7 @@ unsafe extern "system" fn bar_proc(
                 }
             } else {
                 s.pointer(msg, x, y);
-                capture = msg == WM_LBUTTONDOWN && s.pressed.is_some();
+                capture = matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) && s.pressed.is_some();
             }
         });
         // Capture can synchronously notify a different Naut window.
@@ -685,6 +707,33 @@ impl Browser {
             let _ = self.ui.set_visible(true);
         }
     }
+    pub fn flush_deferred_icons(&self) {
+        let mut pending = self.deferred_icons.borrow_mut();
+        if !pending.is_empty() {
+            let batch = serde_json::to_string(&*pending).expect("icon origins");
+            if self.ui.evaluate_script(&format!("setIcons({batch})")).is_ok() {
+                pending.clear();
+            }
+        }
+    }
+    pub fn repaint_native_icon(&self, site: &str) -> bool {
+        let Some(host) = self.native.as_ref().filter(|h| h.active()) else { return false };
+        SURFACES.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let Some(s) = guard.get_mut(&(host.window.0 as isize)) else { return false };
+            if !s.layout.tools.iter().any(|t| t.glyph.as_ref().is_some_and(|g| g.site == site))
+                && !s.layout.tabs.iter().any(|t| icons::origin(&t.url).as_deref() == Some(site))
+            {
+                return true;
+            }
+            let Some(canvas) = Canvas::draw(&s.layout, &s.tabs, &self.icons.read().unwrap()) else {
+                return false;
+            };
+            s.canvas = canvas;
+            unsafe { let _ = InvalidateRect(Some(host.window), None, false); }
+            true
+        })
+    }
     pub fn end_native(&self) {
         if let Some(host) = &self.native
             && host.active()
@@ -693,6 +742,7 @@ impl Browser {
             wake(&self.ui);
             self.ui_low.set(false);
             if self.tray.is_none() {
+                self.flush_deferred_icons();
                 let _ = self.ui.set_visible(true);
                 self.render_frame(false);
             }
@@ -740,6 +790,11 @@ impl Browser {
                     .all(|(face, t)| face.matches(t))
             {
                 return false;
+            }
+            // A history callback can leave the URL, tab and both navigation
+            // buttons identical. The existing surface is already correct.
+            if previous == self.active {
+                return true;
             }
             s.layout.active = self.active;
             if !s
@@ -878,10 +933,19 @@ mod tests {
         tabs[0].playing = true;
         tabs[1].url = "https://www.youtube.com/".into();
         tabs[1].title = "YouTube".into();
-        let state = json!({"prefs":Settings::default(),"bar":true,"active":1,"tabs":tabs,"panel":"","revision":0,"muted":false,"counts":[1,0,0],"preview":[0,0,0],"status":"","stream":true,"ubo":true,"warning":""});
+        let prefs = Settings {
+            theme: "Custom".into(),
+            base_colour: "#121212".into(),
+            accent_colour: "#121212".into(),
+            motion: false,
+            ..Settings::default()
+        };
+        let state = json!({"prefs":prefs,"bar":true,"active":1,"tabs":tabs,"panel":"","revision":0,"muted":false,"counts":[1,0,0],"preview":[0,0,0],"status":"","stream":true,"ubo":true,"warning":""});
         let mut finished = false;
         let mut sleeping = false;
         let mut picker_point = None;
+        let mut tab_points = None;
+        let mut tab_actions = Vec::new();
         let end = Instant::now() + Duration::from_secs(10);
         events.run_return(|event,_,flow|{
             *flow=ControlFlow::WaitUntil(Instant::now()+Duration::from_millis(40));
@@ -890,7 +954,18 @@ mod tests {
                 sleeping=true;
                 // Click the search logo on the native bar before any Settings visit.
                 let pt = picker_point.expect("engine coordinates");
+                let (body, close) = tab_points.expect("tab coordinates");
                 unsafe {
+                    // A release over the X or engine badge is not a press there.
+                    for end in [close, pt] {
+                        let _ = SendMessageW(host.window, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(body));
+                        let _ = SendMessageW(host.window, WM_LBUTTONUP, None, Some(end));
+                    }
+                    for end in [body, close] {
+                        let _ = SendMessageW(host.window, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(end));
+                        let _ = SendMessageW(host.window, WM_LBUTTONUP, None, Some(end));
+                    }
+                    let _ = SendMessageW(host.window, WM_MBUTTONUP, None, Some(body));
                     let _ = SendMessageW(host.window, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(pt));
                     let _ = SendMessageW(host.window, WM_LBUTTONUP, None, Some(pt));
                 }
@@ -906,11 +981,18 @@ mod tests {
                         let mut layout=serde_json::from_str::<Layout>(&arg).expect("layout");
                         assert!(layout.matches(&tabs,1,dim,(HEADER_HEIGHT*parent.scale_factor()).round() as i32,parent.scale_factor()));
                         assert!(layout.tools.len()>10);
+                        assert_eq!(layout.top,0x131316);
+                        assert_eq!(layout.bar,0x050506);
+                        let rest = layout.tab_rest;
+                        assert!(layout.bar < layout.top && layout.top < rest);
                         let engine=layout.tools.iter().find_map(|b|b.engine.as_ref()).expect("engine badge");
                         assert_eq!(engine.name,"DuckDuckGo");
                         assert!(engine.badge[0]<engine.image[0]&&engine.image[2]<engine.badge[2]);
                         let [left, top, right, bottom] = engine.image;
                         picker_point = Some(LPARAM((((top+bottom)/2)<<16 | ((left+right)/2)) as isize));
+                        let [left, top, right, bottom] = layout.tabs[1].r;
+                        let point = |x| LPARAM((((top+bottom)/2)<<16 | x) as isize);
+                        tab_points = Some((point(left + layout.px(14.)), point(right - layout.px(12.))));
                         assert!(layout.tools.iter().any(|t|t.text=="Music"&&t.fits));
                         let faces:Vec<_>=tabs.iter().map(TabFace::from).collect();
                         let mut canvas=Canvas::draw(&layout,&faces,&icons::Icons::default()).unwrap();
@@ -924,6 +1006,17 @@ mod tests {
                             layout.active=next;
                             assert!(canvas.select(&layout,&faces,previous,&icons::Icons::default()));
                             let full=Canvas::draw(&layout,&faces,&icons::Icons::default()).unwrap();
+                            // The Windows DIB is already converted to BGRA.
+                            let colour = |x: i32, y: i32| {
+                                let px = canvas.pixels.pixel(x as u32, y as u32).unwrap();
+                                u32::from_be_bytes([0, px.blue(), px.green(), px.red()])
+                            };
+                            for (i, top, bottom) in [(next, layout.bar, layout.bar), (previous, rest, layout.top)] {
+                                let [x,y,_,b] = layout.tabs[i].r;
+                                let x = x + layout.px(15.);
+                                assert_eq!(colour(x, y + layout.px(2.)), top);
+                                assert_eq!(colour(x, b - 1), bottom);
+                            }
                             assert_eq!(canvas.labels,full.labels);
                             assert_eq!(canvas.titles,full.titles);
                             assert!(canvas.pixels.data()==full.pixels.data(),"tab switch changed a pixel versus full repaint");
@@ -939,7 +1032,9 @@ mod tests {
                         ui.set_visible(false).unwrap();
                         assert!(sleep_silent(&ui));
                     }
+                    "close" | "select" => tab_actions.push((op, arg)),
                     "nativeTool"=>{
+                        assert_eq!(tab_actions, [("select".into(), "2".into()), ("close".into(), "2".into()), ("close".into(), "2".into())]);
                         let (ticket,index,kind):(u64,usize,String)=serde_json::from_str(&arg).unwrap();
                         assert_eq!(kind,"left");
                         host.hide();
@@ -1012,8 +1107,11 @@ impl Canvas {
         if tab.unloaded {
             fg = mix(l.top, fg, 60);
         }
+        let fill = if selected { l.bar } else { l.tab_rest };
         if selected {
-            rect_fill(p, slot.r, l.bar, l.px(10.), true)
+            rect_fill(p, slot.r, fill, l.px(10.), true);
+        } else {
+            rect_fill(p, [x, y, r, b - l.px(3.)], fill, l.px(7.), false);
         }
         let square = |cx: i32, size: f64| {
             let n = l.px(size);
@@ -1053,7 +1151,7 @@ impl Canvas {
                 rect_fill(
                     p,
                     square(media, 22.),
-                    mix(if selected { l.bar } else { l.top }, l.accent, 13),
+                    mix(fill, l.accent, 13),
                     l.px(6.),
                     false,
                 );

@@ -118,17 +118,32 @@ pub fn load(path: &Path) -> Icons {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
-pub fn save(
+pub fn save_changed(
     path: &Path,
-    icons: &Icons,
+    icons: &SharedIcons,
     origins: &HashSet<String>,
     shortcuts: &HashSet<String>,
+    last: &mut Option<u64>,
 ) -> Result<()> {
-    let kept: BTreeMap<_, _> = icons
-        .iter()
-        .filter(|(k, _)| origins.contains(*k) || shortcuts.contains(*k))
-        .collect();
-    crate::save_json(path, &kept, false)
+    use std::hash::{Hash, Hasher};
+    // Hash references before copying. An unchanged bookmark order or an edit
+    // to a folder name must not duplicate the PNG data or rewrite the file.
+    let guard = icons.read().unwrap();
+    let selected = guard.iter()
+        .filter(|(k, _)| origins.contains(*k) || shortcuts.contains(*k));
+    let mut hasher = std::hash::DefaultHasher::new();
+    for pair in selected.clone() {
+        pair.hash(&mut hasher);
+    }
+    let fingerprint = hasher.finish();
+    if *last == Some(fingerprint) {
+        return Ok(());
+    }
+    let kept: Icons = selected.map(|(k, v)| (k.clone(), v.clone())).collect();
+    drop(guard);
+    crate::save_json(path, &kept, false)?;
+    *last = Some(fingerprint);
+    Ok(())
 }
 
 // Read icons only for bookmarked origins. No network lookups or provider API.
@@ -344,11 +359,15 @@ mod tests {
         };
         let index = crate::bookmarks::Index::new(&lib);
         assert_eq!(resolution(&icons["https://example.org"]), 64);
-        save(&file, &icons, index.origins(&lib), &HashSet::new())?;
+        let shared = SharedIcons::new(std::sync::RwLock::new(icons.clone()));
+        let mut last = None;
+        save_changed(&file, &shared, index.origins(&lib), &HashSet::new(), &mut last)?;
         assert_eq!(load(&file), icons);
-        save(&file, &icons, &HashSet::new(), index.origins(&lib))?;
+        // A second batch with the same durable subset must not even open a file.
+        save_changed(&root.path().join("missing").join(FILE), &shared,
+            &HashSet::new(), index.origins(&lib), &mut last)?;
         assert_eq!(load(&file), icons);
-        save(&file, &icons, &HashSet::new(), &HashSet::new())?;
+        save_changed(&file, &shared, &HashSet::new(), &HashSet::new(), &mut last)?;
         assert!(load(&file).is_empty());
         assert!(normalise(b"<svg/>").is_none());
         Ok(())

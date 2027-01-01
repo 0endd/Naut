@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 struct Snapshot {
     urls: Vec<String>,
     active: usize,
@@ -31,6 +31,13 @@ impl Snapshot {
         }
         snapshot
     }
+    fn write(&self, path: &Path) -> Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing session folder")?)?;
+        let bytes = zeroize::Zeroizing::new(serde_json::to_vec(self)?);
+        temp.write_all(&protect(&bytes, true)?)?;
+        temp.persist(path)?;
+        Ok(())
+    }
     fn read(path: &Path) -> Result<Self> {
         if fs::metadata(path)?.len() > 8 * 1024 * 1024 {
             return Err("Invalid checkpoint".into());
@@ -49,8 +56,18 @@ impl Snapshot {
     }
 }
 struct Previous {
+    action_id: u64,
     path: PathBuf,
     snapshot: Snapshot,
+}
+impl Previous {
+    fn new(path: PathBuf, snapshot: Snapshot) -> Self {
+        // A queued Restore or Forget must not follow a changing list position.
+        // Keep this ID local to the process and never expose checkpoint paths.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { action_id: NEXT.fetch_add(1, Ordering::Relaxed), path, snapshot }
+    }
 }
 
 pub struct Recovery {
@@ -109,7 +126,7 @@ impl Recovery {
                 if !enabled {
                     remove(&path)?;
                 } else if let Ok(snapshot) = Snapshot::read(&path) {
-                    self.previous.push(Previous { path, snapshot });
+                    self.previous.push(Previous::new(path, snapshot));
                 }
             }
         }
@@ -180,7 +197,7 @@ impl Recovery {
             remove(&path)?;
             return Err("This update session has expired.".into());
         }
-        self.previous.insert(0, Previous { path, snapshot });
+        self.previous.insert(0, Previous::new(path, snapshot));
         Ok(())
     }
     pub fn index_of(&self, token: &str) -> Option<usize> {
@@ -191,9 +208,12 @@ impl Recovery {
     pub fn is_empty(&self) -> bool {
         self.previous.is_empty()
     }
+    pub fn action_index(&self, id: u64) -> Option<usize> {
+        self.previous.iter().position(|entry| entry.action_id == id)
+    }
     pub fn summary(&self) -> serde_json::Value {
         serde_json::Value::Array(self.previous.iter().map(|entry|serde_json::json!({
-            "count":entry.snapshot.urls.len(),"clean":entry.snapshot.clean,"time":entry.snapshot.time
+            "id":entry.action_id,"count":entry.snapshot.urls.len(),"clean":entry.snapshot.clean,"time":entry.snapshot.time
         })).collect())
     }
     pub fn schedule(&mut self) {
@@ -215,17 +235,14 @@ impl Recovery {
         if next.urls.is_empty() {
             remove(&file)?
         } else {
-            let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
             next.time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&next)?);
-            temp.write_all(&protect(&bytes, true)?)?;
-            temp.persist(file)?;
+            next.write(&file)?;
             next.time = 0;
         }
         self.last = next;
         Ok(())
     }
-    pub fn forget(&mut self, index: usize) -> Result<()> {
+    fn forget(&mut self, index: usize) -> Result<()> {
         if let Some(prev) = self.previous.get(index) {
             remove(&prev.path)?;
             self.previous.remove(index);
@@ -235,6 +252,32 @@ impl Recovery {
 }
 
 impl Browser {
+    // A checkpoint may be listed in multiple windows under different action
+    // IDs. Update by path after the disk operation succeeds. A partial restore
+    // gets a new ID so a queued second click cannot act on the remaining tabs.
+    pub fn forget_session(&mut self, index: usize) -> Result<()> {
+        self.finish_session(index, None)
+    }
+    fn finish_session(&mut self, index: usize, remaining: Option<Snapshot>) -> Result<()> {
+        let Some(entry) = self.recovery.previous.get(index) else { return Ok(()) };
+        let path = entry.path.clone();
+        if let Some(snapshot) = &remaining {
+            snapshot.write(&path)?;
+        } else {
+            self.recovery.forget(index)?;
+        }
+        self.each_frame(|frame| {
+            let list = &mut frame.recovery.previous;
+            if let Some(i) = list.iter().position(|v| v.path == path) {
+                if let Some(snapshot) = &remaining {
+                    list[i] = Previous::new(path.clone(), snapshot.clone());
+                } else {
+                    list.remove(i);
+                }
+            }
+            Ok(())
+        })
+    }
     pub fn restore_session(&mut self, index: usize) -> Result<()> {
         let entry = self
             .recovery
@@ -242,12 +285,18 @@ impl Browser {
             .get(index)
             .ok_or("This session is no longer available.")?;
         if !entry.path.is_file() {
+            self.forget_session(index)?;
             return Err("This session was already restored or cleared.".into());
         }
         let mut tabs = vec![];
         let mut selected = 0;
+        let mut blocked = Snapshot {
+            clean: entry.snapshot.clean, time: entry.snapshot.time, ..Default::default()
+        };
         for (i, url) in entry.snapshot.urls.iter().enumerate() {
             if !self.policy.allows(url) {
+                if i <= entry.snapshot.active { blocked.active = blocked.urls.len(); }
+                blocked.urls.push(url.clone());
                 continue;
             }
             self.counter += 1;
@@ -276,13 +325,40 @@ impl Browser {
         };
         self.select_tab(first + selected, false);
         self.recovery.save(&self.tabs, self.active, false)?;
-        self.recovery.forget(index)
+        // Do not turn a one-time updater handoff into session history.
+        if !blocked.urls.is_empty() && self.recovery.current.is_some() {
+            self.finish_session(index, Some(blocked))?;
+            self.warning = "Some tabs stayed saved because your navigation settings blocked them.".into();
+            Ok(())
+        } else {
+            self.forget_session(index)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_session_action_does_not_target_the_next_checkpoint() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut recovery = Recovery::new(tmp.path());
+        for name in ["first", "second"] {
+            let mut tab = Tab::new(1);
+            tab.url = format!("https://{name}.invalid/");
+            let token = recovery.update_token(&[tab], 0)?.unwrap();
+            recovery.import_update(Some(&token))?;
+        }
+        let before = recovery.summary();
+        let removed = before[0]["id"].as_u64().unwrap();
+        let retained = before[1]["id"].as_u64().unwrap();
+        recovery.forget(recovery.action_index(removed).unwrap())?;
+        assert_eq!(recovery.action_index(removed), None);
+        assert_eq!(recovery.action_index(retained), Some(0));
+        assert!(recovery.previous[0].path.is_file());
+        assert_eq!(recovery.summary()[0], before[1]);
+        Ok(())
+    }
     #[test]
     fn update_restart_without_session_history() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -310,9 +386,17 @@ mod tests {
     #[test]
     #[ignore = "run the packaged browser with a temporary profile and a loopback site"]
     fn packaged_update_restart() -> Result<()> {
+        packaged_restart(false)
+    }
+    #[test]
+    #[ignore = "exercise real Windows maximize, restore and minimize on a temporary local page"]
+    fn packaged_video_resize() -> Result<()> {
+        packaged_restart(true)
+    }
+    fn packaged_restart(resize: bool) -> Result<()> {
         use std::io::Read;
         use windows::Win32::{
-            Foundation::{HWND, LPARAM},
+            Foundation::{HWND, LPARAM, RECT},
             UI::WindowsAndMessaging::*,
         };
         let root = tempfile::tempdir()?;
@@ -321,10 +405,11 @@ mod tests {
         let exe = root.path().join("naut.exe");
         fs::write(&exe, b"original")?;
         let staged = tempfile::NamedTempFile::new_in(root.path())?.into_temp_path();
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("target/release/naut.exe"),
-            &staged,
-        )?;
+        // The test runner lives in <target>/<profile>/deps, including when
+        // CARGO_TARGET_DIR points outside the project.
+        let runner = std::env::current_exe()?;
+        let target = runner.ancestors().nth(3).ok_or("Missing cargo target directory")?;
+        fs::copy(target.join("release/naut.exe"), &staged)?;
         crate::updater::install_staged(staged, &exe, crate::updater::CURRENT_VERSION)?;
         assert_eq!(fs::read(root.path().join("naut.exe.old"))?, b"original");
         let prefs = crate::Settings {
@@ -332,6 +417,7 @@ mod tests {
             zoom: 110,
             auto_update: false,
             background: false,
+            stream_border: false,
             startup_restore: false,
             recover_tabs: true,
             ublock: false,
@@ -386,6 +472,15 @@ mod tests {
         let start = Instant::now();
         let mut loaded = None;
         let mut native = false;
+        let mut viewport = (0, 0);
+        let mut step = 0;
+        let mut inset = None;
+        let mut changed = start;
+        let mut last_state = None;
+        let mut loads = 0;
+        // Toggle between normal and maximized. After the third toggle,
+        // minimize and restore the maximized window, then continue.
+        const TRANSITIONS: usize = 9;
         while start.elapsed() < Duration::from_secs(25) {
             if child.try_wait()?.is_some() {
                 break;
@@ -395,9 +490,32 @@ mod tests {
                 let mut b = [0u8; 2048];
                 let n = stream.read(&mut b).unwrap_or(0);
                 if b[..n].starts_with(b"GET /last ") {
-                    loaded = Some(Instant::now())
+                    loaded = Some(Instant::now());
+                    loads += 1;
                 }
-                let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Naut local restart check</title><p>Local test</p>");
+                if resize && let Some(pair) = b[..n].strip_prefix(b"GET /size/") {
+                    let data = String::from_utf8_lossy(pair);
+                    let mut fields = data.split(['/', ' ']).take(2).map(str::parse::<i32>);
+                    if let (Some(Ok(w)), Some(Ok(h))) = (fields.next(), fields.next()) {
+                        viewport = (w, h);
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                } else if resize {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n");
+                    // Sample the rendered box independently of the resize event.
+                    // Each report has its own URL, even for a return to the same size.
+                    let _ = stream.write_all(br#"<!doctype html><title>Naut video viewport</title>
+                      <style>video{position:fixed;inset:0;width:100vw;height:100vh}</style><video muted></video>
+                      <script>let seq=0
+                      setInterval(()=>{
+                        if(document.hidden)return
+                        const r=document.querySelector('video').getBoundingClientRect()
+                        const px=n=>Math.round(n*devicePixelRatio)
+                        fetch('/size/'+px(r.width)+'/'+px(r.height)+'/'+(++seq),{cache:'no-store'})
+                      },160)</script>"#);
+                } else {
+                    let _=stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Naut local restart check</title><p>Local test</p>");
+                }
             }
             unsafe {
                 let _ = EnumWindows(Some(find), LPARAM((&mut probe as *mut Probe) as isize));
@@ -408,7 +526,43 @@ mod tests {
                     native |= IsWindowVisible(bar).as_bool();
                 }
             }
-            if loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) && !old_file.is_file() {
+            if resize && !probe.window.is_invalid() && changed.elapsed() > Duration::from_millis(420) {
+                let window = probe.window;
+                let mut rect = RECT::default();
+                let iconic = unsafe { IsIconic(window) }.as_bool();
+                let max = unsafe { IsZoomed(window) }.as_bool();
+                if unsafe { GetClientRect(window, &mut rect) }.is_err() { break; }
+                let state = (step, max, iconic, rect.right, rect.bottom, viewport);
+                if last_state != Some(state) {
+                    last_state = Some(state);
+                    eprintln!("Step {step} maximized={max} minimized={iconic} client={}x{} video={viewport:?}", rect.right, rect.bottom);
+                }
+                if changed.elapsed() > Duration::from_secs(6) { break; }
+                let ready = if step == 4 {
+                    iconic
+                } else {
+                    !iconic && max == (step % 2 == 1) && viewport.1 > 0
+                        && (viewport.0 - rect.right).abs() <= 2
+                        && inset.is_none_or(|top: i32| (rect.bottom - viewport.1 - top).abs() <= 2)
+                };
+                if ready {
+                    inset.get_or_insert(rect.bottom - viewport.1);
+                    if step == TRANSITIONS {
+                        step += 1;
+                        break;
+                    }
+                    let sent = if step == 3 {
+                        unsafe { ShowWindowAsync(window, SW_MINIMIZE) }.as_bool()
+                    } else {
+                        crate::resize::toggle_maximize(window)
+                    };
+                    if !sent { break; }
+                    viewport = (0, 0);
+                    step += 1;
+                    changed = Instant::now();
+                }
+            }
+            if !resize && loaded.is_some_and(|t| t.elapsed() > Duration::from_secs(4)) && !old_file.is_file() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
@@ -434,6 +588,11 @@ mod tests {
         }
         assert!(child.wait()?.success());
         assert!(!old_file.exists() && loaded.is_some());
+        if resize {
+            assert_eq!(step, TRANSITIONS + 1);
+            assert!(viewport.1 > 0 && inset.is_some_and(|v| v > 0));
+            assert_eq!(loads, 1, "resize reloaded the page");
+        }
         let mut restored = Recovery::new(&data);
         restored.configure(true)?;
         let s = &restored.previous[0].snapshot;

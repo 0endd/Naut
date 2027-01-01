@@ -55,6 +55,8 @@ pub fn response(
     wry::http::Response::builder()
         .status(if contents.is_some() { 200 } else { 404 })
         .header("Content-Type", "image/jpeg")
+        // Only the isolated about:blank controls view registers this protocol.
+        .header("Access-Control-Allow-Origin", "null")
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(contents.unwrap_or_default().into())

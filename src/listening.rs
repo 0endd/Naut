@@ -4,7 +4,7 @@ use super::*;
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::{
-        ProcessStatus::{EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        ProcessStatus::{EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2},
         Threading::{
             GetCurrentProcess, GetCurrentProcessId, OpenProcess,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -214,6 +214,20 @@ impl Browser {
 }
 
 fn process_working_set_bytes(handle: HANDLE) -> u64 {
+    let (total, private) = resident_bytes(handle);
+    private.unwrap_or(total)
+}
+
+// Shared runtime pages can appear in many WebView working sets. Count
+// private resident bytes where supported, never private commit.
+pub(super) fn resident_bytes(handle: HANDLE) -> (u64, Option<u64>) {
+    let mut mem = PROCESS_MEMORY_COUNTERS_EX2::default();
+    mem.cb = std::mem::size_of_val(&mem) as u32;
+    if unsafe { GetProcessMemoryInfo(handle, (&raw mut mem).cast(), mem.cb) }.is_ok() {
+        let total = mem.WorkingSetSize as u64;
+        let private = mem.PrivateWorkingSetSize as u64;
+        return (total, (private > 0 && private <= total).then_some(private));
+    }
     let mut counters = PROCESS_MEMORY_COUNTERS {
         cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
         ..Default::default()
@@ -226,9 +240,9 @@ fn process_working_set_bytes(handle: HANDLE) -> u64 {
         )
     };
     if ok.is_ok() {
-        counters.WorkingSetSize as u64
+        (counters.WorkingSetSize as u64, None)
     } else {
-        0
+        (0, None)
     }
 }
 

@@ -66,7 +66,7 @@ impl Browser {
         self.prepare_at = None;
         self.resident_trim_at = None;
         self.clear_extension_panel();
-        self.tray_maximized = self.window.is_maximized();
+        self.tray_maximized = resize::maximized(self.hwnd());
         self.window.set_visible(false);
         tray.arm();
         self.tray = Some(tray);
@@ -117,7 +117,7 @@ impl Browser {
         self.park_at = None;
         self.tray_verify_at = None;
         self.painting.borrow_mut().clear();
-        resize::invalidate();
+        resize::invalidate(self.hwnd());
         unsafe {
             let _ = SendMessageW(self.hwnd(), WM_SETREDRAW, Some(WPARAM(1)), None);
         }
@@ -146,12 +146,7 @@ impl Browser {
                 tab.sleep_at = None;
             }
         }
-        if !self.deferred_icons.is_empty() {
-            let icons: Vec<_> = self.deferred_icons.drain().collect();
-            if let Ok(json) = serde_json::to_string(&icons) {
-                let _ = self.ui.evaluate_script(&format!("setIcons({json})"));
-            }
-        }
+        self.flush_deferred_icons();
         self.sync_border();
         self.select_tab(self.active, false);
         self.layout();

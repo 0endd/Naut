@@ -9,12 +9,15 @@
  // Keep the first screen eager. Chromium decides when to fetch later
  // thumbnails, so fast scrolling needs no per-card visibility callbacks.
  if(youtube&&'loading' in HTMLImageElement.prototype){
-  let grid,timer
+  let current,timer,watch=false
   const selector='yt-thumbnail-view-model img,ytd-thumbnail img,.ytThumbnailViewModelImage img,yt-avatar-shape img,yt-img-shadow#avatar img'
+  const mediaSelector=selector+',:is('+ytPreview+') video'
   const pending=new Set()
   let frame=0
   function retryCards(){
    frame=0
+   const grid=current?.deref()
+   if(!grid?.isConnected){pending.clear();return}
    for(const ref of pending){
     const node=ref.deref()
     if(grid&&node?.parentElement===grid)prepare(node,false)
@@ -22,43 +25,62 @@
    pending.clear()
   }
   function prepare(card,retry=true){
-   if(card.localName!=='ytd-rich-item-renderer')return
-   const thumbs=card.querySelectorAll(selector)
+   if(card.localName!=='ytd-rich-item-renderer'&&
+      !(watch&&card.matches('ytd-compact-video-renderer,yt-lockup-view-model')))return
+   // One scoped pass per card. Leave playing videos, explicit preload
+   // policies and the first screen under the site's control.
+   const thumbs=card.querySelectorAll(watch?selector:mediaSelector)
    // A renderer can be inserted one task before its thumbnail. Check once
    // at the next paint instead of observing every change inside the card.
-   if(!thumbs.length&&retry){
+   // A hidden tab can go a long time without an animation frame.
+   if(retry&&pending.size<256&&(!thumbs.length||thumbs[0] instanceof HTMLVideoElement)){
     pending.add(new WeakRef(card))
     if(!frame)frame=requestAnimationFrame(retryCards)
    }
    for(const img of thumbs){
+    if(img instanceof HTMLVideoElement){
+     if(img.paused&&img.muted&&!img.controls&&!img.autoplay&&!img.srcObject&&
+        !img.hasAttribute('preload')&&img.readyState===0&&!interacted.has(img))img.preload='none'
+     continue
+    }
     if(img.hasAttribute('loading')||img.fetchPriority==='high'||img.complete&&img.naturalWidth)continue
     img.loading='lazy'
+    if(!img.hasAttribute('fetchpriority'))img.fetchPriority='low'
     if(!img.hasAttribute('decoding'))img.decoding='async'
    }
   }
   const changes=new MutationObserver(records=>{
-   if(!grid||grid.childElementCount<=12)return
+   const grid=records[0].target
+   if(!grid.isConnected||grid.childElementCount<=12)return
    // A feed often adds a batch of cards at once. Only the initial twelve
    // need a position check, regardless of how far the user has scrolled.
    const eager=new Set()
    for(let i=0;i<12;i++)eager.add(grid.children[i])
    for(const record of records)for(const card of record.addedNodes){
-    if(card.parentNode===grid&&!eager.has(card))prepare(card)
+    if(card.nodeType===1&&card.parentNode===grid&&!eager.has(card))prepare(card)
    }
   })
   function bind(retries=0){
    clearTimeout(timer)
    const feed=location.pathname==='/'||/^\/feed(?:\/|$)/.test(location.pathname)||
     /^\/(?:@[^/]+|(?:channel|c|user)\/[^/]+)\/(?:videos|streams)\/?$/.test(location.pathname)
-   const next=feed?document.querySelector('ytd-browse:not([hidden]) ytd-rich-grid-renderer > #contents'):null
-   if(feed&&!next&&retries)timer=setTimeout(()=>bind(retries-1),400)
-   if(next===grid)return
+   // On watch pages only consider the recommendation list. Never
+   // observe the player, its overlays, live chat or comment threads.
+   watch=location.pathname==='/watch'
+   let next=feed?document.querySelector('ytd-browse:not([hidden]) ytd-rich-grid-renderer > #contents'):null
+   if(watch){
+    const list=document.querySelector('ytd-watch-flexy:not([hidden]) #related ytd-watch-next-secondary-results-renderer #items')
+    next=list?.querySelector(':scope > ytd-item-section-renderer > #contents')||list
+   }
+   if((feed||watch)&&!next&&retries)timer=setTimeout(()=>bind(retries-1),400)
+   if(next&&next===current?.deref())return
    changes.disconnect()
    pending.clear()
-   grid=next
-   if(!grid)return
-   changes.observe(grid,{childList:true})
-   for(let i=12;i<grid.children.length;i++)prepare(grid.children[i])
+   // Avoid pinning a removed results tree during in-page navigation.
+   current=next&&new WeakRef(next)
+   if(!next)return
+   changes.observe(next,{childList:true})
+   for(let i=12;i<next.children.length;i++)prepare(next.children[i])
   }
   const refresh=()=>bind(4)
   document.addEventListener('yt-navigate-finish',refresh)
@@ -119,7 +141,7 @@
   const v=e.target
   if(!(v instanceof HTMLVideoElement)||v.paused||!preview(v))return
   if(watching.has(v)&&!paused.has(v))return
-  observer??=new IntersectionObserver(visibility,{rootMargin:'64px 0px'})
+  observer??=new IntersectionObserver(visibility,{rootMargin:youtube?'0px':'64px 0px'})
   watching.add(v)
   paused.delete(v)
   observer.unobserve(v)

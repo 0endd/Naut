@@ -299,6 +299,9 @@ fn disk_completion_requires_new_stable_released_final_file() -> Result<()> {
 }
 
 struct Transfer {
+    // Dropping an earlier WebView2 operation during a retry can stop state
+    // notifications for its replacement. Release these handles on completion.
+    earlier: RefCell<Vec<ICoreWebView2DownloadOperation>>,
     started: SystemTime,
     fallback_path: PathBuf,
     initial_total: i64,
@@ -326,7 +329,44 @@ struct Entry {
     kind: EntryKind,
     recorded_at: Arc<AtomicU64>,
 }
+
+// Interrupted is not necessarily terminal. Only ask WebView2 about resume
+// support for failures, never for every completed item in the toolbar path.
+fn keep_transfer(status: &str, can_resume: impl FnOnce() -> bool) -> bool {
+    match status {
+        "Downloading" | "Paused" | "Extracting" => true,
+        "Interrupted" | "Network error" => can_resume(),
+        _ => false,
+    }
+}
+
+#[test]
+fn clearing_history_keeps_resumable_transfers_only() {
+    for status in ["Network error", "Interrupted"] {
+        assert!(keep_transfer(status, || true));
+        assert!(!keep_transfer(status, || false));
+    }
+    for status in ["Downloading", "Paused", "Extracting"] {
+        assert!(keep_transfer(status, || unreachable!()));
+    }
+    for status in ["Complete", "Saved on disk", "Blocked", "Cancelled", "Stopped", "Extract failed"] {
+        assert!(!keep_transfer(status, || unreachable!()));
+    }
+}
+
 impl Entry {
+    fn can_resume(&self, status: &str) -> bool {
+        if !matches!(status, "Paused" | "Interrupted" | "Network error") {
+            return false;
+        }
+        let Some(t) = self.transfer() else { return false };
+        let mut flag = windows::core::BOOL::default();
+        unsafe { t.op.CanResume(&mut flag) }.is_ok() && flag.as_bool()
+    }
+    fn unfinished(&self) -> bool {
+        let status = self.status();
+        keep_transfer(status, || self.can_resume(status))
+    }
     fn transfer(&self) -> Option<&Transfer> {
         match &self.kind {
             EntryKind::Transfer(t) => Some(t),
@@ -427,6 +467,7 @@ impl Entry {
         };
         unsafe {
             if t.op.State(&mut state).is_err() {
+                t.earlier.borrow_mut().clear();
                 return if t.disk.saved.get() {
                     extract_or("Saved on disk")
                 } else {
@@ -434,10 +475,12 @@ impl Entry {
                 };
             }
             if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                t.earlier.borrow_mut().clear();
                 return extract_or("Complete");
             }
             if state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
                 return if self.saved_on_disk() {
+                    t.earlier.borrow_mut().clear();
                     extract_or("Saved on disk")
                 } else {
                     "Downloading"
@@ -445,6 +488,7 @@ impl Entry {
             }
             if t.op.InterruptReason(&mut reason).is_ok() {
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                    t.earlier.borrow_mut().clear();
                     return "Cancelled";
                 }
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
@@ -454,6 +498,7 @@ impl Entry {
                     || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED
                     || reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS
                 {
+                    t.earlier.borrow_mut().clear();
                     return "Blocked";
                 }
                 if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED
@@ -485,10 +530,7 @@ impl Entry {
         if self.pending_action(status).is_some() {
             return Ok(());
         }
-        let mut resumable = windows::core::BOOL::default();
-        let resume = matches!(status, "Paused" | "Interrupted" | "Network error")
-            && unsafe { t.op.CanResume(&mut resumable) }.is_ok()
-            && resumable.as_bool();
+        let resume = self.can_resume(status);
         let (result, label) = unsafe {
             match cmd {
                 "cancel" if status == "Downloading" || status == "Paused" || resume => {
@@ -537,14 +579,12 @@ impl Entry {
         match &self.kind {
             EntryKind::Transfer(t) => {
                 let (mut total, mut bytes) = (t.initial_total, 0i64);
-                let mut res = windows::core::BOOL::default();
                 unsafe {
                     let mut live_total = 0i64;
                     if t.op.TotalBytesToReceive(&mut live_total).is_ok() && live_total > 0 {
                         total = live_total;
                     }
                     let _ = t.op.BytesReceived(&mut bytes);
-                    if include_resume { let _ = t.op.CanResume(&mut res); }
                 }
                 if t.disk.saved.get() {
                     let saved = t.disk.confirmed_bytes.get() as i64;
@@ -564,7 +604,7 @@ impl Entry {
                         };
                     }
                 }
-                (total, bytes, res.as_bool())
+                (total, bytes, include_resume && self.can_resume(status))
             }
             EntryKind::Blocked => (0, 0, false),
             EntryKind::SentToIdm { total } => (*total, (*total).max(0), false),
@@ -636,8 +676,11 @@ pub struct Downloads {
 
 impl Downloads {
     pub fn transferring(&self, source: u64) -> bool {
-        self.items.borrow().iter().any(|e| e.source == source
-            && matches!(e.status(), "Downloading" | "Paused"))
+        self.items.borrow().iter().any(|e| {
+            if e.source != source { return false; }
+            let status = e.status();
+            status != "Extracting" && keep_transfer(status, || e.can_resume(status))
+        })
     }
     pub fn hold_popup(&self, source: u64, view: WebView) {
         if self.transferring(source) {
@@ -648,12 +691,7 @@ impl Downloads {
         self.hosts.borrow_mut().retain(|(id, _)| self.transferring(*id));
     }
     pub fn busy(&self) -> bool {
-        self.items.borrow().iter().any(|d| {
-            matches!(
-                d.status(),
-                "Downloading" | "Paused" | "Interrupted" | "Extracting"
-            )
-        })
+        self.items.borrow().iter().any(Entry::unfinished)
     }
     pub fn prune_older_than(&self, now: u64, max_age_secs: u64) -> bool {
         let mut items = self.items.borrow_mut();
@@ -717,9 +755,7 @@ impl Downloads {
                         let push_entry = |list: &mut VecDeque<Entry>, entry: Entry| {
                             list.push_front(entry);
                             if list.len() > 30
-                                && let Some(i) = list.iter().rposition(|e| {
-                                    !matches!(e.status(), "Downloading" | "Paused" | "Extracting")
-                                })
+                                && let Some(i) = list.iter().rposition(|e| !e.unfinished())
                             {
                                 list.remove(i);
                             }
@@ -775,8 +811,32 @@ impl Downloads {
                             );
                             return Ok(());
                         }
+                        // A retry can supply a new operation while the previous
+                        // one still reports Downloading. Keep the row, replace
+                        // its controls, and never merge by URL or filename alone.
+                        let destination = PathBuf::from(&file_path);
+                        let retry = items.borrow().iter().find_map(|entry| {
+                            let previous = entry.transfer()?;
+                            if entry.source != source || entry.uri != uri || uri.is_empty()
+                                || !destination.is_absolute()
+                                || previous.fallback_path != destination
+                                || entry.path().ok().as_ref() != Some(&destination)
+                            {
+                                return None;
+                            }
+                            let status = entry.status();
+                            if status == "Extracting" || !keep_transfer(status, || entry.can_resume(status)) {
+                                return None;
+                            }
+                            Some((entry.id, previous.started, previous.extract_triggered.clone()))
+                        });
                         let extract = Arc::new(Mutex::new(ExtractState::Idle));
-                        let extract_triggered = Arc::new(AtomicBool::new(false));
+                        let replacing = retry.is_some();
+                        let (id, started, extract_triggered) = retry.unwrap_or_else(|| (
+                            NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed),
+                            started,
+                            Arc::new(AtomicBool::new(false)),
+                        ));
                         let recorded_at = Arc::new(AtomicU64::new(now_secs()));
                         {
                             let notify_bytes = proxy.clone();
@@ -868,30 +928,38 @@ impl Downloads {
                                 &mut state_token,
                             );
                         }
-                        let id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
-                        push_entry(
-                            &mut items.borrow_mut(),
-                            Entry {
-                                source,
-                                id,
-                                fallback_name: name.clone(),
-                                uri,
-                                kind: EntryKind::Transfer(Box::new(Transfer {
-                                    started,
-                                    fallback_path: PathBuf::from(&file_path),
-                                    initial_total: total,
-                                    disk: DiskCheck::default(),
-                                    pending: Cell::new(None),
-                                    op,
-                                    extract,
-                                    extract_triggered,
-                                    winrar: winrar.clone(),
-                                    protection: protection.clone(),
-                                    notify: proxy.clone(),
-                                })),
-                                recorded_at,
-                            },
-                        );
+                        let entry = Entry {
+                            source,
+                            id,
+                            fallback_name: name.clone(),
+                            uri,
+                            kind: EntryKind::Transfer(Box::new(Transfer {
+                                earlier: RefCell::new(Vec::new()),
+                                started,
+                                fallback_path: destination,
+                                initial_total: total,
+                                disk: DiskCheck::default(),
+                                pending: Cell::new(None),
+                                op,
+                                extract,
+                                extract_triggered,
+                                winrar: winrar.clone(),
+                                protection: protection.clone(),
+                                notify: proxy.clone(),
+                            })),
+                            recorded_at,
+                        };
+                        if replacing && let Some(old) = items.borrow_mut().iter_mut().find(|row| row.id == id) {
+                            if let (Some(prior), Some(next)) = (old.transfer(), entry.transfer()) {
+                                let mut ops = prior.earlier.take();
+                                ops.push(prior.op.clone());
+                                next.earlier.replace(ops);
+                            }
+                            *old = entry;
+                            let _ = proxy.send_event(Msg::DownloadUpdated);
+                            return Ok(());
+                        }
+                        push_entry(&mut items.borrow_mut(), entry);
                         send(
                             &proxy,
                             "downloadStarted",
@@ -921,15 +989,11 @@ impl Downloads {
         if action == "clear" {
             self.items
                 .borrow_mut()
-                .retain(|e| matches!(e.status(), "Downloading" | "Paused" | "Extracting"));
+                .retain(Entry::unfinished);
         }
         if let Some(id) = action.strip_prefix("forget:") {
             let id: u64 = id.parse()?;
-            self.items.borrow_mut().retain(|e| {
-                e.id != id
-                    || matches!(e.status(), "Downloading" | "Paused" | "Extracting")
-                    || e.summary()["resume"] == true
-            });
+            self.items.borrow_mut().retain(|e| e.id != id || e.unfinished());
         }
         if let Some(id) = action.strip_prefix("delete:") {
             let id: u64 = id.parse()?;
@@ -1331,6 +1395,88 @@ pub fn verify_popup_redirect(
     );
     assert_eq!(std::fs::metadata(&target)?.len() as usize, expected_len);
     Ok(())
+}
+
+#[test]
+#[ignore = "interrupt and resume a loopback download in a disposable WebView2 profile"]
+fn interrupted_transfer_survives_clear() -> Result<()> {
+    use std::{io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
+    use tao::{event_loop::EventLoopBuilder, platform::windows::EventLoopBuilderExtWindows, window::WindowBuilder};
+    use wry::{WebContext, WebViewBuilder};
+    let temp = tempfile::tempdir()?;
+    let target = temp.path().join("resume.txt");
+    let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let mut ctx = WebContext::new(Some(temp.path().join("Runtime")));
+    let web = WebViewBuilder::new_with_web_context(&mut ctx).with_visible(false).build_as_child(&parent)?;
+    test_destination(&web, &target)?;
+    let list = Downloads::default();
+    list.observe(&web, events.create_proxy(), 1, false, None, None, Protection::new(true))?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    server.set_nonblocking(true)?;
+    let addr = server.local_addr()?;
+    let allow_finish = Arc::new(AtomicBool::new(false));
+    let ready = allow_finish.clone();
+    const SIZE: usize = 512 * 1024;
+    let worker = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(20);
+        let content = vec![b'Q'; SIZE];
+        while Instant::now() < until {
+            let Ok((mut socket, _)) = server.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let _ = socket.set_nonblocking(false);
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buffer = [0; 4096];
+            let n = socket.read(&mut buffer).unwrap_or(0);
+            let headers = String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase();
+            if !headers.starts_with("get /resume.txt ") { continue; }
+            let start = headers.lines().find_map(|line| line.strip_prefix("range: bytes="))
+                .and_then(|v| v.split_once('-')?.0.parse::<usize>().ok()).unwrap_or(0);
+            if start >= SIZE { continue; }
+            let finish = ready.load(Ordering::Relaxed);
+            let response = if start == 0 { "200 OK".into() } else {
+                format!("206 Partial Content\r\nContent-Range: bytes {start}-{}/{SIZE}", SIZE - 1)
+            };
+            let _ = write!(socket, "HTTP/1.1 {response}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"test\"\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=\"resume.txt\"\r\nConnection: close\r\n\r\n", SIZE - start);
+            let end = if finish { SIZE } else { (start + 32768).min(SIZE - 1) };
+            if socket.write_all(&content[start..end]).is_ok() && finish { return Some(start); }
+        }
+        None
+    });
+    web.load_url(&format!("http://{addr}/resume.txt"))?;
+    let mut resumed = false;
+    let mut original_id = None;
+    let until = Instant::now() + Duration::from_secs(18);
+    while Instant::now() < until {
+        let (tx, rx) = std::sync::mpsc::channel();
+        web.evaluate_script_with_callback("1", move |_| { let _ = tx.send(()); })?;
+        webview2_com::wait_with_pump(rx)?;
+        let summary = list.items.borrow().front().map(Entry::summary);
+        if let Some(row) = summary {
+            assert_eq!(*original_id.get_or_insert(row["id"].as_u64().unwrap()), row["id"]);
+            if !resumed && row["resume"] == true {
+                list.update(&web, "clear")?;
+                assert!(list.transferring(1) && list.busy());
+                let rows: Vec<_> = list.items.borrow().iter().map(Entry::summary).collect();
+                assert_eq!(rows.len(), 1, "unexpected attempts {rows:?}");
+                allow_finish.store(true, Ordering::Relaxed);
+                list.update(&web, &format!("resume:{}", row["id"]))?;
+                resumed = true;
+            } else if resumed && row["status"] == "Complete" {
+                assert!(worker.join().unwrap().is_some_and(|start| start > 0));
+                assert_eq!(list.items.borrow().len(), 1);
+                assert!(list.items.borrow()[0].transfer().unwrap().earlier.borrow().is_empty());
+                assert_eq!(std::fs::read(&target)?, vec![b'Q'; SIZE]);
+                list.update(&web, "clear")?;
+                assert!(list.items.borrow().is_empty());
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    Err(format!("Download failed to resume: {:?}", list.items.borrow().front().map(Entry::summary)).into())
 }
 
 #[cfg(test)]

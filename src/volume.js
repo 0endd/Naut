@@ -18,7 +18,21 @@
     const Ctx=win.AudioContext||win.webkitAudioContext
     if(!Ctx)return null
     try{
+     // Protected media and cross-origin streams without CORS can turn
+     // silent if permanently attached to a MediaElementAudioSourceNode.
+     if(media.mediaKeys||media.srcObject)return null
+     const url=media.currentSrc||media.src
+     if(url&&!media.crossOrigin){
+      const source=new URL(url,doc.baseURI)
+      if(source.protocol!=='data:'&&source.origin!==win.location.origin)return null
+     }
      audioCtx??=new Ctx()
+     if(audioCtx.state==='suspended'){
+      audioCtx.resume().then(()=>{
+       if(factor>1&&!media.paused&&audioCtx.state==='running')adjust(media)
+      }).catch(()=>{})
+      return null
+     }
      const src=audioCtx.createMediaElementSource(media)
      const node=audioCtx.createGain()
      src.connect(node).connect(audioCtx.destination)
@@ -105,6 +119,12 @@
       Object.defineProperty(proto,'volume',volume)
      delete doc[key]
     }
+   }
+   // Pop-out controls edit the source level. Reading the scaled output
+   // back as input would apply the master gain again on every unmute.
+   update.sourceLevel=media=>{
+    const entry=originals.get(media)
+    return entry&&Math.abs(media.volume-entry.last)<=.00001?entry.base:media.volume
    }
    doc[key]=update
    update(gain)

@@ -80,7 +80,6 @@ function initRestorePrompt(){
  const prompt=document.createElement('button')
  prompt.id='restorePrompt'
  prompt.hidden=true
- prompt.onclick=()=>send('restoreSession',0)
  $('#home').append(prompt)
 }
 function syncSessions(s){
@@ -91,6 +90,7 @@ function syncSessions(s){
  sessionKey=key
  const prompt=$('#restorePrompt')
  prompt.hidden=!entries.length||!!tab.private||!!tab.url
+ prompt.onclick=prompt.hidden?null:()=>send('restoreSession',entries[0].id)
  if(!prompt.hidden){
   const {count,clean,time}=entries[0]
   prompt.textContent=(clean?'Restore ':'Recover ')+count+(count===1?' tab':' tabs')
@@ -102,7 +102,7 @@ function syncSessions(s){
  const list=$('#savedSessions')
  list.hidden=!enabled||!entries.length
  list.replaceChildren()
- entries.forEach(({count,clean,time},index)=>{
+ entries.forEach(({id,count,clean,time})=>{
   const title=count+(count===1?' tab':' tabs'),label=clean?'Previous session':'Unexpected shutdown'
   const date=new Date(time).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
   const row=document.createElement('div')
@@ -110,8 +110,8 @@ function syncSessions(s){
   row.innerHTML='<div><h3></h3><p></p></div><div class="wallActions"><button class="outline">Restore</button><button class="outline">Forget</button></div>'
   row.querySelector('h3').textContent=title+' · '+label
   row.querySelector('p').textContent=date
-  row.querySelector('button').onclick=()=>send('restoreSession',index)
-  row.querySelector('button:last-child').onclick=()=>send('forgetSession',index)
+  row.querySelector('button').onclick=()=>send('restoreSession',id)
+  row.querySelector('button:last-child').onclick=()=>send('forgetSession',id)
   list.append(row)
  })
 }

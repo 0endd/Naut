@@ -116,7 +116,7 @@ pub(super) fn controls(
         );
     }
     controls::install_edit_menu(&ui)?;
-    window_shortcuts(&ui, proxy.clone(), 0, bindings.clone(), Some(id))?;
+    shortcuts(&ui, proxy.clone(), ShortcutTarget::Window(id), bindings.clone())?;
     Ok((ui, allow_ui_load))
 }
 
@@ -168,6 +168,7 @@ frame_state! {
     menu_holes: std::cell::RefCell<Vec<[i32; 4]>>,
     clipped: std::cell::Cell<bool>,
     ui_low: std::cell::Cell<bool>,
+    deferred_icons: std::cell::RefCell<std::collections::HashSet<String>>,
     native: Option<native_bar::Host>,
     ui: WebView,
     window: std::rc::Rc<Window>,
@@ -178,6 +179,7 @@ frame_state! {
     pending_protocol: Option<(u64, u64, String)>,
     memory_watch_at: Option<Instant>,
     resident_trim_at: Option<Instant>,
+    resize_check_at: Option<Instant>,
     startup_cleanup: Option<Instant>,
     unloaded_origin: Option<(bool, url::Origin)>,
     last_shared_cleanup: Option<Instant>,
@@ -206,8 +208,10 @@ impl Browser {
         self.end_native();
         let current = self.active;
         if prefs.zoom != self.prefs.zoom {
-            for t in &mut self.tabs {
+            for (i, t) in self.tabs.iter_mut().enumerate() {
                 t.zoom = prefs.zoom;
+                t.pending_zoom = i != current && t.reduced && t.page.is_some();
+                if t.pending_zoom { continue; }
                 if let Some(page) = &t.page {
                     page.zoom(prefs.zoom as f64 / 100.)?;
                 }
@@ -271,8 +275,16 @@ impl Browser {
         if !prefs.devtools && self.prefs.devtools {
             self.close_inspector();
         }
+        if self.prefs.saver && !prefs.saver {
+            for t in &mut self.tabs { t.apply_display_changes(); }
+        }
         if self.prefs.dark_sites != prefs.dark_sites {
-            for tab in &self.tabs {
+            for (i, tab) in self.tabs.iter_mut().enumerate() {
+                if i != current && tab.reduced && tab.page.is_some() {
+                    tab.pending_dark = Some(prefs.dark_sites);
+                    continue;
+                }
+                tab.pending_dark = None;
                 if let Some(view) = &tab.page {
                     privacy::dark(view, prefs.dark_sites)?
                 }
@@ -375,12 +387,15 @@ impl Browser {
                 Msg::StoreReady(_) => self.store_install.as_ref()?.0,
                 Msg::DevicePrompt => self.devices.first_tab()?,
                 Msg::StoreRequest(id, _)
-                | Msg::ExternalProtocol(id, _)
                 | Msg::Icon(id, ..)
                 | Msg::Shortcut(id, _)
                 | Msg::Colour(id, ..)
                 | Msg::PipProbe(id, ..)
                 | Msg::MinVideo(id, ..)
+                | Msg::LinkStart(id)
+                | Msg::PageExited(id, _)
+                | Msg::PageStalled(id, _)
+                | Msg::PageResponded(id, _)
                 | Msg::Document(id)
                 | Msg::Audio(id, _)
                 | Msg::FullScreen(id, _)
@@ -390,6 +405,7 @@ impl Browser {
                 | Msg::IdleCheck(id, ..)
                 | Msg::NewWindow(id)
                 | Msg::Changed(id, _)
+                | Msg::HistoryButtons(id)
                 | Msg::Title(id, _)
                 | Msg::Loading(id, _) => *id,
                 _ => return None,
@@ -472,6 +488,53 @@ impl Browser {
         ));
     }
 
+    // Both tab strips use the visible top-level HWND. Looking at the real
+    // window under the cursor handles overlapping windows and mixed DPI.
+    pub(super) fn drop_window(&self) -> Option<usize> {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        let root = unsafe {
+            GetCursorPos(&mut point).ok()?;
+            GetAncestor(WindowFromPoint(point), GA_ROOT)
+        };
+        self.windows.iter().position(|w| {
+            HWND(w.window.hwnd() as _) == root && !w.window.is_minimized()
+        })
+    }
+
+    pub(super) fn merge_tab(&mut self, id: u64, dest: usize) -> Result<bool> {
+        let Some(index) = self.tabs.iter().position(|t| t.id == id) else { return Ok(false) };
+        let target = self.windows[dest].window.clone();
+        let hwnd = HWND(target.hwnd() as _);
+        if privacy::protected(self.hwnd()) && !privacy::protected(hwnd) {
+            return Err("Enable capture protection in the destination window first.".into());
+        }
+        self.end_native();
+        let tab = self.take_for_window(index, &target)?;
+        let empty = self.tabs.is_empty();
+        if empty {
+            // close_frame can fail while saving. Leave a valid empty window
+            // in that case and keep the already transferred tab in its owner.
+            let blank = self.new_tab(self.incognito);
+            self.tabs.push(blank);
+        }
+        self.select_tab(self.active, false);
+        self.recovery.schedule();
+        self.switch_frame(dest);
+        let next = self.tabs.len();
+        if let Err(e) = tab.adjust_volume(self.muted, self.prefs.master_volume) {
+            self.warning = format!("Could not apply window volume. {e}");
+        }
+        self.tabs.push(tab);
+        self.select_tab(next, false);
+        self.schedule_resize_check();
+        self.schedule_video_poll();
+        self.recovery.schedule();
+        self.activate_window();
+        self.focus();
+        self.switch_frame(dest);
+        Ok(empty)
+    }
+
     pub(super) fn detach_tab(
         &mut self,
         target: &EventLoopWindowTarget<Msg>,
@@ -491,7 +554,7 @@ impl Browser {
         }
         let window = Rc::new(builder(self.incognito).build(target)?);
         let hwnd = HWND(window.hwnd() as _);
-        frame_style(hwnd);
+        frame_style(hwnd, &self.prefs);
         if privacy::protected(self.hwnd()) && !privacy::capture(hwnd, true) {
             return Err("Could not keep capture protection in the new window.".into());
         }
@@ -547,6 +610,7 @@ impl Browser {
             menu_holes: Default::default(),
             clipped: Default::default(),
             ui_low: Default::default(),
+            deferred_icons: Default::default(),
             native,
             ui: ui,
             window: window,
@@ -557,6 +621,7 @@ impl Browser {
             pending_protocol: Default::default(),
             memory_watch_at: Default::default(),
             resident_trim_at: Default::default(),
+            resize_check_at: None,
             startup_cleanup: Default::default(),
             unloaded_origin: Default::default(),
             last_shared_cleanup: Default::default(),
@@ -564,6 +629,26 @@ impl Browser {
             startup: Default::default(),
         };
         position(&frame.window, &self.window);
+        let tab = self.take_for_window(index, &frame.window)?;
+        frame.tabs.push(tab);
+        self.windows.push(frame);
+        let child = self.windows.len() - 1;
+        self.select_tab(self.active, false);
+        self.recovery.schedule();
+        self.render();
+        self.switch_frame(child);
+        resize::install(hwnd, Some(self.proxy.clone()));
+        self.sync_border();
+        self.layout();
+        self.window.set_visible(true);
+        self.schedule_resize_check();
+        self.window.set_focus();
+        self.recovery.schedule();
+        self.switch_frame(child);
+        Ok(())
+    }
+    fn take_for_window(&mut self, index: usize, target: &Window) -> Result<Tab> {
+        let id = self.tabs[index].id;
         if self.player.as_ref().is_some_and(|p| p.source == id) {
             self.end_player()
         }
@@ -574,53 +659,78 @@ impl Browser {
             self.min_probe = None
         }
         if self.page_fullscreen == Some(id) {
-            self.page_fullscreen = None;
-            self.window.set_fullscreen(None)
+            self.exit_page_fullscreen(true);
         }
         if self.active == index {
             self.close_inspector()
         }
         // Wry reparents the existing child HWND. Never reload a URL or move
         // the tab out of its source vector until this operation succeeds.
-        if let Some(page) = &self.tabs[index].page {
-            page.reparent(frame.window.hwnd() as isize)?;
-            unsafe {
-                let _ = page.controller().NotifyParentWindowPositionChanged();
+        // A deferred link is routed by its opener's tab ID. Its hidden
+        // controller must follow that tab before the old frame can close.
+        let children = self.popups.pages().filter(|t| t.opener == Some(id));
+        let mut transferred = Vec::new();
+        for tab in children.chain(std::iter::once(&self.tabs[index])) {
+            let Some(page) = &tab.page else { continue };
+            if let Err(error) = move_page(page, target) {
+                for child in transferred {
+                    let _ = move_page(child, &self.window);
+                }
+                return Err(error);
+            }
+            if tab.id != id {
+                transferred.push(page);
             }
         }
-        let mut tab = self.tabs.remove(index);
-        tab.opener = None;
-        tab.sleep_at = None;
-        tab.suspend_after = None;
-        tab.resume_foreground();
-        tab.last_active = Instant::now();
-        frame.tabs.push(tab);
-        self.windows.push(frame);
-        let child = self.windows.len() - 1;
-        self.active = if index < self.active {
-            self.active - 1
-        } else {
-            self.active.min(self.tabs.len() - 1)
-        };
+        if self.active == index {
+            self.clipped.set(false);
+            self.menu_holes.borrow_mut().clear();
+        }
+        let tab = extract_tab(&mut self.tabs, &mut self.active, index);
         if self.video_cache_low == Some(id) {
             self.video_cache_low = None;
-            if let Some(page) = &self.windows[child].tabs[0].page {
+            if let Some(page) = &tab.page {
                 let _ = page.set_memory_usage_level(wry::MemoryUsageLevel::Normal);
             }
         }
-        self.select_tab(self.active, false);
-        self.recovery.schedule();
-        self.render();
-        self.switch_frame(child);
-        resize::install(hwnd, Some(self.proxy.clone()));
-        self.sync_border();
-        self.layout();
-        self.window.set_visible(true);
-        self.window.set_focus();
-        self.recovery.schedule();
-        self.switch_frame(child);
-        Ok(())
+        Ok(tab)
     }
+}
+
+fn extract_tab(tabs: &mut Vec<Tab>, active: &mut usize, index: usize) -> Tab {
+    let mut tab = tabs.remove(index);
+    *active = if index < *active { *active - 1 } else { (*active).min(tabs.len().saturating_sub(1)) };
+    tab.opener = None;
+    tab.sleep_at = None;
+    tab.suspend_after = None;
+    tab.resume_foreground();
+    tab.last_active = Instant::now();
+    tab
+}
+
+#[test]
+fn transfer_preserves_identity_and_handles_last_tab() {
+    let mut tabs = vec![Tab::new(7), Tab::new(9)];
+    let mut active = 1;
+    tabs[0].private = true;
+    tabs[0].opener = Some(9);
+    tabs[0].idle_unload_at = Some(Instant::now());
+    let moved = extract_tab(&mut tabs, &mut active, 0);
+    assert!(moved.private && moved.id == 7 && moved.idle_unload_at.is_none() && moved.opener.is_none());
+    assert_eq!(tabs[active].id, 9);
+    assert_eq!(extract_tab(&mut tabs, &mut active, 0).id, 9);
+    assert!(tabs.is_empty() && active == 0);
+}
+
+pub(super) fn move_page(page: &WebView, target: &Window) -> Result<()> {
+    page.reparent(target.hwnd() as isize)?;
+    unsafe {
+        // SetParent transfers the HWND's region too. It belongs to the
+        // previous window's menu and would otherwise clip every future size.
+        let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(page.hwnd(), None, true);
+        let _ = page.controller().NotifyParentWindowPositionChanged();
+    }
+    Ok(())
 }
 
 fn position(window: &Window, source: &Window) {

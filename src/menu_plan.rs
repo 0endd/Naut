@@ -157,6 +157,7 @@ mod tests {
         assert_eq!(r.tool_overflow, ["downloads"]);
         assert_eq!(&r.tool_buttons[..3], ["back", "bookmarksBar", "extensions"]);
         assert_eq!(r.toolbar_palette[0], "space:1");
-        assert_eq!(&r.quick[..3], ["sounds", "ublock", "pageZoom"]);
+        assert_eq!(&r.quick[..2], ["sounds", "pageZoom"]);
+        assert!(!r.quick.contains(&"ublock"));
     }
 }

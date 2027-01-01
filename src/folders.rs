@@ -79,19 +79,12 @@ impl Library {
         }
         Ok(())
     }
-    pub fn remove_empty(&mut self, path: Folder) -> Result<()> {
-        if path.is_empty()
-            || self
-                .folders
-                .iter()
-                .any(|f| f != &path && f.starts_with(&path))
-            || self.marks.iter().any(|m| m.folder.starts_with(&path))
-        {
-            return Err(
-                "Move the bookmarks and subfolders out before deleting this folder.".into(),
-            );
+    pub fn remove_folder(&mut self, path: &Folder) -> Result<()> {
+        if path.is_empty() || !self.folders.contains(path) {
+            return Err("Select an existing folder.".into());
         }
-        self.folders.retain(|f| f != &path);
+        self.marks.retain(|m| !m.folder.starts_with(path));
+        self.folders.retain(|f| !f.starts_with(path));
         Ok(())
     }
     pub fn edit_mark(&mut self, index: Option<usize>, mut mark: Bookmark) -> Result<()> {
@@ -342,9 +335,31 @@ mod tests {
             l.folder_change(Some(path.clone()), path.clone(), "Impossible")
                 .is_err()
         );
-        assert!(l.remove_empty(path.clone()).is_err());
         l.folder_change(Some(path), vec![], "Songs").unwrap();
         assert_eq!(l.marks[0].folder, ["Songs", "Live"]);
+    }
+    #[test]
+    fn delete_tree_keeps_siblings_and_duplicate_links_elsewhere() -> Result<()> {
+        let mut lib = Library::default();
+        for names in [vec!["A"], vec!["A", "B"], vec!["A", "B", "C"], vec!["A", "BB"], vec!["B"]] {
+            lib.marks.push(Bookmark {
+                folder: names.into_iter().map(String::from).collect(),
+                title: "Link".into(),
+                url: "https://example.org/".into(),
+            });
+        }
+        lib.folders.push(vec!["A".into(), "B".into(), "Empty".into()]);
+        lib.rebuild_paths();
+        assert!(lib.remove_folder(&vec![]).is_err());
+        assert!(lib.remove_folder(&vec!["Missing".into()]).is_err());
+        let path = vec!["A".into(), "B".into()];
+        lib.remove_folder(&path)?;
+        lib.rebuild_paths();
+        assert_eq!(lib.marks.len(), 3);
+        assert_eq!(lib.folders.len(), 3);
+        assert!(!lib.folders.iter().any(|f| f.starts_with(&path)));
+        assert_eq!(lib.marks[1].folder, ["A", "BB"]);
+        Ok(())
     }
     #[test]
     fn grouped_drop_round_trips_and_preserves_siblings() -> Result<()> {

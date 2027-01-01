@@ -71,6 +71,23 @@ pub fn rejection(overrides: &Map, action: &str, chord: Chord) -> Option<String> 
         taken.then(|| format!("Already assigned to {name}."))
     })
 }
+pub fn retain_supported(overrides: &mut Map) {
+    overrides.retain(|action, _| DEFINITIONS.iter().any(|(id, _, _)| *id == action));
+}
+
+#[test]
+fn retired_actions_do_not_reset_other_preferences() {
+    let mut settings = crate::Settings::default();
+    settings.zoom = 110;
+    settings.key_bindings.insert("removedAction".into(), Chord { modifiers: 3, key: 65 });
+    settings.key_bindings.insert("reload".into(), Chord { modifiers: 1, key: 82 });
+    retain_supported(&mut settings.key_bindings);
+    assert!(settings.validate());
+    assert_eq!(settings.key_bindings.len(), 1);
+    assert!(settings.key_bindings.contains_key("reload"));
+    assert_eq!(settings.zoom, 110);
+}
+
 pub fn valid(overrides: &Map) -> bool {
     overrides.len() <= DEFINITIONS.len()
         && overrides

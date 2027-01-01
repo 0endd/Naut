@@ -38,18 +38,7 @@ form{display:flex;align-items:center}
 #bar svg{height:16px;width:16px}#bar:focus-within{border-color:#9f83ef}input{flex:1;min-width:0;user-select:text;color:#f2efff}input::placeholder{color:#adaac0}input::selection{background:#674faa}
 #stream{height:34px;font-size:13px;font-weight:600;padding:0 12px;margin-right:5px;background:#ff5a6e18;border:1px solid #ff5a6e44;color:#ff6b7a}
 #stream.safe{color:#38e59b;background:#4df4be0e;border-color:#74f5cf31}#stream:hover{filter:brightness(1.17)}#stream svg{width:17px}
-#home{position:absolute;inset:var(--header) 0 0;display:grid;place-items:center;overflow:hidden;background:#201835}
 canvas{position:absolute;inset:0;width:100%;height:100%}
-.center{width:min(620px,78%);text-align:center;position:relative;bottom:26px;z-index:1}
-.brand{display:flex;align-items:center;justify-content:center;gap:14px;font-size:54px;font-weight:620;letter-spacing:-2.6px;text-shadow:0 4px 30px #2a154f55;line-height:1.2;margin-bottom:32px}
-.brand svg{width:62px;height:62px;filter:drop-shadow(0 4px 18px #b598ff44)}
-#search{height:58px;background:#1a162de8;box-shadow:0 10px 42px #1008203d,0 1px 1px #fff1 inset;border-radius:17px;border:1px solid #e9ddff41;color:#d8cdef;gap:14px;padding:0 11px 0 20px;font-size:16px;backdrop-filter:blur(9px)}
-#search:focus-within{border-color:#d0baff99}#search button{width:35px;height:35px;background:#cdbaff;color:#241937;border-radius:11px}#search button:hover{background:#ebddff}
-#quick{justify-content:center;margin-top:26px;gap:14px;flex-wrap:wrap}
-.shortcut{width:76px;flex-direction:column;padding:8px 4px 9px;font-size:12.5px;gap:9px;text-shadow:0 1px 5px #181027}
-.tile{height:48px;width:48px;display:grid;place-items:center;border-radius:16px;background:#211c38c9;border:1px solid #ede3ff2b;box-shadow:0 4px 14px #17092725;}
-.tile svg{display:block;width:24px;height:24px;stroke:none;fill:currentColor}
-.addShortcut .tile svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2}
 aside{position:absolute;top:var(--header);bottom:0;right:0;width:340px;background:#1c1a29;border-left:1px solid var(--line);overflow:auto;padding:20px;scrollbar-width:thin;scrollbar-color:#504966 transparent}
 h2{font-size:19px;font-weight:600;margin:0;flex:1}h3{font-size:14px;margin:0;font-weight:600}
 p{margin:6px 0 0;line-height:1.55;color:#b6b2c9;font-size:13px}
@@ -59,13 +48,14 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 .switch:before{content:'';width:16px;height:16px;border-radius:100%;background:white}
 .switch.checked{justify-content:flex-end;background:#8a69d7}.switch:hover{filter:brightness(1.18)}
 #list{padding-top:12px}.mark{flex:1;min-width:0;display:block;text-align:left;padding:10px}.mark div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.host{font-size:12px;color:#b4accb;margin-top:4px}
-#warning{position:absolute;z-index:30;top:calc(var(--tab-row) + 1px);left:8px;right:8px;height:calc(var(--header) - var(--tab-row) - 3px);display:flex;align-items:center;gap:10px;padding:0 8px 0 14px;border-radius:9px;border:1px solid #ffb89066;color:#ffd5b5;background:#3a2430f2;box-shadow:0 6px 20px #0006;text-align:left;cursor:pointer}
-#warning span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
-#warningClose{width:26px;height:26px;border-radius:6px;color:#ffd5b5;flex:none}
-#warningClose:hover{background:#ffffff22;color:#fff}
-#warningClose svg{width:15px;height:15px}
+#warning{position:absolute;z-index:30;top:calc(var(--header) - 33px);left:0;right:0;margin:auto;width:max-content;max-width:calc(100% - 32px);height:27px;display:flex;align-items:center;gap:6px;padding:0 3px 0 11px;border-radius:14px;border:1px solid var(--line);color:var(--text);background:var(--surface);box-shadow:0 2px 7px #0003;text-align:left;cursor:pointer}
+#warning span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+#warningClose{width:20px;height:20px;border-radius:50%;color:var(--sub);flex:none}
+#warningClose:hover{background:var(--hover);color:var(--text)}
+#warningClose svg{width:13px;height:13px}
+@media(prefers-reduced-motion:no-preference){#warning{transition:opacity .18s ease-out}}
+#warning.fading{opacity:0;pointer-events:none}
 @keyframes spin{to{transform:rotate(360deg)}}.spin{animation:spin .85s linear infinite;color:var(--accent)}
-@media(max-height:610px){.center{bottom:0}.brand{margin-bottom:16px;font-size:42px}#quick{margin-top:12px}}
 /*APPEARANCE*/
 /*BOOKMARK_STYLE*/
 /*OVERVIEW_STYLE*/
@@ -88,7 +78,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 </div><div class="row" role="toolbar" aria-label="Bookmarks toolbar" hidden id="bookmarkBar"></div>
 <form id="bar"><button type="button" id="scheme" title="Site permissions" aria-label="Site permissions" aria-haspopup="dialog" aria-expanded="false"></button><button type="button" class="enginePicker" aria-label="Change search engine" aria-haspopup="menu" data-icon="chevron"></button><input id="url" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Address">
 <span hidden id="storeRisk">Can access site data</span><button type="button" hidden id="storeAdd">Add to Naut</button>
-<button class="icon" type="button" data-icon="star" data-op="bookmark" title="Bookmark this page (Ctrl+D)"></button></form>
+<button class="icon" type="button" data-icon="star" data-op="bookmark" aria-haspopup="dialog" aria-expanded="false" title="Bookmark this page (Ctrl+D)"></button></form>
 <button hidden class="icon" id="closeExtension" data-icon="x" title="Close extension panel" aria-label="Close extension panel"></button>
 <div id="customTools" class="row" hidden></div><div id="toolButtons" class="row" aria-label="Toolbar tools">
 <button class="icon" id="extensionsBtn" data-icon="puzzle" title="Extensions" aria-label="Extensions" aria-haspopup="menu" aria-expanded="false"></button>
@@ -104,13 +94,27 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <button hidden class="icon" id="toolLibrary" data-op="bookmarks" data-icon="star" aria-label="Bookmarks library" title="Bookmarks library"></button>
 </div><button class="icon" hidden id="toolMore" data-icon="more" title="Overflow Menu" aria-label="Overflow Menu" aria-haspopup="menu" aria-expanded="false"></button><button class="icon" data-op="privacy" data-icon="menu" aria-label="Settings" aria-haspopup="menu" aria-expanded="false" title="Quick settings (Ctrl+, for all settings)"></button>
 </div></header>
+<div hidden id="pageCrash" role="status" style="position:absolute;inset:var(--header) 0 0;display:grid;place-content:center;text-align:center">
+<h2>This tab stopped working</h2>
+<p>Reload the page to try again. Unsaved changes may be lost.</p>
+<button class="outline primary" id="recoverPage" data-op="reload">Reload page</button>
+</div>
 <main id="home">
-<img id="picture" alt="" hidden><img id="desktopImage" alt="" hidden><video id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas width="1" height="1"></canvas><div class="sky"></div><div id="clock" hidden></div>
+<img crossorigin="anonymous" id="picture" alt="" hidden><img crossorigin="anonymous" id="desktopImage" alt="" hidden><video crossorigin="anonymous" id="wallVideo" muted loop playsinline disablepictureinpicture preload="metadata" hidden></video><canvas width="1" height="1"></canvas><canvas id="gridWall" width="1" height="1" aria-hidden="true" hidden></canvas><div class="sky"></div><div id="clock" hidden></div>
 <div class="center">
-<div class="brand"><span class="row" data-icon="logo"></span>Naut</div>
-<form id="search"><span class="row searchLead" data-icon="search" aria-hidden="true"></span><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
-<button data-icon="forward" title="Go"></button></form>
-<div class="row" id="quick"></div>
+<div class="brand">
+<svg viewBox="0 0 156 52" role="img" aria-label="Naut">
+ <g transform="translate(2 2)" fill="currentColor" fill-rule="evenodd" stroke="none">
+  <path d="M0 44V11C0 2 9.5.6 14.4 7.1L36.9 36.3Q38.2 38 38.2 35.7V7.6Q38.2 4 41.8 4H45V37C45 46 35.5 47.4 30.6 40.9L8.1 11.7Q6.8 10 6.8 12.3V40.4Q6.8 44 3.2 44Z"/>
+  <path d="M67.5 11.8C78.2 11.8 85.3 18 85.3 28.6V44H82.5Q78.9 44 78.9 40.4V39C76.5 42.6 72.1 44.7 66.7 44.7 56.7 44.7 49.8 37.7 49.8 28.3S57 11.8 67.5 11.8ZM67.5 17.7C60.8 17.7 56.5 22.1 56.5 28.3S60.8 38.8 67.5 38.8 78.7 34.4 78.7 28.3 74.2 17.7 67.5 17.7Z"/>
+  <path d="M91 12.5H94Q97.6 12.5 97.6 16.1V28.4C97.6 35.4 101 38.7 107.3 38.7S117 35.4 117 28.4V16.1Q117 12.5 120.6 12.5H123.6V28.9C123.6 39.1 117.1 44.7 107.3 44.7S91 39.1 91 28.9Z"/>
+  <path transform="translate(-1)" d="M130.2 8Q130.2 4.4 133.8 4.4H136.8V12.5H152.6V14.7Q152.6 18.3 149 18.3H136.8V29.5C136.8 36.1 139.4 38 146.2 38H153V40.4Q153 44 149.4 44H145Q130.2 44 130.2 30.1Z"/>
+ </g>
+</svg>
+</div>
+<form id="search" role="search"><span class="row searchLead" data-icon="search" aria-hidden="true"></span><input id="query" spellcheck="false" autocomplete="off" placeholder="Search DuckDuckGo or enter an address" aria-label="Search">
+<button data-icon="forward" title="Go" aria-label="Go"></button></form>
+<div class="row" id="quick" role="group" aria-label="Shortcuts"></div>
 </div>
 <div id="quickMenu" role="menu" hidden></div>
 <div id="quickModal" hidden><form id="homeQuickForm"><h3 id="homeQuickTitle">Add shortcut</h3>
@@ -124,7 +128,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <nav aria-label="Settings"><div class="navHead"><h2 class="row"><span class="row" data-icon="logo"></span>Settings</h2><label class="settingsSearch"><span data-icon="search"></span><input id="settingQuery" type="search" placeholder="Search settings" aria-label="Search settings" autocomplete="off"></label></div><!--SETTING_NAV--></nav>
 <div id="pages"><div id="settingResults" hidden aria-live="polite"></div></div>
 </div>
-<aside hidden><div class="row"><h2>Library</h2><button class="icon" data-op="dismiss" data-icon="x" title="Close library"></button></div>
+<aside hidden><div class="row"><h2>Library</h2><button hidden id="libraryUndo" class="outline" title="Undo last bookmark or folder deletion">Undo delete</button><button class="icon" data-op="dismiss" data-icon="x" title="Close library"></button></div>
 <div id="bookmarks"></div>
 <form id="editor" hidden>
 <h3 id="editorTitle"></h3>
@@ -137,7 +141,7 @@ kbd{font:12px 'Segoe UI';color:#aea7c8}
 <button type="button" id="deleteItem"></button>
 </form>
 </aside>
-<div hidden id="warning" role="alert"><span id="warningText"></span><button type="button" id="warningClose" data-icon="x" title="Dismiss" aria-label="Dismiss"></button></div>
+<div hidden id="warning" role="alert"><span id="warningText"></span><button hidden id="deleteUndo" style="color:var(--accent);font-weight:600">Undo</button><button type="button" id="warningClose" data-icon="x" title="Dismiss" aria-label="Dismiss"></button></div>
 <div hidden id="updateBanner" role="status"><span id="updateBannerText"></span><button type="button" id="updateBannerGo" class="outline primary">Update &amp; restart</button><button type="button" id="updateBannerClose" data-icon="x" title="Dismiss" aria-label="Dismiss update"></button></div>
 <div id="streamOutline" aria-hidden="true"></div>
 <!--QUICK_TEMPLATE-->
@@ -199,6 +203,10 @@ for(const [form,id] of [['bar','url'],['search','query']]){
  $('#'+form).onsubmit=e=>{e.preventDefault();let input=$('#'+id);if(!input.value.trim())return;send('go',input.value);input.blur()}
 }
 let warningTimer
+$('#deleteUndo').onclick=$('#libraryUndo').onclick=e=>{
+ e.preventDefault();e.stopPropagation()
+ if(state?.bookmarkUndo)send('undoBookmark',String(state.bookmarkUndo[0]))
+}
 function dismissWarning(quiet=false){
  clearTimeout(warningTimer)
  warningTimer=null
@@ -206,14 +214,18 @@ function dismissWarning(quiet=false){
  if(el&&!el.hidden){
   el.hidden=true
   if(state)state.warning=''
-  if(!quiet)send('clear')
+  if(!quiet)send('clear',$('#warningText').textContent)
  }
 }
 $('#warningClose').onclick=$('#warning').onclick=e=>{e.stopPropagation();e.preventDefault();dismissWarning();note('tap')}
 $('#updateBannerGo').onclick=()=>{send('installUpdate');note('tap')}
 $('#updateBannerClose').onclick=()=>{$('#updateBanner').hidden=true;send('dismissUpdate');note('tap')}
-$('#warning').onmouseenter=()=>clearTimeout(warningTimer)
-$('#warning').onmouseleave=()=>{if(!$('#warning').hidden)warningTimer=setTimeout(()=>dismissWarning(),6000)}
+function hideWarningSoon(){
+ warningTimer=setTimeout(()=>{
+  $('#warning').classList.add('fading')
+  warningTimer=setTimeout(()=>dismissWarning(),190)
+ },3200)
+}
 document.addEventListener('keydown',e=>{
  if(e.key==='Escape'&&!$('#warning').hidden){dismissWarning();e.preventDefault();return}
  if(e.key==='Escape'&&!menuAnchor){$('#url').value=state.tabs[state.active].url;send('dismiss')}
@@ -261,8 +273,8 @@ function paintTab(t,i,active,reselect,animateTabs){
   const el=document.createElement('div')
   el.className='tab'
   el.innerHTML=icon('logo')+'<span dir="auto"></span><button class="mediaBtn" hidden></button><button title="Close tab" class="x">'+icon('x')+'</button>'
-  el.onclick=e=>{const media=e.target.closest('.mediaBtn');if(media){e.stopPropagation();note('tap');send('toggleMedia',slot.dataset.id);return}const close=e.target.closest('button');note(close?'close':'tap');send(close?'close':'select',slot.index)}
-  el.onauxclick=e=>{if(e.button===1)send('close',slot.index)}
+  el.onclick=e=>{const media=e.target.closest('.mediaBtn');if(media){e.stopPropagation();note('tap');send('toggleMedia',slot.dataset.id);return}const close=e.target.closest('button');note(close?'close':'tap');send(close?'close':'select',slot.dataset.id)}
+  el.onauxclick=e=>{if(e.button===1)send('close',slot.dataset.id)}
   slot.append(el);slots.set(t.id,slot)
   stripTabs.append(slot)
   if(animateTabs){
@@ -273,7 +285,6 @@ function paintTab(t,i,active,reselect,animateTabs){
    }
   }
  }
- slot.index=i
  const old=slot.previousTab,el=slot.firstChild
  if(reselect)el.classList.toggle('active',active===i)
  if(old===t)return
@@ -329,7 +340,7 @@ function update(s,edits=null){
  if(firstSettings)mountSettings()
  if(changed)++suggestionId
  if(changed||prev?.url!==tab.url){deviceDialog?.cancel();protocolDialog?.cancel()}
- if(menuAnchor===$('#scheme')&&prev?.url!==tab.url)closeMenu()
+ if(prev?.url!==tab.url&&menuAnchor?.matches('#scheme,[data-op="bookmark"]'))closeMenu()
  const locationChanged=!prev||prev.url!==tab.url||prev.private!==tab.private
  const modeChanged=!prev||settingsActive(state)!==settings||!!prev.url!==!!tab.url
  if(s.prefs.toolbar_title&&(locationChanged||prev?.title!==tab.title||!state?.prefs.toolbar_title))$('#titleRow span').textContent=(tab.private?'Incognito':tab.title||'New tab')+' — Naut'
@@ -341,6 +352,7 @@ function update(s,edits=null){
  document.body.classList.toggle('incognito',!!tab.private)
  $('#privateBtn').title=tab.private?'Incognito tab · Open another (Ctrl+Shift+N)':'New Incognito tab (Ctrl+Shift+N)'
  }
+ $('#pageCrash').hidden=!tab.crashed
  if(modeChanged){
  $('#home').hidden=!blank||settings
  $('#settings').hidden=!settings
@@ -354,11 +366,11 @@ function update(s,edits=null){
   document.body.classList.toggle('torConnecting',torConnecting)
   if(torConnecting){line.style.animation='none';void line.offsetWidth;line.style.animation=''}
  }
- if(changed||s.panel!==state?.panel||s.bar!==state?.bar||s.prefs.compact!==state?.prefs.compact)closeMenu()
+ if(changed||s.panel!==state?.panel||((s.bar!==state?.bar||s.prefs.compact!==state?.prefs.compact)&&!$('.quickBookmark')))closeMenu()
  if(modeChanged||s.bar!==state?.bar||s.prefs!==state?.prefs)$('#bookmarkBar').hidden=!s.bar&&!(toolbarEditing&&s.prefs.bar)
  if(s.bar!==state?.bar)fitBookmarks()
  if(s.panel!=='bookmarks'&&editing)leaveEditor()
- if(!state||s.revision!==state.revision)send('catalog')
+ if(!state||s.revision!==state.revision)send('catalog',$('.quickBookmark')?.matchRequest)
  if(firstSettings||!state||s.incognito!==state.incognito||s.idmEnabled!==state.idmEnabled||s.idmAvailable!==state.idmAvailable||s.winrarAvailable!==state.winrarAvailable||s.extractorName!==state.extractorName||s.video!==state.video||s.picture!==state.picture||s.sound!==state.sound||s.processing!==state.processing||s.panel!==state.panel||s.maximized!==state.maximized||s.stream!==state.stream||s.muted!==state.muted||s.ubo!==state.ubo||s.extensions!==state.extensions||s.update!==state.update||s.prefs!==state.prefs)appearance(s,firstSettings)
  const orderChanged=edits===null&&(!state||state.tabs.length!==s.tabs.length||s.tabs.some((t,i)=>t.id!==state.tabs[i]?.id))
  const replaceLast=s.tabs.length===1&&state?.tabs.length===1&&changed
@@ -428,11 +440,15 @@ function update(s,edits=null){
  if(settings||settingsActive(state))refreshImport(s)
  if(settingsBuilt)syncHistory(s)
  syncSessions(s)
- if(!state||s.warning!==state.warning){
+ if(!state||s.warning!==state.warning||s.bookmarkUndo?.[0]!==state.bookmarkUndo?.[0]){
+  $('#libraryUndo').hidden=!s.bookmarkUndo
+  $('#deleteUndo').hidden=!s.bookmarkUndo||s.warning!==s.bookmarkUndo[1]
   clearTimeout(warningTimer)
   $('#warning').hidden=!s.warning
   $('#warningText').textContent=s.warning||''
-  if(s.warning)warningTimer=setTimeout(()=>dismissWarning(),9000)
+  $('#warning').classList.remove('fading')
+  $('#warning').title=s.warning||''
+  if(s.warning)hideWarningSoon()
  }
  const checkDesktop=!state||changed||state.prefs.desktop_source!==s.prefs.desktop_source||state.prefs.wallpaper!==s.prefs.wallpaper||prev?.url!==tab.url
  const privacyVisible=settings&&!$('#dashboardPage').hidden
@@ -450,6 +466,21 @@ function update(s,edits=null){
  window.planNative?.()
 }
  let paintedSize, releaseLandscape
+window.releaseHiddenArtwork=()=>{
+ if(!$('#home').hidden)return
+ clearTimeout(releaseLandscape)
+ pendingScene=null
+ paintedSize=undefined
+ const canvas=$('#home canvas')
+ if(canvas.width>1||canvas.height>1)canvas.width=canvas.height=1
+ // The controls document may suspend before its wallpaper timer fires.
+ const video=$('#wallVideo')
+ if(video.paused&&video.hasAttribute('src')){
+  clearTimeout(wallRelease)
+  video.removeAttribute('src')
+  video.load()
+ }
+}
 window.setMinimised=on=>{
  document.body.classList.toggle('minimised',!!on)
  syncClock()
@@ -526,7 +557,7 @@ function paintScene(canvas,W,H,dpr,data){
  function gradient(y,h,colors){let g=c.createLinearGradient(0,y,0,h);colors.forEach(([at,color])=>g.addColorStop(at,color));return g}
  function dot(x,y,r,color){c.fillStyle=color;c.beginPath();c.arc(x,y,r,0,7);c.fill()}
  const horizon=H*.792,mx=W*.786,my=H*.245,r=Math.min(W,H)*.057
- c.fillStyle=gradient(0,horizon,[[0,'#100f25'],[.38,'#302653'],[.7,'#775898'],[.9,'#d18fa0'],[1,'#fcb499']]);c.fillRect(0,0,W,H)
+ c.fillStyle=gradient(0,horizon,[[0,skyTop],[.38,'#302653'],[.7,'#775898'],[.9,'#d18fa0'],[1,'#fcb499']]);c.fillRect(0,0,W,H)
  const stars=data[p++]
  for(let i=0;i<stars;i++){
   const x=data[p++],y=data[p++],radius=data[p++],alpha=data[p++]
@@ -571,6 +602,7 @@ function paintScene(canvas,W,H,dpr,data){
 /*HISTORY*/
 /*CUSTOM*/
 /*QUICK*/
+/*GRID_WALLPAPER*/
 /*WALLPAPERS*/
 /*OVERVIEW*/
 /*TOOLBAR*/

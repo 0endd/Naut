@@ -138,8 +138,8 @@ pub fn has_explicit_timestamp(raw: &str) -> bool {
 }
 
 pub fn normalize_key(raw: &str) -> Option<String> {
-    let cleaned = privacy::strip_tracking(raw);
-    let mut url = privacy::web_url(&cleaned)?;
+    let mut url = privacy::web_url(raw)?;
+    privacy::remove_tracking(&mut url);
     let host = url.host_str()?.to_ascii_lowercase();
     if is_music_host(&host) {
         return None;

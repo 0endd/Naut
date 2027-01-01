@@ -79,6 +79,11 @@ impl Blocker {
             anchor,
         }
     }
+    pub fn runtime_id(&self) -> Option<String> {
+        let mut id = windows::core::PWSTR::null();
+        unsafe { self.extension.as_ref()?.Id(&mut id) }.ok()?;
+        Some(webview2_com::take_pwstr(id))
+    }
     pub fn enabled(&self) -> bool {
         let Some(ext) = &self.extension else {
             return false;
@@ -87,41 +92,13 @@ impl Blocker {
         unsafe { ext.IsEnabled(&mut value).is_ok() && value.as_bool() }
     }
     pub fn start(&mut self, enable: bool, saved: bool) -> Result<()> {
+        let installed = crate::extensions::installed(&self.anchor, saved)?;
+        self.attach(enable, saved, &installed)
+    }
+    pub fn attach(&mut self, enable: bool, saved: bool, installed: &crate::extensions::Installed) -> Result<()> {
         self.temporary = !saved;
-        // Reuse a previously installed copy, including when starting with it disabled.
-        if saved {
-            let (tx, rx) = mpsc::channel();
-            unsafe {
-                self.anchor
-                    .webview()
-                    .cast::<ICoreWebView2_13>()?
-                    .Profile()?
-                    .cast::<ICoreWebView2Profile7>()?
-                    .GetBrowserExtensions(
-                        &webview2_com::ProfileGetBrowserExtensionsCompletedHandler::create(
-                            Box::new(move |res, list| {
-                                let _ = tx.send((res, list));
-                                Ok(())
-                            }),
-                        ),
-                    )?;
-                let (status, list) = wait_with_pump(rx)?;
-                status?;
-                if let Some(list) = list {
-                    let mut count = 0;
-                    list.Count(&mut count)?;
-                    for i in 0..count {
-                        let ext = list.GetValueAtIndex(i)?;
-                        let mut name = windows::core::PWSTR::null();
-                        ext.Name(&mut name)?;
-                        if webview2_com::take_pwstr(name) == "uBlock Origin" {
-                            self.extension = Some(ext);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        self.extension = installed.iter().find(|(name, _, _)| name == "uBlock Origin")
+            .map(|(_, _, ext)| ext.clone());
         self.set(enable)
     }
     pub fn set(&mut self, enable: bool) -> Result<()> {

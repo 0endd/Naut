@@ -18,6 +18,8 @@ struct Drag {
     target: Target,
     edge: i8,
     bar: bool,
+    #[serde(default)]
+    returning: bool,
 }
 
 #[derive(Default, Deserialize, Debug)]
@@ -34,6 +36,7 @@ pub struct Plan {
     pub group: bool,
     out: bool,
     edge: bool,
+    returning: bool,
 }
 
 impl Drag {
@@ -58,8 +61,10 @@ impl Drag {
                     .map(|s| &s[..s.len() - 1])
                     .unwrap_or(&p.from);
                 p.edge = self.edge != 0 && p.source.is_some();
-                // The centre of the open source folder means one level out.
-                p.out = !p.edge && parent == path;
+                // Returning to a spring-closed source is navigation only.
+                // Keep the existing one-level-out gesture for a direct drag.
+                p.returning = !p.edge && parent == path && self.returning;
+                p.out = !p.edge && parent == path && !p.returning;
                 if p.out || p.edge {
                     p.bar = self.bar;
                     if p.source.is_some() {
@@ -87,6 +92,8 @@ impl Drag {
                 p.dest = folder;
             }
             Target::Container { path } => {
+                p.returning = self.returning && p.source.as_ref()
+                    .map(|s| &s[..s.len()-1]).unwrap_or(&p.from) == path;
                 p.dest = path;
                 p.bar = self.bar;
             }
@@ -99,7 +106,7 @@ impl Drag {
 }
 
 pub fn resolve(input: &str) -> Result<Option<Plan>> {
-    Ok(serde_json::from_str::<Drag>(input)?.resolve())
+    Ok(serde_json::from_str::<Drag>(input)?.resolve().filter(|p| !p.returning))
 }
 
 // Return only geometry hints. Never round-trip a plan supplied by the UI.
@@ -112,6 +119,7 @@ struct Preview {
     edge: bool,
     group: bool,
     bar: bool,
+    returning: bool,
 }
 pub fn reply(input: &str) -> Result<String> {
     let (ticket, drag): (u64, Drag) = serde_json::from_str(input)?;
@@ -123,6 +131,7 @@ pub fn reply(input: &str) -> Result<String> {
         edge: p.edge,
         group: p.group,
         bar: p.bar,
+        returning: p.returning,
     });
     Ok(format!(
         "bmPreview({ticket},{})",
@@ -157,6 +166,21 @@ mod tests {
         assert_eq!(p.target_folder.unwrap(), ["toolbar", "A"]);
         assert!(plan(child.clone(), child.clone(), 1).is_none());
         assert!(plan(child, folder(&["toolbar", "A", "Kid", "Leaf"]), 0).is_none());
+    }
+    #[test]
+    fn returning_to_source_previews_without_moving_or_reordering() {
+        let link = json!({"kind":"link","url":"https://example.org","folder":["Work","A"]});
+        for source in [link, folder(&["Work", "A", "Kid"])] {
+            for target in [folder(&["Work","A"]), json!({"kind":"container","path":["Work","A"]})] {
+                let drag = json!({"source":source,"target":target,"returning":true,"edge":0,"bar":false});
+                let plan = serde_json::from_value::<Drag>(drag.clone()).unwrap().resolve().unwrap();
+                assert!(plan.returning && !plan.out);
+                assert_eq!(plan.dest, ["Work", "A"]);
+                assert!(resolve(&drag.to_string()).unwrap().is_none());
+            }
+            let drag = json!({"source":source,"target":folder(&["Work","B"]),"returning":true,"edge":0,"bar":false});
+            assert_eq!(resolve(&drag.to_string()).unwrap().unwrap().dest, ["Work", "B"]);
+        }
     }
     #[test]
     fn links_group_only_in_the_middle() {

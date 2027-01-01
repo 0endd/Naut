@@ -4,6 +4,13 @@ use crate::Result;
 
 const ALIASES: &[(&str, &str)] = &[
     ("memory", "ram performance"),
+    ("pop out", "pip picture in picture floating video"),
+    ("minimised", "minimized minimize minimise"),
+    ("idm", "internet download manager"),
+    ("extraction", "unzip unpack rar zip"),
+    ("site shortcuts", "new tab links tiles"),
+    ("startup", "launch start"),
+    ("session recovery", "restore crash reopen tabs"),
     ("incognito", "private"),
     ("stream", "capture obs discord clipping"),
     ("background", "wallpaper"),
@@ -17,7 +24,9 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 
 fn normalize(s: &str) -> String {
-    s.to_lowercase().replace("colour", "color")
+    s.to_lowercase()
+        .replace("colour", "color")
+        .replace(['-', '‑'], " ")
 }
 
 struct Row {
@@ -98,6 +107,16 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finds_settings_across_spelling_and_spacing() -> Result<()> {
+        let mut index = Index::default();
+        index.load(r#"[["Playback","Pop-out player",""],["Downloads","IDM Integration Module",""],["Appearance","Custom colours",""]]"#)?;
+        assert_eq!(index.matches("pop out"), [0]);
+        assert_eq!(index.matches("picture-in-picture"), [0]);
+        assert_eq!(index.matches("Internet Download Manager"), [1]);
+        assert_eq!(index.matches("custom colors"), [2]);
+        Ok(())
+    }
     #[test]
     fn preserves_aliases_ranking_and_order() -> Result<()> {
         let mut index = Index::default();

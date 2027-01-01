@@ -12,6 +12,8 @@ use std::{
 use winreg::{RegKey, enums::*};
 use wry::http::{Request, Response};
 
+mod grid;
+
 pub const VIDEO: &str = "wallpaper.video";
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -25,6 +27,8 @@ pub struct Desktop {
     image: Option<PathBuf>,
     #[serde(skip)]
     scene: Option<crate::scene::Image>,
+    #[serde(skip)]
+    grid: Option<grid::Grid>,
     #[serde(skip)]
     video: Option<PathBuf>,
 }
@@ -76,10 +80,11 @@ fn json_file(file: &Path) -> Option<Value> {
 }
 fn engine(config: &Path, source: &str, monitor: usize) -> Option<Desktop> {
     let data = json_file(config)?;
-    let selected = data.as_object()?.values().find_map(|v| {
+    let (profile, selected) = data.as_object()?.values().find_map(|v| {
         v.pointer("/general/wallpaperconfig/selectedwallpapers")?
             .as_object()
             .filter(|o| !o.is_empty())
+            .map(|selected| (v, selected))
     })?;
     let mut monitors: Vec<_> = selected
         .keys()
@@ -127,7 +132,26 @@ fn engine(config: &Path, source: &str, monitor: usize) -> Option<Desktop> {
     } else {
         None
     };
-    if video.is_none() && image.is_none() && scene.is_none() {
+    let grid = (|| {
+        if info["type"] != "web" {
+            return None;
+        }
+        let entry = Path::new(info["file"].as_str()?);
+        if !matches!(entry.extension()?.to_str()?, "html" | "htm")
+            || entry.file_name()? != entry.as_os_str()
+            || dir.join(entry) != target
+            || !target.is_file()
+            || !target
+                .canonicalize()
+                .ok()?
+                .starts_with(dir.canonicalize().ok()?)
+        {
+            return None;
+        }
+        let saved = &profile["wproperties"][selected[&key]["file"].as_str()?][&key];
+        grid::Grid::read(target, saved, &info)
+    })();
+    if video.is_none() && image.is_none() && scene.is_none() && grid.is_none() {
         return None;
     }
     Some(Desktop {
@@ -141,11 +165,14 @@ fn engine(config: &Path, source: &str, monitor: usize) -> Option<Desktop> {
             "video"
         } else if scene.is_some() {
             "scene"
+        } else if grid.is_some() {
+            "grid"
         } else {
             "preview"
         }
         .into(),
         scene,
+        grid,
         monitor: key,
         monitors,
         image,
@@ -198,6 +225,7 @@ pub fn scan(source: &str, monitor: usize) -> Desktop {
                 desktop.image = Some(name);
                 desktop.video = None;
                 desktop.scene = None;
+                desktop.grid = None;
                 desktop.kind = "windows".into();
                 desktop.title = "Windows desktop".into();
                 desktop.monitor.clear();
@@ -220,6 +248,7 @@ pub fn scan(source: &str, monitor: usize) -> Desktop {
             .hash(&mut hash);
     }
     desktop.scene.hash(&mut hash);
+    desktop.grid.hash(&mut hash);
     desktop.version = hash.finish() >> 12;
     desktop
 }
@@ -227,6 +256,9 @@ impl Desktop {
     pub fn info(&self) -> Value {
         let mut info = serde_json::to_value(self).unwrap_or_default();
         info["poster"] = Value::Bool(self.image.is_some() || self.scene.is_some());
+        if let Some(grid) = &self.grid {
+            info["grid"] = grid.info();
+        }
         if let Some(scene) = &self.scene {
             info["dimensions"] = serde_json::json!(scene.dimensions);
         }
@@ -307,7 +339,15 @@ pub fn respond(
     reply: wry::RequestAsyncResponder,
 ) {
     std::thread::spawn(move || {
-        if let Some(response) = media(&data, &shared, &req) {
+        if let Some(mut response) = media(&data, &shared, &req) {
+            // The isolated controls document has an opaque origin. Let it
+            // sample its own wallpaper without enabling access for sites.
+            if matches!(req.uri().path(), "/desktop" | "/desktop-video" | "/video") {
+                response.headers_mut().insert(
+                    "Access-Control-Allow-Origin",
+                    wry::http::HeaderValue::from_static("null"),
+                );
+            }
             reply.respond(response)
         } else {
             reply.respond(crate::wallpaper::response(
@@ -324,7 +364,10 @@ fn media(data: &Path, shared: &Shared, req: &Request<Vec<u8>>) -> Option<Respons
             .header("Content-Type", "audio/wav")
             .header("Cache-Control", "no-store")
             .header("X-Content-Type-Options", "nosniff")
-            .body(crate::ui_sound::read(&data.join(crate::ui_sound::FILE)).ok()?)
+            .body(crate::ui_sound::playback(
+                &data.join(crate::ui_sound::FILE),
+                req.uri().query().unwrap_or_default(),
+            )?)
             .ok(),
         "/video" => movie(&data.join(VIDEO), range),
         "/desktop-video" => movie(&shared.lock().ok()?.video.clone()?, range),
@@ -365,10 +408,18 @@ mod tests {
         );
         for monitor in &desk.monitors {
             let chosen = scan(monitor, 0);
-            if matches!(chosen.kind.as_str(), "scene" | "preview" | "video") {
+            if matches!(chosen.kind.as_str(), "scene" | "preview" | "video" | "grid") {
                 assert_eq!(&chosen.monitor, monitor);
                 let index = monitor[7..].parse()?;
                 assert_eq!(scan("Auto", index).version, chosen.version);
+            }
+            if let Some(grid) = &chosen.grid {
+                let cells = &grid.info()["cells"];
+                println!(
+                    "Native character grid for {monitor}: {} x {}",
+                    cells["cols"], cells["rows"]
+                );
+                assert_eq!(chosen.kind, "grid");
             }
             if chosen.image.is_some() {
                 let expected = chosen.scene.as_ref().map(|s| s.dimensions);

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 pub struct Index {
     by_url: Vec<usize>,
-    origins: OnceCell<HashSet<String>>,
+    origins: OnceCell<std::sync::Arc<HashSet<String>>>,
     by_folder: Vec<Vec<usize>>,
     children: Vec<Vec<usize>>,
     roots: Vec<usize>,
@@ -94,12 +94,12 @@ impl Index {
     }
 
     // Build once, on the first icon change. A music site can update its icon on each track.
-    pub fn origins(&self, lib: &Library) -> &HashSet<String> {
+    pub fn origins(&self, lib: &Library) -> &std::sync::Arc<HashSet<String>> {
         self.origins.get_or_init(|| {
             lib.marks
                 .iter()
                 .filter_map(|m| crate::icons::origin(&m.url))
-                .collect()
+                .collect::<HashSet<_>>().into()
         })
     }
 
@@ -110,6 +110,20 @@ impl Index {
         let &id = self.by_url.get(i)?;
         let mark = &lib.marks[id];
         (mark.url == url).then_some((id, mark))
+    }
+
+    // Row numbers can shift during an edit in another window. Only follow
+    // an unchanged, unambiguous entry, even for URLs saved in several folders.
+    pub fn unchanged(&self, lib: &Library, original: &Bookmark) -> Option<usize> {
+        let start = self.by_url.partition_point(|&i| lib.marks[i].url < original.url);
+        let mut matches = self.by_url[start..].iter().copied()
+            .take_while(|&i| lib.marks[i].url == original.url)
+            .filter(|&i| {
+                let current = &lib.marks[i];
+                current.folder == original.folder && current.title == original.title
+            });
+        let index = matches.next()?;
+        matches.next().is_none().then_some(index)
     }
 
     pub fn menu<'a>(
@@ -128,11 +142,10 @@ impl Index {
 
     // Build the order once when the profile loads or the user edits the library.
     // Opening a submenu never reads the order file or sorts the folder tree.
-    pub fn load(lib: &Library, path: &std::path::Path) -> Self {
+    pub fn ordered(lib: &Library, order: &[Folder]) -> Self {
         let mut idx = Self::new(lib);
-        let order = read_order(path);
         if !order.is_empty() {
-            idx.apply_order(lib, &order)
+            idx.apply_order(lib, order)
         }
         idx
     }
@@ -267,13 +280,29 @@ mod tests {
         )?;
         let (loaded, warning) = crate::load_library(tmp.path())?;
         assert!(warning.is_empty());
-        let idx = Index::load(&loaded, &file);
+        let idx = Index::ordered(&loaded, &read_order(&file));
         assert_eq!(
             idx.bar_order(&loaded),
             [p("toolbar/B"), p("Loose"), p("toolbar/A"), p("toolbar/Kid")]
         );
         assert!(loaded.folders.contains(&p("toolbar/Kid/Leaf")));
         Ok(())
+    }
+    #[test]
+    fn bookmark_editor_follows_only_a_unique_unchanged_entry() {
+        let mut lib = Library::default();
+        let mark = Bookmark { title: "One".into(), url: "https://one.test/".into(), folder: vec!["A".into()] };
+        lib.marks = vec![Bookmark { folder: vec!["B".into()], ..mark.clone() }, mark.clone()];
+        assert_eq!(Index::new(&lib).unchanged(&lib, &mark), Some(1));
+        lib.marks.remove(0);
+        assert_eq!(Index::new(&lib).unchanged(&lib, &mark), Some(0));
+        lib.marks.push(mark.clone());
+        assert_eq!(Index::new(&lib).unchanged(&lib, &mark), None);
+        lib.marks.pop();
+        lib.marks[0].title = "Updated".into();
+        assert_eq!(Index::new(&lib).unchanged(&lib, &mark), None);
+        lib.marks.clear();
+        assert_eq!(Index::new(&lib).unchanged(&lib, &mark), None);
     }
     #[test]
     fn directory_pages_keep_ids_and_the_saved_folder_order() {

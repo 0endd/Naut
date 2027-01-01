@@ -7,6 +7,84 @@ use windows::Win32::{
     UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
 };
 pub const LOCK_HOTKEY_ID: i32 = 0x4E54;
+pub fn maximized(frame: HWND) -> bool {
+    unsafe { IsZoomed(frame) }.as_bool()
+}
+
+// Windows takes two signed screen coordinates packed into LPARAM. Tao 0.38
+// passes a pointer instead and can leave its drag flag set when Windows
+// declines the move. Let the frame own each gesture independently.
+fn drag_message(edge: Option<&str>, x: i32, y: i32) -> Option<(WPARAM, LPARAM)> {
+    let hit = match edge {
+        None => HTCAPTION,
+        Some("n") => HTTOP,
+        Some("s") => HTBOTTOM,
+        Some("e") => HTRIGHT,
+        Some("w") => HTLEFT,
+        Some("nw") => HTTOPLEFT,
+        Some("ne") => HTTOPRIGHT,
+        Some("sw") => HTBOTTOMLEFT,
+        Some("se") => HTBOTTOMRIGHT,
+        _ => return None,
+    };
+    let coords = u32::from(x as u16) | (u32::from(y as u16) << 16);
+    Some((WPARAM(hit as usize), LPARAM(coords as isize)))
+}
+
+pub fn begin_frame_drag(frame: HWND, edge: Option<&str>, origin: Option<[i32; 2]>) -> Result<()> {
+    if edge.is_some() && maximized(frame) {
+        return Ok(());
+    }
+    unsafe {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        if let Some([x, y]) = origin {
+            // Both bars start at the client origin. Keep the press point
+            // stable even if the cursor moved while the command was queued.
+            point.x = x;
+            point.y = y;
+            windows::Win32::Graphics::Gdi::ClientToScreen(frame, &mut point).ok()?;
+        } else {
+            GetCursorPos(&mut point)?;
+        }
+        if let Some((hit, coords)) = drag_message(edge, point.x, point.y) {
+            // Post after releasing the child. The native move loop must run
+            // outside the browser's event handler so it can process resizes.
+            let _ = ReleaseCapture();
+            PostMessageW(Some(frame), WM_NCLBUTTONDOWN, hit, coords)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_drag_uses_signed_screen_coordinates_and_native_edges() {
+    for (x, y) in [(0, 0), (3100, 500), (-1870, 20), (420, -900), (-1440, -300)] {
+        let (hit, coords) = drag_message(None, x, y).unwrap();
+        assert_eq!(hit.0, HTCAPTION as usize);
+        assert_eq!((coords.0 as i16 as i32, (coords.0 >> 16) as i16 as i32), (x, y));
+    }
+    for (edge, hit) in [
+        ("n", HTTOP), ("s", HTBOTTOM), ("w", HTLEFT), ("e", HTRIGHT),
+        ("nw", HTTOPLEFT), ("ne", HTTOPRIGHT), ("sw", HTBOTTOMLEFT), ("se", HTBOTTOMRIGHT),
+    ] {
+        assert_eq!(drag_message(Some(edge), 0, 0).unwrap().0.0, hit as usize);
+    }
+    assert!(drag_message(Some(""), 0, 0).is_none());
+}
+
+// Tao retains its own window flags during some transitions. Base the caption
+// button on the real HWND, and distinguish unzooming from unminimizing.
+pub fn toggle_maximize(frame: HWND) -> bool {
+    let show = if unsafe { IsIconic(frame) }.as_bool() {
+        SW_RESTORE
+    } else if maximized(frame) {
+        SW_SHOWNORMAL
+    } else {
+        SW_MAXIMIZE
+    };
+    unsafe { ShowWindowAsync(frame, show) }.as_bool()
+}
+
 thread_local! {static HOTKEY_PROXY:RefCell<Option<Proxy>>=const {RefCell::new(None)};}
 pub fn set_lock_hotkey(hwnd: HWND, on: bool) {
     unsafe {
@@ -29,27 +107,30 @@ impl Host {
     fn new(view: &WebView) -> Self {
         Self(view.hwnd(), view.controller())
     }
-    fn fit_z(&self, parent: HWND, after: Option<HWND>, w: i32, h: i32, x: i32, y: i32) {
+    fn fit_z(&self, parent: HWND, after: Option<HWND>, w: i32, h: i32, x: i32, y: i32) -> bool {
         unsafe {
             if GetParent(self.0).ok() != Some(parent) {
-                return;
+                return false;
             }
             let flags = if after.is_some() {
                 SWP_NOACTIVATE
             } else {
                 SWP_NOZORDER | SWP_NOACTIVATE
             };
-            let _ = SetWindowPos(self.0, after, x, y, w, h, flags);
-            let _ = self.1.SetBounds(RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            });
+            let positioned = SetWindowPos(self.0, after, x, y, w, h, flags).is_ok();
+            self.1
+                .SetBounds(RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                })
+                .is_ok()
+                && positioned
         }
     }
-    fn fit(&self, parent: HWND, w: i32, h: i32, x: i32, y: i32) {
-        self.fit_z(parent, None, w, h, x, y);
+    fn fit(&self, parent: HWND, w: i32, h: i32, x: i32, y: i32) -> bool {
+        self.fit_z(parent, None, w, h, x, y)
     }
 }
 #[derive(Clone)]
@@ -76,7 +157,7 @@ pub fn dock_track(
     }
 }
 pub fn dock_bounds(content: [i32; 4], scale: f64) -> RECT {
-    let pad = (18. * scale).round() as i32;
+    let pad = (10.8 * scale).round() as i32;
     let left = content[0] + pad;
     let top = content[1] + pad;
     let right = (content[0] + content[2] - pad).max(left + 1);
@@ -183,17 +264,33 @@ pub fn bottom_panel_height(window_height: i32, top: i32, border: i32, preferred:
     preferred.min(((window_height - top - border) / 2).max(1))
 }
 
-pub fn panel_rect(width: i32, height: i32, margins: [i32; 4], placement: PanelPlacement) -> [i32; 4] {
+pub fn panel_rect(
+    width: i32,
+    height: i32,
+    margins: [i32; 4],
+    placement: PanelPlacement,
+) -> [i32; 4] {
     let [left, top, right, bottom] = margins;
     match placement {
-        PanelPlacement::Right(w) => [(width - right).max(0), top, w.max(1), (height - top - bottom).max(1)],
-        PanelPlacement::Bottom { border, .. } => [left, (height - bottom).max(0), (width - left - right).max(1), (bottom - border).max(1)],
+        PanelPlacement::Right(w) => [
+            (width - right).max(0),
+            top,
+            w.max(1),
+            (height - top - bottom).max(1),
+        ],
+        PanelPlacement::Bottom { border, .. } => [
+            left,
+            (height - bottom).max(0),
+            (width - left - right).max(1),
+            (bottom - border).max(1),
+        ],
     }
 }
 
 #[derive(Clone)]
 struct Layout {
     frame: HWND,
+    fitted: Option<PhysicalSize<u32>>,
     ui: Host,
     page: Option<Host>,
     extension: Option<(Host, PanelPlacement)>,
@@ -211,6 +308,7 @@ pub fn track(
 ) {
     let layout = Layout {
         frame,
+        fitted: None,
         ui: Host::new(ui),
         page: page.map(Host::new),
         extension: extension.map(|(v, w)| (Host::new(v), w)),
@@ -218,20 +316,63 @@ pub fn track(
         margins,
     };
     LIVE.with(|cell| {
-        let mut frames=cell.borrow_mut();
-        if let Some(old)=frames.iter_mut().find(|f|f.frame==frame) {
-            *old=layout;
+        let mut frames = cell.borrow_mut();
+        if let Some(old) = frames.iter_mut().find(|f| f.frame == frame) {
+            *old = layout;
         } else {
             frames.push(layout);
         }
     });
 }
-thread_local! {static LAST:std::cell::Cell<(u32,u32)>=const {std::cell::Cell::new((0,0))};}
-pub fn current(dim: PhysicalSize<u32>) -> bool {
-    LAST.with(|v| v.get() == (dim.width, dim.height))
+pub fn current(frame: HWND, dim: PhysicalSize<u32>) -> bool {
+    LIVE.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|f| f.frame == frame && f.fitted == Some(dim))
+    })
 }
-pub fn invalidate() {
-    LAST.with(|v| v.set((0, 0)));
+pub fn invalidate(frame: HWND) {
+    LIVE.with(|cell| {
+        if let Some(layout) = cell.borrow_mut().iter_mut().find(|f| f.frame == frame) {
+            layout.fitted = None;
+        }
+    });
+}
+
+// A child HWND and its WebView2 controller have distinct bounds. A queued
+// older size can land after WM_SIZE, especially during restore and DPI changes.
+// Inspect both once after the transition. Never touch a detached player.
+pub fn reconcile(frame: HWND, page: &WebView, expected: Rect) -> bool {
+    if unsafe { GetParent(page.hwnd()) }.ok() != Some(frame) {
+        return false;
+    }
+    let size = expected.size.to_physical::<i32>(1.);
+    let pos = expected.position.to_physical::<i32>(1.);
+    let host_ok = page.bounds().is_ok_and(|b| {
+        b.size.to_physical::<i32>(1.) == size && b.position.to_physical::<i32>(1.) == pos
+    });
+    let ctrl = page.controller();
+    let mut bounds = RECT::default();
+    let viewport_ok = unsafe { ctrl.Bounds(&mut bounds) }.is_ok()
+        && bounds
+            == RECT {
+                left: 0,
+                top: 0,
+                right: size.width,
+                bottom: size.height,
+            };
+    if (!host_ok || !viewport_ok)
+        && !Host::new(page).fit(frame, size.width, size.height, pos.x, pos.y)
+    {
+        invalidate(frame);
+        if unsafe { GetParent(page.hwnd()) }.ok() == Some(frame) {
+            let _ = page.set_bounds(expected);
+        }
+    }
+    unsafe {
+        let _ = ctrl.NotifyParentWindowPositionChanged();
+    }
+    !host_ok || !viewport_ok
 }
 pub fn install(frame: HWND, proxy: Option<Proxy>) {
     HOTKEY_PROXY.with(|cell| cell.replace(proxy));
@@ -254,11 +395,12 @@ pub fn detach(frame: HWND) {
         let _ = RemoveWindowSubclass(frame, Some(on_size), 1);
     }
     LIVE.with(|cell| {
-        let mut frames=cell.borrow_mut();
-        frames.retain(|f|f.frame!=frame);
-        if frames.is_empty() { HOTKEY_PROXY.with(|p|p.take()); }
+        let mut frames = cell.borrow_mut();
+        frames.retain(|f| f.frame != frame);
+        if frames.is_empty() {
+            HOTKEY_PROXY.with(|p| p.take());
+        }
     });
-    invalidate();
 }
 unsafe extern "system" fn on_size(
     frame: HWND,
@@ -287,15 +429,17 @@ unsafe extern "system" fn on_size(
         }
         return result;
     }
-    if msg == WM_SIZE && w.0 != SIZE_MINIMIZED as usize {
+    if msg == WM_SIZE && w.0 == SIZE_MINIMIZED as usize {
+        invalidate(frame);
+    } else if msg == WM_SIZE {
         let width = (l.0 & 65535) as i32;
         let height = ((l.0 >> 16) & 65535) as i32;
-        if let Some(layout) = LIVE.with(|cell| cell.borrow().iter().find(|f|f.frame==frame).cloned())
+        if let Some(layout) =
+            LIVE.with(|cell| cell.borrow().iter().find(|f| f.frame == frame).cloned())
             && width > 0
             && height > 0
         {
-            LAST.with(|v| v.set((width as u32, height as u32)));
-            layout.ui.fit(frame, width, height, 0, 0);
+            let mut ok = layout.ui.fit(frame, width, height, 0, 0);
             let [left, top, right, mut bottom] = layout.margins;
             if let Some((_, PanelPlacement::Bottom { preferred, border })) = &layout.extension {
                 bottom = *border + bottom_panel_height(height, top, *border, *preferred);
@@ -303,11 +447,11 @@ unsafe extern "system" fn on_size(
             let pw = (width - left - right).max(1);
             let ph = (height - top - bottom).max(1);
             if let Some(page) = &layout.page {
-                page.fit(frame, pw, ph, left, top);
+                ok &= page.fit(frame, pw, ph, left, top);
             }
             if let Some((view, placement)) = layout.extension {
                 let [x, y, w, h] = panel_rect(width, height, [left, top, right, bottom], placement);
-                view.fit(frame, w, h, x, y);
+                ok &= view.fit(frame, w, h, x, y);
             }
             if let Some(dock) = layout.dock {
                 let r = dock_rect(
@@ -317,10 +461,19 @@ unsafe extern "system" fn on_size(
                     dock.width,
                     dock.ratio,
                 );
-                dock.host
+                ok &= dock
+                    .host
                     .fit_z(frame, Some(HWND_TOP), r[2], r[3], r[0], r[1]);
                 apply_round_region(dock.host.0, r[2], r[3], dock.scale, &[], [r[0], r[1]]);
             }
+            LIVE.with(|cell| {
+                if let Some(active) = cell.borrow_mut().iter_mut().find(|f| f.frame == frame) {
+                    let same_page =
+                        active.page.as_ref().map(|p| p.0) == layout.page.as_ref().map(|p| p.0);
+                    active.fitted = (ok && same_page && active.margins == layout.margins)
+                        .then_some(PhysicalSize::new(width as u32, height as u32));
+                }
+            });
         }
     }
     unsafe { DefSubclassProc(frame, msg, w, l) }
@@ -418,6 +571,14 @@ pub fn constrain_in_bounds(r: &mut RECT, edge: u32, ratio: f64, scale: f64, boun
 
 const SNAP_TIMER_ID: usize = 0x534E;
 const SNAP_MS: f64 = 160.;
+// Round only after DPI scaling. Keep the same activation distance from
+// the work area while bringing the resting edge 40% closer.
+fn float_inset(scale: f64) -> i32 {
+    (9.6 * scale).round() as i32
+}
+pub fn dock_threshold(scale: f64) -> i32 {
+    (62. * scale).round() as i32 - (10.8 * scale).round() as i32
+}
 pub fn snap_target(
     pos: [i32; 2],
     size: [i32; 2],
@@ -477,17 +638,50 @@ fn dock_drop_always_lands_on_an_edge() {
 
 #[derive(Clone, Copy)]
 struct WindowSnap {
-    frame: HWND,
     start: [i32; 2],
     target: [i32; 2],
     started: Instant,
 }
+// Detached Naut windows share a UI thread. Each player needs its own child
+// controller, monitor scale and in-flight animation.
+struct FloatState {
+    frame: HWND,
+    host: Host,
+    scale: f64,
+    snap: Option<WindowSnap>,
+}
 thread_local! {
-    static VIDEO: RefCell<Option<(HWND, Host, f64)>> = const { RefCell::new(None) };
-    static SNAP: RefCell<Option<WindowSnap>> = const { RefCell::new(None) };
+    static FLOATS: RefCell<Vec<FloatState>> = const { RefCell::new(Vec::new()) };
+}
+fn with_float<T>(frame: HWND, f: impl FnOnce(&mut FloatState) -> T) -> Option<T> {
+    FLOATS
+        .try_with(|v| {
+            let mut list = v.try_borrow_mut().ok()?;
+            list.iter_mut().find(|p| p.frame == frame).map(f)
+        })
+        .ok()
+        .flatten()
+}
+fn forget_float(frame: HWND) {
+    let _ = FLOATS.try_with(|v| {
+        let mut list = v.borrow_mut();
+        list.iter()
+            .position(|p| p.frame == frame)
+            .map(|i| list.swap_remove(i))
+    });
 }
 pub fn video(frame: HWND, view: &WebView, ratio: f64, scale: f64) {
-    VIDEO.with(|v| v.replace(Some((frame, Host::new(view), scale))));
+    cancel_snap(frame);
+    forget_float(frame);
+    let host = Host::new(view);
+    FLOATS.with(|v| {
+        v.borrow_mut().push(FloatState {
+            frame,
+            host,
+            scale,
+            snap: None,
+        })
+    });
     unsafe {
         let _ = SetWindowSubclass(
             frame,
@@ -497,17 +691,139 @@ pub fn video(frame: HWND, view: &WebView, ratio: f64, scale: f64) {
         );
     }
 }
-pub fn stop_video(frame: HWND) {
+pub fn cancel_snap(frame: HWND) {
     unsafe {
         let _ = KillTimer(Some(frame), SNAP_TIMER_ID);
+    }
+    with_float(frame, |p| p.snap = None);
+}
+
+// Pointer-captured drags do not run the Windows move loop. Both release
+// paths must use the same work area, inset, threshold and easing.
+pub fn snap_float(frame: HWND, scale: f64) {
+    cancel_snap(frame);
+    unsafe {
+        use windows::Win32::Graphics::Gdi::*;
+        let mut wr = RECT::default();
+        if GetWindowRect(frame, &mut wr).is_ok() {
+            let mon = MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut info).as_bool() {
+                let pad = float_inset(scale);
+                let work = info.rcWork;
+                let bounds = RECT {
+                    left: work.left + pad,
+                    top: work.top + pad,
+                    right: (work.right - pad).max(work.left + pad + 1),
+                    bottom: (work.bottom - pad).max(work.top + pad + 1),
+                };
+                let size = [wr.right - wr.left, wr.bottom - wr.top];
+                let thresh = (60. * scale).round() as i32 - pad;
+                if let Some(target) = snap_target([wr.left, wr.top], size, bounds, thresh) {
+                    if with_float(frame, |p| {
+                        p.snap = Some(WindowSnap {
+                            start: [wr.left, wr.top],
+                            target,
+                            started: Instant::now(),
+                        });
+                    })
+                    .is_none()
+                    {
+                        return;
+                    }
+                    if SetTimer(Some(frame), SNAP_TIMER_ID, 8, None) == 0 {
+                        cancel_snap(frame);
+                        let _ = SetWindowPos(
+                            frame,
+                            None,
+                            target[0],
+                            target[1],
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn verify_float_snap(frame: HWND, scale: f64) -> Result<()> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(frame, &mut rect)?;
+        let mut mon = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST), &mut mon).ok()?;
+        let pad = float_inset(scale);
+        let work = mon.rcWork;
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        for (x, y, tx, ty) in [
+            (work.left + 2, work.top + 2, work.left + pad, work.top + pad),
+            (
+                work.right - w - 2,
+                work.bottom - h - 2,
+                (work.right - w - pad).max(work.left + pad),
+                (work.bottom - h - pad).max(work.top + pad),
+            ),
+        ] {
+            SetWindowPos(
+                frame,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )?;
+            snap_float(frame, scale);
+            with_float(frame, |p| {
+                p.snap.as_mut().unwrap().started -= Duration::from_millis(200)
+            })
+            .unwrap();
+            let _ = SendMessageW(frame, WM_TIMER, Some(WPARAM(SNAP_TIMER_ID)), None);
+            let mut end = RECT::default();
+            GetWindowRect(frame, &mut end)?;
+            assert_eq!(
+                (
+                    end.left,
+                    end.top,
+                    end.right - end.left,
+                    end.bottom - end.top
+                ),
+                (tx, ty, w, h)
+            );
+            assert!(!maximized(frame));
+            assert_eq!(with_float(frame, |p| p.snap.is_none()), Some(true));
+        }
+        SetWindowPos(
+            frame,
+            None,
+            rect.left,
+            rect.top,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn stop_video(frame: HWND) {
+    cancel_snap(frame);
+    unsafe {
         let _ = RemoveWindowSubclass(frame, Some(video_size), 2);
     }
-    SNAP.with(|s| {
-        if s.borrow().is_some_and(|w| w.frame == frame) {
-            s.take();
-        }
-    });
-    VIDEO.with(|v| v.take());
+    forget_float(frame);
 }
 unsafe extern "system" fn video_size(
     frame: HWND,
@@ -518,57 +834,23 @@ unsafe extern "system" fn video_size(
     data: usize,
 ) -> LRESULT {
     if msg == WM_ENTERSIZEMOVE || msg == WM_DESTROY {
-        unsafe {
-            let _ = KillTimer(Some(frame), SNAP_TIMER_ID);
+        cancel_snap(frame);
+    }
+    if msg == WM_NCDESTROY {
+        forget_float(frame);
+    }
+    if msg == WM_DPICHANGED {
+        let dpi = w.0 & 0xffff;
+        if dpi > 0 {
+            with_float(frame, |p| p.scale = dpi as f64 / 96.);
         }
-        SNAP.with(|s| {
-            if s.borrow().is_some_and(|st| st.frame == frame) {
-                s.take();
-            }
-        });
     }
     if msg == WM_EXITSIZEMOVE {
-        let scale = VIDEO.with(|v| v.borrow().as_ref().map(|(_, _, s)| *s).unwrap_or(1.));
-        unsafe {
-            use windows::Win32::Graphics::Gdi::*;
-            let mut wr = RECT::default();
-            if GetWindowRect(frame, &mut wr).is_ok() {
-                let mon = MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(mon, &mut info).as_bool() {
-                    let pad = (16. * scale).round() as i32;
-                    let work = info.rcWork;
-                    let bounds = RECT {
-                        left: work.left + pad,
-                        top: work.top + pad,
-                        right: (work.right - pad).max(work.left + pad + 1),
-                        bottom: (work.bottom - pad).max(work.top + pad + 1),
-                    };
-                    let size = [wr.right - wr.left, wr.bottom - wr.top];
-                    let thresh = (44. * scale).round() as i32;
-                    if let Some(target) = snap_target([wr.left, wr.top], size, bounds, thresh) {
-                        SNAP.with(|s| {
-                            s.replace(Some(WindowSnap {
-                                frame,
-                                start: [wr.left, wr.top],
-                                target,
-                                started: Instant::now(),
-                            }))
-                        });
-                        let _ = SetTimer(Some(frame), SNAP_TIMER_ID, 8, None);
-                    }
-                }
-            }
-        }
+        let scale = with_float(frame, |p| p.scale).unwrap_or(1.);
+        snap_float(frame, scale);
     }
     if msg == WM_TIMER && w.0 == SNAP_TIMER_ID {
-        let step = SNAP.with(|s| *s.borrow());
-        if let Some(st) = step
-            && st.frame == frame
-        {
+        if let Some(st) = with_float(frame, |p| p.snap).flatten() {
             let t = (st.started.elapsed().as_secs_f64() * 1000. / SNAP_MS).clamp(0., 1.);
             let e = 1. - (1. - t).powi(3);
             let x = st.start[0] + ((st.target[0] - st.start[0]) as f64 * e).round() as i32;
@@ -584,23 +866,21 @@ unsafe extern "system" fn video_size(
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 if t >= 1. {
-                    let _ = KillTimer(Some(frame), SNAP_TIMER_ID);
-                    SNAP.with(|s| s.take());
+                    cancel_snap(frame);
                 }
             }
             return LRESULT(0);
         }
     }
     if msg == WM_SIZING && l.0 != 0 && data > 0 {
-        let scale = VIDEO.with(|v| v.borrow().as_ref().map(|(_, _, s)| *s).unwrap_or(1.));
+        let scale = with_float(frame, |p| p.scale).unwrap_or(1.);
         let r = unsafe { &mut *(l.0 as *mut RECT) };
         constrain(r, w.0 as u32, data as f64 / 1_000_000., scale);
         return LRESULT(1);
     }
     if msg == WM_SIZE
         && w.0 != SIZE_MINIMIZED as usize
-        && let Some((owner, host, _)) = VIDEO.with(|v| v.borrow().clone())
-        && owner == frame
+        && let Some(host) = with_float(frame, |p| p.host.clone())
     {
         host.fit(
             frame,
@@ -672,4 +952,90 @@ fn docked_geometry_stays_inside_browser_and_keeps_ratio() {
             assert!(((r.right - r.left) as f64 / ratio - (r.bottom - r.top) as f64).abs() <= 0.6);
         }
     }
+}
+
+// Keep a snapped music player on its chosen side when switching layouts.
+// An unsnapped player stays at its current origin unless that would clip it.
+fn anchored(pos: i32, len: i32, next: i32, start: i32, end: i32, pad: i32) -> i32 {
+    let gap = end - (pos + len);
+    let edge = if (gap - pad).abs() <= 2 || pos + next > end {
+        end - next - pad
+    } else {
+        pos
+    };
+    edge.clamp(start, (end - next).max(start))
+}
+
+pub fn resize_music(w: &Window, compact: bool) {
+    use windows::Win32::Graphics::Gdi::*;
+    let scale = w.scale_factor();
+    let size = if compact {
+        LogicalSize::new(368., 92.)
+    } else {
+        LogicalSize::new(560., 184.)
+    };
+    let size = size.to_physical::<u32>(scale);
+    let frame = HWND(w.hwnd() as _);
+    cancel_snap(frame);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut old = windows::Win32::Foundation::RECT::default();
+    unsafe {
+        if GetWindowRect(frame, &mut old).is_ok()
+            && GetMonitorInfoW(
+                MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            )
+            .as_bool()
+        {
+            let pad = float_inset(scale);
+            let r = info.rcWork;
+            let width = size.width as i32;
+            let height = size.height as i32;
+            let x = anchored(old.left, old.right - old.left, width, r.left, r.right, pad);
+            let y = anchored(old.top, old.bottom - old.top, height, r.top, r.bottom, pad);
+            if SetWindowPos(
+                frame,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            )
+            .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    w.set_inner_size(size);
+}
+
+#[test]
+fn closer_snap_keeps_the_trigger_and_layout_anchor() {
+    for (scale, pad, dock) in [(1., 10, 11), (1.25, 12, 14), (1.5, 14, 16), (2., 19, 22)] {
+        assert_eq!(float_inset(scale), pad);
+        let bounds = dock_bounds([0, 0, 1920, 1080], scale);
+        assert_eq!((bounds.left, bounds.top), (dock, dock));
+        assert_eq!(bounds.right, 1920 - dock);
+        assert_eq!(bounds.bottom, 1080 - dock);
+        assert_eq!(dock_threshold(scale) + dock, (62. * scale).round() as i32);
+        let compact = anchored(1920 - 560 - pad, 560, 368, 0, 1920, pad);
+        assert_eq!(compact, 1920 - 368 - pad);
+        assert_eq!(anchored(compact, 368, 560, 0, 1920, pad), 1920 - 560 - pad);
+    }
+}
+
+#[test]
+fn changing_music_layout_keeps_snapped_edges_and_avoids_clipping() {
+    assert_eq!(anchored(1536, 368, 560, 0, 1920, 16), 1344);
+    assert_eq!(anchored(1344, 560, 368, 0, 1920, 16), 1536);
+    assert_eq!(anchored(932, 92, 184, 0, 1040, 16), 840);
+    assert_eq!(anchored(-384, 368, 560, -1920, 0, 16), -576);
+    assert_eq!(anchored(490, 368, 560, 0, 1920, 16), 490);
+    assert_eq!(anchored(1480, 368, 560, 0, 1920, 16), 1344);
+    assert_eq!(anchored(672, 552, 840, 0, 1248, 24), 384);
 }

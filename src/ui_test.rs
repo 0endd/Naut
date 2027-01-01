@@ -1,6 +1,592 @@
 use super::*;
 use tao::platform::windows::EventLoopBuilderExtWindows;
 
+const SITES: [&str; 3] = ["www.wikipedia.org", "github.com", "www.youtube.com"];
+
+#[test]
+#[ignore = "visits public websites in a visible, temporary profile"]
+fn public_page_timings() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let settings = Settings { auto_update: false, background: false, idm: false,
+        stream_start: false, sounds: false, ..Default::default() };
+    fs::write(temp.path().join("settings.json"), serde_json::to_vec(&settings)?)?;
+    run_profile(Some(temp.path().to_path_buf()), Some(format!("https://{}/", SITES[0])))
+}
+
+pub(super) struct PublicPages {
+    pub passed: usize,
+    index: usize,
+    start: Instant,
+    next: Instant,
+    pending: Option<std::sync::mpsc::Receiver<String>>,
+}
+
+impl PublicPages {
+    pub fn new() -> Self {
+        Self { passed: 0, index: 0, start: Instant::now(), next: Instant::now(), pending: None }
+    }
+    pub fn count(&self) -> usize { SITES.len() * 2 }
+    pub fn tick(&mut self, app: &mut Browser, flow: &mut ControlFlow) {
+        if self.index >= self.count() { *flow = ControlFlow::Exit; return; }
+        if Instant::now() >= self.next {
+            let host = SITES[self.index % SITES.len()];
+            let mut done = false;
+            if let Some(rx) = &self.pending && let Ok(raw) = rx.try_recv() {
+                self.pending = None;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && v[0] == host && v[1] == 200 && v[3].as_f64().unwrap_or_default() > 0.
+                    && v[4].as_f64().unwrap_or_default() > 0. && v[5] == true
+                {
+                    eprintln!("SITE {} host/status/response/paint/load/content/now {} wall={}", self.index, v, self.start.elapsed().as_millis());
+                    self.passed += 1;
+                    done = true;
+                }
+            }
+            if !done && self.start.elapsed().as_secs() >= 20 {
+                eprintln!("SITE timeout {host}");
+                done = true;
+            }
+            if done {
+                self.index += 1;
+                self.pending = None;
+                if self.index == self.count() { *flow = ControlFlow::Exit; return; }
+                self.start = Instant::now();
+                app.navigate(format!("https://{}/", SITES[self.index % SITES.len()])).unwrap();
+            }
+            if self.pending.is_none() && let Some(page) = app.page() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let script = "(()=>{const n=performance.getEntriesByType('navigation')[0];return [location.hostname,n?.responseStatus,n?.responseStart,performance.getEntriesByName('first-contentful-paint')[0]?.startTime,n?.loadEventEnd,!!document.body?.textContent?.trim(),performance.now()]})()";
+                if page.evaluate_script_with_callback(script, move |v| { let _ = tx.send(v); }).is_ok() {
+                    self.pending = Some(rx);
+                }
+            }
+            self.next = Instant::now() + Duration::from_millis(120);
+        }
+        if !matches!(*flow, ControlFlow::ExitWithCode(_)) && !matches!(*flow, ControlFlow::WaitUntil(t) if t < self.next) {
+            *flow = ControlFlow::WaitUntil(self.next);
+        }
+    }
+}
+
+#[test]
+#[ignore = "briefly opens isolated browser windows to verify tab return and recovery"]
+fn move_live_tab_back_and_recover() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let settings = Settings { auto_update: false, ublock: false, background: false, idm: false,
+        stream_start: false, sounds: false, ..Default::default() };
+    fs::write(temp.path().join("settings.json"), serde_json::to_vec(&settings)?)?;
+    run_profile(Some(temp.path().to_path_buf()), None)
+}
+
+pub(super) fn exercise_windows(app: &mut Browser, events: &mut tao::event_loop::EventLoop<Msg>) -> Result<()> {
+    // Win11 can show the active caption in the anti-aliased corner pixels.
+    // Check the backing colour on a real frame, including after theme changes.
+    {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CAPTION_COLOR};
+        let mut sample = app.prefs.clone();
+        sample.theme = "Custom".into();
+        sample.base_colour = "#121218".into();
+        for prefs in [&sample, &app.prefs] {
+            let expected = hex_colorref(prefs.theme_colours().0).unwrap();
+            match set_caption_colour(app.hwnd(), expected) {
+                Ok(()) => eprintln!("DWM accepted caption {}", prefs.theme_colours().0),
+                Err(e) => { eprintln!("Caption colour unsupported: {e}"); continue; }
+            }
+            let mut caption = 0u32;
+            let result = unsafe {
+                DwmGetWindowAttribute(app.hwnd(), DWMWA_CAPTION_COLOR, (&mut caption as *mut u32).cast(), 4)
+            };
+            // Older Windows versions do not expose per-window caption colours.
+            if result.is_ok() {
+                assert_eq!(caption, expected);
+                eprintln!("DWM caption matched {}", prefs.theme_colours().0);
+            }
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/example", listener.local_addr()?);
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let until = Instant::now() + Duration::from_secs(95);
+        let _ = listener.set_nonblocking(true);
+        let mut loads = 0;
+        while loads < 3 && Instant::now() < until {
+            let Ok((mut socket, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10)); continue;
+            };
+            let _ = socket.set_nonblocking(false);
+            let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut request = [0; 2048];
+            let _ = socket.read(&mut request);
+            if request.starts_with(b"GET /example ") { loads += 1; }
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<!doctype html><link rel=icon href=data:,><input id=draft value=clean>");
+        }
+        loads
+    });
+    let wait_page = |page: &WebView, script: &str| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            page.evaluate_script_with_callback(script, move |value| { let _ = tx.send(value); })?;
+            if webview2_com::wait_with_pump(rx)? == "true" { return Ok(()); }
+            if Instant::now() > until { return Err(format!("Page state missing: {script}").into()); }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let original = app.window.id();
+    let tab = app.fresh_tab();
+    let id = tab.id;
+    app.tabs.push(tab);
+    app.switch_to(1, false, Some(url.clone()))?;
+    let handle = app.page().unwrap().hwnd();
+    wait_page(app.page().unwrap(), "!!document.querySelector('#draft') && (draft.value='kept')==='kept'")?;
+    // Exercise the normal controls in a real window with a live child page.
+    assert!(app.native.is_none());
+    wait_page(&app.ui, "typeof receiveFrame==='function'")?;
+    app.painting.borrow_mut().clear();
+    app.render();
+    wait_page(&app.ui, "!!state?.tabs[state.active]?.url")?;
+    let margins = app.margins();
+    app.handle(Msg::Shortcut(id, "bookmark"))?;
+    wait_page(&app.ui, "!!$('.quickBookmark') && $('aside').hidden")?;
+    assert_eq!(app.margins(), margins);
+    let size = app.window.inner_size();
+    app.ui.evaluate_script("window.draftWidth=innerWidth;$('.quickBookmark input').value='Keep this name'")?;
+    app.ui.set_bounds(rect(0, 0, size.width - 210, size.height))?;
+    let aligned = "Math.abs($('.quickBookmark').getBoundingClientRect().right - $('#bar [data-op=bookmark]').getBoundingClientRect().right)<2 && $('.quickBookmark input').value==='Keep this name'";
+    wait_page(&app.ui, &format!("innerWidth<draftWidth && {aligned}"))?;
+    app.layout();
+    wait_page(&app.ui, &format!("innerWidth===draftWidth && {aligned}"))?;
+    let save = |tab, address: &str, revision| {
+        Msg::Command("quickBookmarkSave".into(), json!([1, tab, url, null,
+            {"title":"Saved", "url":address, "folder":["Work"]}, true, revision]).to_string())
+    };
+    let revision = app.revision;
+    app.handle(save(id + 1, &url, revision))?;
+    app.handle(save(id, "invalid", revision))?;
+    assert_eq!(app.revision, revision);
+    assert!(app.library.folders.is_empty());
+    app.handle(save(id, &url, revision))?;
+    wait_page(&app.ui, "!$('.quickBookmark')")?;
+    assert_eq!(app.library.marks.len(), 1);
+    assert_eq!(app.library.marks[0].folder, ["Work"]);
+    assert_eq!(app.margins(), margins);
+    wait_page(app.page().unwrap(), "draft.value==='kept'")?;
+    // Both windows discover the same saved files, with different action IDs.
+    app.prefs.recover_tabs = true;
+    app.prefs.https = true;
+    app.policy.apply(&app.prefs);
+    let data = app.path.parent().unwrap().to_owned();
+    let restore_url = url.replace("/example", "/restored");
+    let mut saved = Tab::new(91);
+    saved.url = restore_url.clone();
+    let mut blocked = Tab::new(92);
+    blocked.url = "http://restricted.invalid/".into();
+    {
+        let mut one = recovery::Recovery::new(&data);
+        one.configure(true)?;
+        one.save(std::slice::from_ref(&saved), 0, true)?;
+        let mut two = recovery::Recovery::new(&data);
+        two.configure(true)?;
+        two.save(&[saved, blocked], 0, true)?;
+    }
+    app.recovery.configure(true)?;
+    // Keep a same-address popup pending while its opener changes windows.
+    // The controller must follow without a reload in either direction.
+    app.page().unwrap().evaluate_script("window.open(location.href,'_blank')")?;
+    for _ in 0..100 {
+        app.accept_popup(id)?;
+        if app.popups.pages().any(|t| t.opener == Some(id)) { break; }
+        wait_page(&app.ui, "true")?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pending = |app: &Browser| {
+        app.popups.pages().find(|t| t.opener == Some(id)).unwrap().page.as_ref().unwrap().hwnd()
+    };
+    let popup = pending(app);
+    assert_eq!(unsafe { GetParent(popup)? }, app.hwnd());
+    app.detach_tab(events, id)?;
+    assert_eq!(app.windows.len(), 1);
+    assert_eq!(pending(app), popup);
+    assert_eq!(unsafe { GetParent(popup)? }, HWND(app.windows[0].window.hwnd() as _),
+        "pending popup stayed in the old window");
+    let child = app.windows[0].window.id();
+    let session_id = |r: &recovery::Recovery, count| {
+        r.summary().as_array().unwrap().iter().find(|v| v["count"].as_u64()==Some(count))
+            .unwrap()["id"].as_u64().unwrap()
+    };
+    let other_id = session_id(&app.windows[0].recovery, 1);
+    let remove_id = session_id(&app.recovery, 1);
+    let mixed_id = session_id(&app.recovery, 2);
+    let other_mixed_id = session_id(&app.windows[0].recovery, 2);
+    app.handle(Msg::Command("forgetSession".into(), remove_id.to_string()))?;
+    assert_eq!(app.windows[0].recovery.action_index(other_id), None, "stale Forget in second window");
+    app.handle(Msg::Command("restoreSession".into(), mixed_id.to_string()))?;
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].url, restore_url);
+    assert_eq!(app.recovery.action_index(mixed_id), None);
+    assert_eq!(app.windows[0].recovery.action_index(other_mixed_id), None);
+    assert_eq!(app.recovery.summary()[0]["count"], 1, "blocked tab lost");
+    assert_eq!(app.windows[0].recovery.summary()[0]["count"], 1);
+    let mut reopened = recovery::Recovery::new(&data);
+    reopened.configure(true)?;
+    assert_eq!(reopened.summary()[0]["count"], 1);
+    app.select_tab(0, false);
+    let retained = session_id(&app.recovery, 1);
+    assert!(app.restore_session(0).is_err());
+    let empty = app.fresh_tab();
+    app.tabs.push(empty);
+    app.select_tab(1, false);
+    let restored_id = app.tabs[0].id;
+    app.handle(Msg::Command("close".into(), restored_id.to_string()))?;
+    app.handle(Msg::Command("forgetSession".into(), retained.to_string()))?;
+    assert!(app.recovery.is_empty() && app.windows[0].recovery.is_empty());
+    // Leave an editor open in one window while the other deletes a row.
+    let mut library = Library::default();
+    for title in ["first", "second"] {
+        library.marks.push(Bookmark {
+            title: title.into(), url: format!("https://{title}.invalid/"), folder: vec![],
+        });
+    }
+    app.store_library(library)?;
+    let original_revision = app.revision;
+    let remove = json!(["marks", 0, original_revision]).to_string();
+    let edit = json!([0, {"title":"edited", "url":"https://edited.invalid/", "folder":[]}, false, original_revision]);
+    app.switch_frame(0);
+    app.handle(Msg::Command("forget".into(), remove.clone()))?;
+    app.switch_frame(0);
+    assert!(app.handle(Msg::Command("forget".into(), remove)).is_err());
+    assert!(app.handle(Msg::Command("edit".into(), edit.to_string())).is_err());
+    assert_eq!(app.library.marks.len(), 1);
+    assert_eq!(app.library.marks[0].title, "second");
+    app.undo_deletion(app.revision)?;
+    assert_eq!(app.library.marks[0].title, "first");
+    assert_eq!(app.library.marks[1].title, "second");
+    for target in [ShortcutTarget::Window(child), ShortcutTarget::Tab(id)] {
+        assert_eq!(app.recipient(&Event::UserEvent(target.message("close"))), Some(0));
+    }
+    assert_eq!(app.recipient(&Event::UserEvent(ShortcutTarget::Window(original).message("close"))), None);
+    app.switch_frame(0);
+    assert!(app.merge_tab(id, 0)?);
+    app.close_frame(0)?;
+    assert_eq!(pending(app), popup);
+    assert_eq!(unsafe { GetParent(popup)? }, app.hwnd());
+    let popup_id = app.popups.pages().find(|t| t.opener == Some(id)).unwrap().id;
+    {
+        let page = app.popups.pages().find(|t| t.id == popup_id).unwrap().page.as_ref().unwrap();
+        wait_page(page, "document.querySelector('#draft')?.value==='clean'")?;
+    }
+    app.commit_popup(popup_id)?;
+    assert!(app.tabs.iter().any(|t| t.id == popup_id && t.url == url),
+        "direct link to the current URL was mistaken for a download redirect");
+    app.handle(Msg::Command("close".into(), popup_id.to_string()))?;
+    assert!(app.windows.is_empty() && app.window.id() == original);
+    assert_eq!(app.page().unwrap().hwnd(), handle);
+    wait_page(app.page().unwrap(), "draft.value==='kept'")?;
+    // Use a disposable local player and the site's tab classification, with
+    // the ordinary pause and discard deadlines advanced instead of waiting.
+    let idx = app.active;
+    let original_prefs = (app.prefs.saver, app.prefs.unload_idle);
+    app.prefs.saver = true;
+    app.prefs.unload_idle = true;
+    app.tabs[idx].url = "https://music.youtube.com/watch?v=fixture".into();
+    app.tabs[idx].loading = false;
+    let player = r#"(()=>{
+        const audio = document.createElement('audio')
+        document.body.append(audio)
+        const data = new Uint8Array(44+160000)
+        const h = new DataView(data.buffer)
+        for(const [offset,label] of [[0,'RIFF'],[8,'WAVEfmt '],[36,'data']])
+            data.set(new TextEncoder().encode(label),offset)
+        for(const [k,v] of [[4,data.length-8],[16,16],[24,8000],[28,16000],[40,data.length-44]])
+            h.setUint32(k,v,true)
+        for(const [k,v] of [[20,1],[22,1],[32,2],[34,16]])h.setUint16(k,v,true)
+        audio.src=URL.createObjectURL(new Blob([data],{type:'audio/wav'}))
+        audio.loop=true
+        window.playFromDevice=()=>audio.play()
+        navigator.mediaSession.setActionHandler('play',window.playFromDevice)
+        audio.play()
+    })()"#;
+    unsafe {
+        app.page().unwrap().webview().CallDevToolsProtocolMethod(
+            windows::core::w!("Runtime.evaluate"),
+            &windows::core::HSTRING::from(json!({"expression":player,"userGesture":true}).to_string()),
+            &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+        )?;
+    }
+    wait_page(app.page().unwrap(), "document.querySelector('audio')?.currentTime>0")?;
+    app.handle(Msg::Audio(id, true))?;
+    app.select_tab(0, false);
+    let paused = "document.querySelector('audio').pause();navigator.mediaSession.playbackState='paused'";
+    app.tabs[idx].page.as_ref().unwrap().evaluate_script(paused)?;
+    wait_page(app.tabs[idx].page.as_ref().unwrap(), "document.hidden && document.querySelector('audio').paused")?;
+    app.handle(Msg::Audio(id, false))?;
+    if std::env::var_os("NAUT_TEST_LONG_PAUSE").is_some() {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(65) {
+            app.check_background();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.ui.evaluate_script_with_callback("1", move |_| { let _ = tx.send(()); })?;
+            webview2_com::wait_with_pump(rx)?;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(app.tabs[idx].sleep_at.is_none() && app.tabs[idx].idle_unload_at.is_none());
+        eprintln!("Paused player retained after {start:?} for {:?}", start.elapsed());
+    }
+    app.tabs[idx].sleep_at = Some(Instant::now());
+    app.tabs[idx].idle_unload_at = Some(Instant::now());
+    app.check_background();
+    assert!(!app.tabs[idx].unloaded, "paused music lost its media session");
+    assert!(app.tabs[idx].sleep_at.is_none());
+    app.set_minimised(true);
+    let page = app.tabs[idx].page.as_ref().unwrap();
+    assert!(!is_suspended(page));
+    page.evaluate_script("window.resumeTime=document.querySelector('audio').currentTime;playFromDevice()")?;
+    wait_page(page, "document.hidden && document.querySelector('audio').currentTime>resumeTime")?;
+    eprintln!("Playback advanced in the original hidden player");
+    page.evaluate_script("document.querySelector('audio').pause()")?;
+    app.set_minimised(false);
+    app.tabs[idx].url = url.clone();
+    (app.prefs.saver, app.prefs.unload_idle) = original_prefs;
+    app.select_tab(idx, false);
+    assert_eq!(app.page().unwrap().hwnd(), handle);
+    let hwnd = handle.0 as isize;
+    app.handle(Msg::PageStalled(id, 0))?;
+    assert!(app.tabs[app.active].stalled.is_none());
+    app.handle(Msg::PageStalled(id, hwnd))?;
+    let (_, token) = app.tabs[app.active].stalled.unwrap();
+    app.handle(Msg::PageResponded(id, token - Duration::from_millis(1)))?;
+    assert!(app.tabs[app.active].stalled.is_some());
+    app.handle(Msg::PageResponded(id, token))?;
+    assert!(app.tabs[app.active].stalled.is_none());
+    wait_page(app.page().unwrap(), "draft.value==='kept'")?;
+    app.page_exited(id, 0);
+    assert!(app.page().is_some());
+    // Simulate the renderer-exit notification without killing a shared process.
+    app.handle(Msg::PageExited(id, handle.0 as isize))?;
+    assert!(app.page().is_none() && app.tabs[app.active].crashed);
+    app.handle(Msg::Audio(id, true))?;
+    app.handle(Msg::MediaResult(id, "playing".into()))?;
+    assert!(!app.tabs[app.active].playing && !app.tabs[app.active].has_media);
+    app.handle(Msg::Command("reload".into(), String::new()))?;
+    wait_page(app.page().unwrap(), "document.querySelector('#draft')?.value==='clean'")?;
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[app.active].url, url);
+    assert!(!app.tabs[app.active].crashed);
+    assert_eq!(server.join().unwrap(), 3);
+    let site = app.active;
+    app.switch_to(1 - site, false, None)?;
+    app.tabs[site].reduced = true;
+    let mut changed = app.prefs.clone();
+    changed.zoom = 125;
+    changed.dark_sites = !changed.dark_sites;
+    app.prepare_preferences(&changed)?;
+    assert!(app.tabs[site].pending_zoom && app.tabs[site].pending_dark.is_some());
+    app.prefs = changed;
+    app.switch_to(site, false, None)?;
+    assert!(!app.tabs[site].pending_zoom && app.tabs[site].pending_dark.is_none());
+    app.resident_trim_at = None;
+    app.handle(Msg::Command("close".into(), id.to_string()))?;
+    assert!(app.resident_trim_at.is_some() && app.unloaded_origin.is_some());
+    let remaining = app.tabs[app.active].id;
+    for stale in [id.to_string(), "invalid".into()] {
+        assert!(!app.handle(Msg::Command("close".into(), stale))?);
+        assert_eq!(app.tabs[app.active].id, remaining);
+    }
+    // Reorder and close before the controls receive another render. The
+    // delayed second click must not close the tab that slid into the gap.
+    for _ in 0..20 {
+        let extra = app.fresh_tab();
+        let target = extra.id;
+        app.tabs.push(extra);
+        app.handle(Msg::Command("moveTab".into(), json!([target, 0]).to_string()))?;
+        app.handle(Msg::Command("select".into(), target.to_string()))?;
+        assert_eq!(app.tabs[app.active].id, target);
+        assert!(!app.handle(Msg::Shortcut(target, "close"))?);
+        assert!(!app.handle(Msg::Command("close".into(), target.to_string()))?);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[app.active].id, remaining);
+    }
+    let fixture = tempfile::tempdir()?;
+    fs::write(fixture.path().join("manifest.json"), r#"{"manifest_version":3,"name":"Local test panel","version":"1.0","action":{"default_popup":"popup.html"}}"#)?;
+    fs::write(fixture.path().join("popup.html"), "<!doctype html><p id=probe>Test</p>")?;
+    let info = app.extensions.install(app.blocker.anchor(), fixture.path())?;
+    app.open_extension_panel(&info.id)?;
+    wait_page(&app.extension_panel.as_ref().unwrap().1, "!!document.querySelector('#probe')")?;
+    extension_usage::request(app, 42)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut report = None;
+    events.run_return(|event, _, flow| {
+        *flow = ControlFlow::WaitUntil(deadline);
+        if let Event::UserEvent(Msg::InWindow(_, msg)) = event
+            && let Msg::ExtensionUsage(42, data) = *msg { report = Some(data); }
+        if report.is_some() || Instant::now() >= deadline { *flow = ControlFlow::Exit; }
+    });
+    let report = report.ok_or("Extension report timed out")?;
+    let rows: Vec<(String, String)> = serde_json::from_str(&report)?;
+    assert!(rows.iter().any(|(name, value)| name.contains("Local test panel") && value.contains("MiB")), "{report}");
+    Ok(())
+}
+
+#[test]
+fn video_viewport_after_restore_and_tearoff() -> Result<()> {
+    use windows::Win32::Graphics::Gdi::*;
+    let temp = tempfile::tempdir()?;
+    let events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let first = tearoff::builder(false).build(&events)?;
+    let second = tearoff::builder(false).build(&events)?;
+    let a = HWND(first.hwnd() as _);
+    let b = HWND(second.hwnd() as _);
+    let mut ctx = WebContext::new(Some(temp.path().join("Runtime")));
+    let bar = WebViewBuilder::new_with_web_context(&mut ctx).build_as_child(&first)?;
+    let bar2 = WebViewBuilder::new().with_environment(bar.environment()).build_as_child(&second)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let page = WebViewBuilder::new().with_environment(bar.environment())
+        .with_ipc_handler(move |_| { let _ = tx.send(()); })
+        .with_html(r#"<!doctype html><style>video{position:fixed;inset:0;width:100vw;height:100vh}</style>
+            <video muted></video><script>window.onload=()=>{window.keep=42;window.ipc.postMessage('ok')}</script>"#)
+        .build_as_child(&first)?;
+    webview2_com::wait_with_pump(rx)?;
+    for frame in [a, b] { resize::install(frame, None); }
+    resize::track(a, &bar, Some(&page), None, [0, 72, 0, 0], None);
+    resize::track(b, &bar2, None, None, [0, 72, 0, 0], None);
+    let check = |window: &Window, w: u32, h: u32| -> Result<()> {
+        window.set_inner_size(PhysicalSize::new(w, h));
+        let size = window.inner_size();
+        assert!(resize::current(HWND(window.hwnd() as _), size));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (tx, rx) = std::sync::mpsc::channel();
+            page.evaluate_script_with_callback(
+                "(()=>{const r=document.querySelector('video').getBoundingClientRect();return [r.width*devicePixelRatio,r.height*devicePixelRatio,window.keep]})()",
+                move |value| { let _ = tx.send(value); },
+            )?;
+            let [width, height, keep]: [f64; 3] = serde_json::from_str(&webview2_com::wait_with_pump(rx)?)?;
+            assert_eq!(keep, 42.);
+            if (width - size.width as f64).abs() <= 2. && (height - (size.height - 72) as f64).abs() <= 2. {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "stale video {width}x{height} in {size:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for (w, h) in [(1610, 960), (880, 628), (1610, 960), (960, 706)] {
+        check(&first, w, h)?;
+    }
+    // A menu cuts a temporary hole in the site's HWND. A moved tab must
+    // leave that clipping behind, including when the old menu closes late.
+    unsafe {
+        let region = CreateRectRgn(0, 0, 520, 310);
+        assert_ne!(SetWindowRgn(page.hwnd(), Some(region), true), 0);
+    }
+    tearoff::move_page(&page, &second)?;
+    resize::track(a, &bar, None, None, [0, 72, 0, 0], None);
+    resize::track(b, &bar2, Some(&page), None, [0, 72, 0, 0], None);
+    check(&second, 1490, 890)?;
+    first.set_inner_size(PhysicalSize::new(930u32, 612u32));
+    assert!(resize::current(a, first.inner_size()));
+    assert!(resize::current(b, second.inner_size()));
+    resize::detach(a);
+    check(&second, 1080, 780)?;
+    resize::detach(b);
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        let clip = GetWindowRgn(page.hwnd(), probe);
+        let _ = DeleteObject(probe.into());
+        assert_eq!(clip, RGN_ERROR, "moved tab kept the previous window's menu clip");
+    }
+    Ok(())
+}
+
+// Simulate a user gesture in WebView2 with distinct local header/body delays.
+// Assert ordering, so the test also works on a busy machine.
+#[test]
+fn link_feedback_precedes_slow_response() -> Result<()> {
+    use std::io::{Read, Write};
+    let origin = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = origin.local_addr()?;
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = origin.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request)?;
+        let head = format!("<!doctype html><body>{}", "x".repeat(2048));
+        let end = "<script>window.ipc.postMessage('parsed')</script>";
+        std::thread::sleep(Duration::from_millis(250));
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len() + end.len())?;
+        std::thread::sleep(Duration::from_millis(400));
+        socket.write_all(end.as_bytes())
+    });
+    let temp = tempfile::tempdir()?;
+    let mut events = EventLoopBuilder::<Msg>::with_user_event().with_any_thread(true).build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    let proxy = events.create_proxy();
+    let load = events.create_proxy();
+    let mut ctx = WebContext::new(Some(temp.path().join("Runtime")));
+    let page = WebViewBuilder::new_with_web_context(&mut ctx)
+        .with_bounds(rect(0, 0, 800, 600))
+        .with_ipc_handler(move |req| send(&proxy, "testLink", req.body()))
+        .with_on_page_load_handler(move |stage, url| {
+            if matches!(stage, wry::PageLoadEvent::Started) && url.starts_with("http://127.0.0.1:") {
+                let _ = load.send_event(Msg::Loading(1, true));
+            }
+        })
+        .with_html(format!(r#"<!doctype html><a style="display:block;height:120px" href="http://{addr}/link">Open</a>
+            <script>onload=()=>window.ipc.postMessage('ready')</script>"#))
+        .build_as_child(&parent)?;
+    let navigation = events.create_proxy();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut click = Instant::now();
+    let mut stages = Vec::new();
+    events.run_return(|event, _, flow| {
+        *flow = ControlFlow::WaitUntil(deadline);
+        if Instant::now() >= deadline {
+            *flow = ControlFlow::Exit;
+            return;
+        }
+        let Event::UserEvent(msg) = event else { return };
+        match msg {
+            Msg::Command(_, arg) if arg == "ready" => {
+                protocol::install_navigation(&page, privacy::Policy::default(), false, 1, navigation.clone()).unwrap();
+                let params = json!({"expression":"document.querySelector('a').click()", "userGesture":true});
+                click = Instant::now();
+                unsafe {
+                    page.webview().CallDevToolsProtocolMethod(
+                        windows::core::w!("Runtime.evaluate"),
+                        &windows::core::HSTRING::from(params.to_string()),
+                        &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(
+                            Box::new(|_, _| Ok(()))),
+                    ).unwrap();
+                }
+            }
+            Msg::LinkStart(1) => stages.push(("start", click.elapsed())),
+            Msg::Loading(1, true) => stages.push(("content", click.elapsed())),
+            Msg::Command(_, arg) if arg == "parsed" => {
+                stages.push(("parsed", click.elapsed()));
+                *flow = ControlFlow::Exit;
+            }
+            _ => {}
+        }
+    });
+    eprintln!("Local navigation {stages:?}");
+    assert_eq!(stages.iter().map(|s| s.0).collect::<Vec<_>>(), ["start", "content", "parsed"]);
+    server.join().unwrap()?;
+    Ok(())
+}
+
+// WebView2 pumps messages between run_return calls. A Tao WaitUntil timer
+// can fire during that gap, after the event handler has been removed.
+// Dropping the sender cancels this wake-up when a stage finishes early.
+fn test_timeout(proxy: Proxy, seconds: u64) -> std::sync::mpsc::Sender<()> {
+    let (cancel, timeout) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if matches!(timeout.recv_timeout(Duration::from_secs(seconds)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            send(&proxy, "testTimeout", "");
+        }
+    });
+    cancel
+}
+
 // Exercise the packaged HTML and real WebView2 without showing a window or opening sites.
 #[test]
 fn toolbar_editor_and_tabs() -> Result<()> {
@@ -45,10 +631,47 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    receiveFrame({prefs:{...prefs,compact:true}},null)
    if(state.tabs[0].title!=="Live title"||!state.prefs.compact)throw Error("partial preferences frame")
    update(s)
+   {
+    const fire=(node,type,x,id=7)=>node.dispatchEvent(new PointerEvent(type,{
+     bubbles:true,pointerId:id,isPrimary:true,button:0,buttons:1,screenX:x,screenY:21,clientX:Math.round(320/devicePixelRatio),clientY:16
+    }))
+    const area=$('#drag')
+    if(area.offsetWidth<16||area.offsetHeight<10)throw Error('missing window drag area')
+    for(const target of [area,$('#titleRow span')]){
+     fire(target,'pointerdown',10)
+     fire(target,'pointermove',12)
+     fire(target,'pointercancel',12)
+     fire(target,'pointermove',30)
+     fire(target,'pointerdown',-64)
+     fire(target,'pointermove',-49,8)
+     fire(target,'pointermove',-42)
+     fire(target,'pointermove',-32)
+     fire(target,'pointerup',-32)
+     target.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0}))
+    }
+    for(const target of [$('#strip [data-op=new]'),$('.slot .tab'),$('#maximize')]){
+     fire(target,'pointerdown',20)
+     fire(target,'pointermove',80)
+     fire(target,'pointerup',80)
+    }
+   }
    const settingsBtn=$('#toolbar [data-op=privacy]')
    const quickOpen=()=>settingsBtn.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,button:2}))
    if(quickOpen()||!$('#quickSettings')||$('#quickSettings .quickZoom'))throw Error('new tab quick settings')
-   if(all('#quickSettings [role=menuitemcheckbox]').length!==11||all('#quickSettings .quickLinks button').length!==4||!$('#quickSettings').textContent.includes('Memory saver')||!$('#quickSettings [data-toggle=tor]')||!$('#quickSettings [data-toggle=tor_kill_switch]')||!$('#quickSettings .torStatus'))throw Error('quick settings switches')
+   const master=$('#quickMaster'),backToNormal=$('#quickSettings .quickVolume button')
+   if(master.min!=='0'||master.max!=='200'||master.value!=='100'||!master.offsetWidth)throw Error('quick volume range')
+   for(const value of [0,200]){
+    master.value=value
+    master.dispatchEvent(new Event('input',{bubbles:true}))
+    if(backToNormal.textContent!==value+'%'||backToNormal.classList.contains('boosted')!==(value>100))throw Error('quick volume readout')
+    master.dispatchEvent(new Event('change',{bubbles:true}))
+   }
+   backToNormal.click()
+   if(master.value!=='100'||!master.isConnected)throw Error('quick volume reset')
+   update({...s,prefs:{...s.prefs,master_volume:127}})
+   if(master.value!=='127')throw Error('quick volume state')
+   update(s)
+   if(all('#quickSettings [role=menuitemcheckbox]').length!==10||all('#quickSettings .quickLinks button').length!==4||!$('#quickSettings').textContent.includes('Memory saver')||!$('#quickSettings [data-toggle=tor]')||!$('#quickSettings [data-toggle=tor_kill_switch]')||!$('#quickSettings .torStatus'))throw Error('quick settings switches')
    quickOpen()
    if($('#quickSettings')||settingsBtn.getAttribute('aria-expanded')!=='false')throw Error('right click to close')
    if(settingsBuilt||$('#pages section')||$('#quickEditor'))throw Error('settings eagerly mounted')
@@ -66,10 +689,91 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if($('.engineMenu [aria-current] b')?.textContent!=='Brave'||!$('#url').placeholder.includes('Brave'))throw Error('page engine selection')
    picker.click()
    if($('.engineMenu')||settingsBuilt)throw Error('engine toggle before settings')
+   {
+    const page={...s,panel:'',tabs:[{...s.tabs[0],url:'https://example.org/'}]}
+    update(page)
+    const star=$('#bar [data-op=bookmark]')
+    const geometry=()=>JSON.stringify(Array.from(all('header svg,#url,.tab span'),el=>{
+     const style=getComputedStyle(el)
+     return [el.getBoundingClientRect(),style.font,el.querySelector('path')?.getAttribute('d')]
+    }))
+    const before=geometry()
+    $('header').dispatchEvent(new PointerEvent('pointerleave'))
+    window.dispatchEvent(new Event('blur'))
+    await new Promise(resolve=>setTimeout(resolve,850))
+    if(window.planNative||geometry()!==before)throw Error('toolbar shifted after pointer leave')
+    const mark={title:'Test',url:page.tabs[0].url,folder:['toolbar']}
+    const open=(id=null)=>showQuickBookmark(1,mark.url,id,mark,0)
+    open()
+    const box=$('.quickBookmark')
+    if(!$('aside').hidden||box.offsetWidth>316||box.getBoundingClientRect().top<$('header').getBoundingClientRect().bottom)throw Error('bookmark dropdown bounds')
+    catalog([[['toolbar'],['constructor']],[],[0],0])
+    const [pencil,name,address,dest,add,child,remove,cancel,save]=box.firstChild.elements
+    if(dest.value!=='["toolbar"]'||dest.options[2].text!=='constructor'||!remove.hidden||!address.parentElement.hidden)throw Error('bookmark folder defaults')
+    name.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true}))
+    if(!box.isConnected)throw Error('tab dismissed bookmark')
+    pencil.click();add.click()
+    if(!address.offsetWidth||!child.offsetWidth||box.scrollWidth>box.clientWidth)throw Error('expanded fields')
+    child.value='Reading';name.value=' My page ';save.click();save.click()
+    bookmarkSaved(box.ticket,'Invalid folder')
+    if(save.disabled||!box.textContent.includes('Invalid folder')||name.value!==' My page ')throw Error('bookmark validation lost edits')
+    window.dispatchEvent(new Event('resize'))
+    if(!box.isConnected||name.value!==' My page '||child.value!=='Reading')throw Error('resize discarded bookmark draft')
+    dest.value='["constructor"]';dest.dispatchEvent(new Event('change'))
+    update({...page,revision:1,bar:false})
+    catalog([[['toolbar']],[],[],0],1)
+    if(!box.isConnected||name.value!==' My page '||dest.value||!save.disabled)throw Error('missing folder silently changed destination')
+    dest.value='[]';dest.dispatchEvent(new Event('change'))
+    if(save.disabled||!box.isConnected)throw Error('replacement folder unusable')
+    bookmarkSaved(box.ticket,null)
+    if(box.isConnected||star.getAttribute('aria-expanded')!=='false')throw Error('bookmark did not close')
+    update(page)
+    catalog([[['toolbar']],[],[],0],0)
+    open(9);bookmarkSaved(box.ticket,null)
+    $('.quickBookmark .danger').click()
+    open(9)
+    const edited=$('.quickBookmark')
+    edited.querySelector('input').value='Draft'
+    update({...page,revision:2})
+    catalog([[['toolbar']],[],[],0],2,[edited.ticket,4])
+    if(!edited.isConnected||edited.querySelector('input').value!=='Draft')throw Error('catalog discarded draft')
+    edited.querySelector('.danger').click()
+    open(4)
+    const conflict=$('.quickBookmark')
+    update({...page,revision:3})
+    catalog([[['toolbar']],[],[],0],3,[conflict.ticket,null])
+    if(!conflict.isConnected||!conflict.querySelector('.primary').disabled||!conflict.querySelector('.danger').disabled||!conflict.querySelector('[role=alert]').textContent)throw Error('stale bookmark still actionable')
+    conflict.querySelector('.cancel').click()
+    update(page)
+    open();open()
+    if($('.quickBookmark'))throw Error('bookmark toggle')
+    open()
+    $('.quickBookmark input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
+    if($('.quickBookmark'))throw Error('bookmark escape')
+    open();update({...page,tabs:[{...page.tabs[0],url:'https://example.org/other'}]})
+    if($('.quickBookmark'))throw Error('stale dropdown after navigation')
+    catalog([[],[],[],null])
+   }
    update({...s,incognito:false,prefs:{...s.prefs,recover_tabs:true},sessions:[{count:2,clean:true,time:1}]})
    if($('#restorePrompt').hidden||$('#restorePrompt').textContent!=='Restore 2 tabs')throw Error('lazy session prompt')
    update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
    const mounted=$('#quickEditor')
+   if(!$('[data-pref=stream_border]')||!$('[data-pref=stream_start]'))throw Error('missing capture protection controls')
+   extensionReport(usageTicket,[['Test panel','4.0 MiB · 0.5% CPU']])
+   if(!$('#extReadings').textContent.includes('4.0 MiB'))throw Error('resource reading')
+   update({...s,tabs:[{...s.tabs[0],url:'https://example.org/',crashed:true}]})
+   if($('#pageCrash').hidden||$('#recoverPage').dataset.op!=='reload')throw Error('missing crash action')
+   update({...s,bookmarkUndo:[8,'Folder deleted'],warning:'Folder deleted'})
+   if(!$('#pageCrash').hidden||$('#deleteUndo').hidden||$('#libraryUndo').hidden)throw Error('missing undo')
+   const lone=slots.get(1)
+   beginTabDrag({button:0,target:lone.firstChild,pointerId:90,clientX:14,clientY:12})
+   moveTabDrag({pointerId:90,clientX:30,clientY:150})
+   stripTabs.dispatchEvent(new PointerEvent('lostpointercapture',{pointerId:89}))
+   if(!draggingTab)throw Error('another pointer cancelled tab drag')
+   endTabDrag(true)
+   suppressTabClick=false
+   update({...s,tabs:[{...s.tabs[0],url:settingsUrl}]})
+   if(!$('#deleteUndo').hidden||!$('#libraryUndo').hidden)throw Error('undo offered after restore')
    if(!settingsBuilt||!mounted||!$('#masterSlider')||!$('#quickList button'))throw Error('first settings visit')
    if(names.join()!==Array.from($('[data-pref=engine]').options,o=>o.value).join())throw Error('toolbar and settings engine order')
    update(s)
@@ -81,9 +785,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(!$('#quickSettings'))throw Error('left click quick settings')
    settingsBtn.click()
    if($('#quickSettings'))throw Error('left click to close')
-   update({...s,prefs:{...s.prefs,quick_hidden:['saver','history','palette']}})
+   update({...s,prefs:{...s.prefs,quick_hidden:['saver','history','palette','masterVolume']}})
    settingsBtn.click()
-   if($('#quickSettings [data-toggle=saver]')||$('#quickSettings .historyItem')||all('#quickSettings .quickLinks button').length!==3||$('#quickPalette [data-quick-item=saver]')===null||!$('#quickSettings .allSettings'))throw Error('hidden quick settings')
+   if($('#quickMaster')||$('#quickSettings [data-toggle=saver]')||$('#quickSettings .historyItem')||all('#quickSettings .quickLinks button').length!==3||$('#quickPalette [data-quick-item=saver]')===null||!$('#quickSettings .allSettings'))throw Error('hidden quick settings')
    settingsBtn.click()
    update({...s,prefs:{...s.prefs,quick_order:['sounds','ublock'],menus:QUICK_PLAN}})
    settingsBtn.click()
@@ -172,6 +876,10 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    $('[data-action="pause:7"]').click()
    updateDownloads([{...file,status:'Paused',resume:true}])
    if(!$('[data-action="resume:7"]'))throw Error('resume button')
+   updateDownloads([{...file,status:'Network error',resume:true}])
+   if(!$('#downloadsMenu .clearDownloads').hidden||!$('[data-action="resume:7"]'))throw Error('clear would discard a resumable transfer')
+   updateDownloads([{...file,status:'Network error',resume:true},{...file,id:8,status:'Complete'}])
+   if($('#downloadsMenu .clearDownloads').hidden)throw Error('cannot clear completed transfers')
    updateDownloads([{...file,bytes:1024}])
    if(!$('.downloadInfo small').textContent.includes('Finishing'))throw Error('finishing download')
    updateDownloads([{...file,status:'Blocked',bytes:0,total:0}])
@@ -206,6 +914,32 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    catalog([[['Work']],[{title:'Site A',url:'https://a.example/'},{title:'Site B',url:'https://b.example/'}],[0],null])
    if($('#bookmarkBar').hidden)throw Error('catalog arrived after toolbar plan')
    const bmBtns=[...$('#bookmarkBar').children].filter(b=>b.dataset.bmDrag)
+   const pressFixture={target:bmBtns[1],pointerType:'mouse',pointerId:231,button:0}
+   if(blankSiteTab()!==1||sitePressTarget(pressFixture)!==bmBtns[1])throw Error('blank bookmark press')
+   const removeButton=document.createElement('span')
+   removeButton.className='x'
+   bmBtns[1].append(removeButton)
+   if(sitePressTarget({...pressFixture,target:removeButton}))throw Error('delete triggered a site preparation')
+   removeButton.remove()
+   for(const override of [{ctrlKey:true},{shiftKey:true},{button:1},{pointerType:'touch'},{target:bmBtns[0]}]){
+    if(sitePressTarget({...pressFixture,...override}))throw Error('unwanted site preparation')
+   }
+   for(const target of [$('#url'),$('#query')]){
+    startSitePress({...pressFixture,target,button:2})
+    startSitePress({...pressFixture,target})
+   }
+   startSitePress(pressFixture)
+   window.dispatchEvent(new PointerEvent('pointercancel',{pointerId:231}))
+   startSitePress(pressFixture)
+   bmBtns[1].dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerId:231}))
+   if(sitePressTarget({...pressFixture,target:$('#quick .shortcut:not(.addShortcut) .tile')})!==$('#quick .shortcut:not(.addShortcut)'))throw Error('shortcut press')
+   const savedPressState=state
+   for(const override of [{incognito:true},{prefs:{...state.prefs,prepare_input:false}},{tabs:[{id:1,private:true,url:''}]},{tabs:[{id:1,url:'https://example.org'}]}]){
+    state={...savedPressState,...override}
+    if(blankSiteTab()!=null)throw Error('unwanted blank view')
+    startSitePress({...pressFixture,target:$('#url')})
+   }
+   state=savedPressState
    const fRect=bmBtns[0].getBoundingClientRect(),mRect=bmBtns[1].getBoundingClientRect()
    const previewReady=async()=>{
     const drag=bmDrag
@@ -215,14 +949,23 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    async function groupDrag(source,target,commit){
     const a=source.getBoundingClientRect(),b=target.getBoundingClientRect()
     const action=(type,r)=>new PointerEvent(type,{bubbles:true,button:0,pointerId:19,clientX:r.left+r.width/2,clientY:r.top+r.height/2})
+    if(commit)startSitePress({target:source,button:0,pointerType:'mouse',pointerId:19})
     source.dispatchEvent(action('pointerdown',a))
     window.dispatchEvent(action('pointermove',b))
     await previewReady()
     if(!$('.bmGhost.bmGroup')||!target.classList.contains('dropInto'))throw Error('new folder indicator')
+    window.dispatchEvent(new PointerEvent('pointercancel',{pointerId:20}))
+    if(!bmDrag)throw Error('another pointer cancelled bookmark drag')
     if(commit)window.dispatchEvent(action('pointerup',b))
     else window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
     if($('.bmGhost')||bmDrag||target.classList.contains('dropInto'))throw Error('group cleanup')
-    suppressBmClick=false
+    // Use the empty area of the open menu or bar. Clicking the page
+    // intentionally dismisses this menu before the following reorder.
+    const surface=target.parentElement
+    const click=()=>surface.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1}))
+    if(commit&&click())throw Error('drop also clicked through')
+    surface.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,pointerId:19}))
+    if(!click())throw Error('fresh click swallowed after drag')
    }
    await groupDrag(bmBtns[1],bmBtns[2],false)
    await groupDrag(bmBtns[1],bmBtns[2],true)
@@ -297,6 +1040,30 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))
    if($('.dropRight,.dropInto,.bmPlaces,.bmGhost'))throw Error('cancelled link drag')
    suppressBmClick=false
+   // Leave B long enough for A to replace it. Hover B a second time
+   // without releasing, then cancel by dropping back on its button.
+   async function springTo(button,path,items){
+    moveFolderPointer('pointermove',button)
+    await previewReady()
+    for(let i=0;i<90&&panels()[0]?.anchor!==button;i++)await new Promise(r=>setTimeout(r,10))
+    if(panels()[0]?.anchor!==button)throw Error('menu failed to reopen '+path)
+    folderLinks([0,path,items,[]])
+   }
+   const bItems=[{title:'First',url:'https://example.org/',folder:['toolbar','B']},
+                 {title:'Second',url:'https://second.invalid/',folder:['toolbar','B']}]
+   startMoving(firstLink)
+   await springTo(fa,['toolbar','A'],[])
+   if(firstLink.isConnected)throw Error('old bookmark still connected')
+   await springTo(fb,['toolbar','B'],bItems)
+   if(!bmDrag.drop.returning||bmDrag.drop.out||!panels()[0].firstChild.classList.contains('bmDragging'))throw Error('missing return to source')
+   moveFolderPointer('pointerup',fb)
+   if(bmDrag||$('.bmDragging,.bmGhost,.dropInto,.dropRight'))throw Error('return cleanup')
+   suppressBmClick=false
+   startMoving(panels()[0].firstChild)
+   moveFolderPointer('pointermove',fa)
+   moveFolderPointer('pointerup',fb)
+   if(bmDrag||$('.bmGhost'))throw Error('fast return cleanup')
+   suppressBmClick=false
    closeMenu()
    startMoving(fa);await dropMoving(fb)
    startMoving(fb);await dropMoving(fa,true)
@@ -305,8 +1072,12 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    suppressBmClick=false
    update({...s,warning:'Test warning banner'})
    if($('#warning').hidden||!$('#warningText').textContent.includes('Test warning'))throw Error('warning show')
+   if($('#warning').offsetWidth>innerWidth*.6||$('#warning').offsetHeight>30)throw Error('warning sizing')
    $('#warningClose').click()
    if(!$('#warning').hidden)throw Error('warning close button')
+   update({...s,warning:'Temporary notice'})
+   await new Promise(resolve=>setTimeout(resolve,3700))
+   if(!$('#warning').hidden)throw Error('warning did not dismiss')
    update({...s,update:{current:'0.2.3',phase:'available',version:'0.2.4',title:'Naut 0.2.4',notes:'',url:'https://github.com/0endd/Naut/releases/tag/v0.2.4',progress:0,message:'',dismissed:false}})
    if($('#updateBanner').hidden||!$('#updateBannerText').textContent.includes('0.2.4'))throw Error('update banner show')
    $('#updateBannerClose').click()
@@ -350,7 +1121,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update(s)
    const address=$('#url')
    address.focus()
-   suggestions(suggestionId,'url',[['Test','https://example.org','history']])
+   suggestions(suggestionId,'url',[['Test','https://example.org','history','example.org',11]])
    if(!$('.suggestions button'))throw Error('address suggestions')
    closeMenu();address.blur()
    for(const input of [address,$('#query')]){
@@ -358,7 +1129,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     const edit=type=>{
      input.value='exa'
      input.dispatchEvent(new InputEvent('input',{inputType:type,bubbles:true}))
-     suggestions(suggestionId,input.id,[['Test','https://example.org/','history']])
+     suggestions(suggestionId,input.id,[['Test','https://example.org/','history','example.org',11]])
     }
     edit('insertFromPaste')
     if(input.value!=='exa'||!$('.suggestions button'))throw Error('paste changed '+input.id)
@@ -405,6 +1176,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    const bar=$('#bookmarkBar')
    if(bar.parentElement.id!=='toolNav'||bar.previousElementSibling.id!=='reload'||bar.parentElement.nextElementSibling.id!=='bar')throw Error('inline position')
    $('#bookmarkBar button').click()
+   folderLinks([0,['Work'],[],[99],state.revision+1])
    folderLinks([0,['Work'],[{title:'Test link',url:'https://example.org/'}],[1]])
    if(!$('.bookmarkPopup')||!$('.bookmarkPopup').textContent.includes('Test link'))throw Error('folder menu')
    if(!$('.bookmarkPopup .letter'))throw Error('icon fallback')
@@ -423,16 +1195,32 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    $('.markMenu input').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))
    if(!siteImage.isConnected||panels().length!==1||$('.markMenu'))throw Error('escape closed parent folder')
    closeMenu()
-   editEntry({id:9,mark:{title:'Test link',url:'https://example.org/',folder:['Work']}})
+   editEntry({id:9,revision:73,mark:{title:'Test link',url:'https://example.org/',folder:['Work']}})
    if(editing.id!==9||$('#editor').hidden||$('#itemUrl').value!=='https://example.org/')throw Error('edit existing bookmark')
-   $('#cancelEdit').click()
+   $('#deleteItem').click()
    if(rightClick($('#bookmarkBar button')))throw Error('folder context')
-   markActions(editSerial,{path:['Work']});closeMenu()
+   markActions(editSerial,{path:['Work']})
+   $('.markMenu .danger').click()
+   if(!$('.markMenu .folderConfirm p')?.textContent.includes('subfolders'))throw Error('folder confirm')
+   $('.markMenu .folderConfirm button').click()
+   if(!$('.markMenu .danger')||$('.markMenu .folderConfirm'))throw Error('folder cancel')
+   $('.markMenu .danger').click()
+   $('.markMenu .folderConfirm .danger').click()
+   if($('.markMenu'))throw Error('confirmed folder menu still open')
+   editFolder(['Work'])
+   $('#deleteItem').click()
+   $('#folderConfirmation button').click()
+   if($('#editor').hidden||$('#folderConfirmation'))throw Error('editor cancel')
+   $('#deleteItem').click()
+   $('#folderConfirmation .danger').click()
+   if(!$('#editor').hidden||$('#folderConfirmation'))throw Error('editor confirmed')
    editEntry({path:['Work']})
    if(!editing.folder||$('#editor').hidden||$('#itemName').value!=='Work')throw Error('edit existing folder')
    $('#cancelEdit').click()
    showRows(['marks','',0,[],false,['Work'],[1]])
    if($('.subfolder span').textContent!=='Docs')throw Error('folder row')
+   showRows(['marks','',0,[],false,['Work'],[99],state.revision+1])
+   if($('.subfolder span').textContent!=='Docs')throw Error('stale folder rows')
    $('.subfolder').click()
    $('#createFolder').click()
    $('#itemName').value='Sites'
@@ -490,6 +1278,9 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    const left=first.getBoundingClientRect().left
    const disappearing=slots.get(9)
    const right=slots.get(2)
+   disappearing.firstChild.click()
+   disappearing.querySelector('.x').click()
+   right.firstChild.dispatchEvent(new MouseEvent('auxclick',{bubbles:true,button:1}))
    const beforeClose=right.getBoundingClientRect().left
    update({...t,prefs:{...s.prefs,motion:true}})
    if(!right.firstChild.classList.contains('active')||slots.has(9))throw Error('wrong active tab on close')
@@ -528,10 +1319,13 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update(t)
    const sampleBar=document.createElement('div')
    sampleBar.style.cssText='position:fixed;inset:0 0 auto;height:45px;background:#254061;z-index:100'
+   let barMeasurements=0
+   const measureBar=sampleBar.getBoundingClientRect.bind(sampleBar)
+   sampleBar.getBoundingClientRect=()=>{barMeasurements++;return measureBar()}
    document.body.append(sampleBar)
    const sampled=SAMPLE_CODE
    sampleBar.remove()
-   if(sampled!=='#254061')throw Error('top bar sample '+sampled)
+   if(sampled!=='#254061'||barMeasurements!==1)throw Error('top bar sample '+sampled+' measurements '+barMeasurements)
    const inactive=$('.slot[data-id="1"]')
    inactive.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true}))
    if(inactive.querySelector('.level output').textContent!=='95%'||$('.slot[data-id="2"] .level'))throw Error('tab volume')
@@ -543,10 +1337,72 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(mb.hidden||mb.classList.contains('playing')||!mb.querySelector('.play'))throw Error('tab play button')
    update(t)
    if(!mb.hidden)throw Error('tab media button did not hide')
+   const homeTint={...s,prefs:{...s.prefs,wallpaper:'Alpine',match_site:true,motion:false}}
+   update(homeTint)
+   if($('header').dataset.tint!==skyTop)throw Error('new tab sky tint')
+   update({...homeTint,prefs:{...homeTint.prefs,match_site:false}})
+   if($('header').dataset.tint)throw Error('home tint toggle')
    const tinted={...s,tabs:[{...s.tabs[0],url:'https://example.org/',colour:'#254061'}],prefs:{...s.prefs,match_site:true,motion:false}}
    update(tinted)
    if(inactive.pendingVolume||inactive.querySelector('.level.show'))throw Error('pending level survived navigation')
    if(getComputedStyle($('header')).backgroundColor!=='rgb(37, 64, 97)')throw Error('header tint')
+   {
+     const pixel=document.createElement('canvas').getContext('2d',{willReadFrequently:true})
+     const sample=(node,pseudo=null)=>{
+       pixel.clearRect(0,0,1,1)
+       pixel.fillStyle=getComputedStyle(node,pseudo).backgroundColor
+       pixel.fillRect(0,0,1,1)
+       const [r,g,b,a]=pixel.getImageData(0,0,1,1).data
+       if(a!==255)throw Error('transparent menu or tab')
+       return [r,g,b]
+     }
+     const difference=(a,b)=>Math.max(...a.map((c,i)=>Math.abs(c-b[i])))
+     const checkMenu=(selector,ink,min=12)=>{
+       const menu=$(selector)
+       if(!menu||getComputedStyle(menu).color!==ink||difference(sample(menu),sample($('header')))<min)
+         throw Error('site menu contrast '+selector)
+     }
+     const white='rgb(255, 255, 255)',black='rgb(0, 0, 0)'
+     const original=getComputedStyle(document.body).getPropertyValue('--surface')
+     const gray={...tinted,idmEnabled:true,idmAvailable:true,tabs:[{...tinted.tabs[0],colour:'#111111'}]}
+     update(gray)
+     downloadsBtn.click()
+     checkMenu('#downloadsMenu',white)
+     $('#downloadsMenu').update([{id:12,name:'sample.zip',status:'Paused',bytes:30,total:100,resume:true}])
+     const cancelLabel=$('#downloadsMenu .cancelBtn')
+     if(getComputedStyle(cancelLabel).color!=='rgb(255, 188, 196)')throw Error('dark site cancel')
+     const toggle=$('#downloadsMenu .idmSwitch i')
+     if(getComputedStyle(toggle).backgroundColor!==white)throw Error('site switch colour')
+     // A late colour update on this tab should restyle the open menu in place.
+     const bright={...gray,tabs:[{...gray.tabs[0],colour:'#fff8ed'}]}
+     update(bright)
+     checkMenu('#downloadsMenu',black)
+     if(getComputedStyle(cancelLabel).color!=='rgb(112, 0, 23)')throw Error('light site cancel')
+     if(getComputedStyle(toggle).backgroundColor!==black||getComputedStyle(toggle,'::before').backgroundColor===black)throw Error('switch on light page')
+     update({...bright,tabs:[{...bright.tabs[0],colour:'#aaaabb'}]})
+     if(getComputedStyle(cancelLabel).color!==black)throw Error('mid-tone site cancel')
+     for(const [colour,ink] of [['#a50036',white],['#f3b740',black]]){
+       update({...gray,tabs:[{...gray.tabs[0],colour}]})
+       checkMenu('#downloadsMenu',ink,55)
+       const bar=sample($('header'))
+       if(difference(bar,sample($('.tab.active')))!==0||difference(bar,sample($('#strip')))<50)throw Error('active tab separation '+colour)
+     }
+     update({...bright,prefs:{...bright.prefs,match_site:false}})
+     if($('header').dataset.tint||document.body.hasAttribute('data-site-tonal')||getComputedStyle($('#downloadsMenu')).getPropertyValue('--surface')!==original)throw Error('menu tint reset')
+     // Changing tabs dismisses menus. Newly opened ones use the new site.
+     update({...tinted,tabs:[...bright.tabs,{...tinted.tabs[0],id:920,url:'https://example.net/'}],active:1})
+     if($('#downloadsMenu'))throw Error('downloads stayed open across tabs')
+     quickOpen()
+     checkMenu('#quickSettings',white)
+     closeMenu()
+     extensionsBtn.click()
+     checkMenu('#extensionsMenu',white)
+     closeMenu()
+     $('.enginePicker').click()
+     checkMenu('.engineMenu',white)
+     closeMenu()
+     if(getComputedStyle(document.body).getPropertyValue('--surface')!==original)throw Error('site colour leaked into theme')
+   }
    update({...tinted,pageZoom:100})
    const testRequest={id:tinted.tabs[0].id,site:'https://example.org',device:'Camera',token:31}
    function checkDeviceLayout(remember=false){
@@ -561,6 +1417,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    }
    devicePrompt(testRequest)
    checkDeviceLayout()
+   if(getComputedStyle($('#devicePanel')).backgroundColor===getComputedStyle($('header')).backgroundColor)throw Error('permission popup separation')
    if(!$('#devicePanel b')||$('#devicePanel b').textContent!==testRequest.site)throw Error('missing site name')
    $('#devicePanel .grant').click()
    devicePrompt({...testRequest,device:'Microphone',token:32})
@@ -589,6 +1446,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    closeMenu()
    quickOpen()
    const qs=$('#quickSettings'),saver=qs.querySelector('[data-toggle=saver]')
+   if(qs.querySelector('[data-toggle=ublock]')||$('#quickEditor [data-quick-item=ublock]'))throw Error('uBlock still in quick settings')
    const bounds=qs.getBoundingClientRect()
    if(bounds.right>innerWidth||bounds.bottom>innerHeight||bounds.top<settingsBtn.getBoundingClientRect().bottom)throw Error('quick settings bounds')
    if(!saver.matches('[aria-checked=true]'))throw Error('initial quick toggle')
@@ -647,6 +1505,28 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    hit.click()
    if(!$('#settingResults').hidden||$('[data-pref=saver]').closest('section').hidden)throw Error('settings jump')
    if(!$('#pages [data-pref=zoom]').hasAttribute('data-number')||$('#pages [data-pref=engine]').hasAttribute('data-number'))throw Error('preference option types')
+   const navButtons=all('#settings nav button[data-section]')
+   const categories=all('#pages > section[data-category]')
+   if(navButtons.length!==13||categories.length!==13||all('#settings .navGroup').length!==4)throw Error('missing settings category')
+   navButtons.forEach((button,index)=>{
+    const page=categories[index]
+    if(page.dataset.category!==button.dataset.section||page.querySelector('h1').textContent!==button.textContent)throw Error('settings order '+button.textContent)
+   })
+   const ownerOf=key=>$('[data-pref='+key+']').closest('section').dataset.category
+   if(ownerOf('zoom')!=='globe'||ownerOf('popout_quality')!=='player'||ownerOf('video_low_memory')!=='speed')throw Error('settings placement')
+   if(all('[data-shortcut]').length!==bindingRows.size)throw Error('duplicate shortcut')
+   await searchFor('jump to tab 8')
+   $('#settingResults button').click()
+   const jumps=$('[data-shortcut=tab8]').closest('details')
+   if(!jumps?.open||jumps.closest('section').hidden)throw Error('collapsed shortcut search')
+   jumps.open=false
+   await searchFor('edit site shortcuts')
+   $('#settingResults button').click()
+   if($('#appearancePage').hidden||!$('#quickAdd').classList.contains('searchHit'))throw Error('shortcut editor search')
+   await searchFor('cookies by domain')
+   $('#settingResults button').click()
+   if($('#dashboardPage').hidden||!$('#cookieSites').closest('details').open)throw Error('nested privacy search')
+   $('#cookieSites').closest('details').open=false
    const advanced=$('[data-pref=devtools]').closest('.prefMore')
    if(advanced.open)throw Error('advanced settings started expanded')
    await searchFor('developer tools')
@@ -697,9 +1577,12 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    privacyReport(reportId,'usage',['https://example.invalid',2048])
    privacyReport(reportId-1,'counts',{blocked:80,denied:3})
    if($('#blockedCount').textContent!=='23'||$('#deniedCount').textContent!=='2'||$('#cookieCount').textContent!=='4'||$('#cookieSites span').textContent!=='<test>'||!$('#permissionSites').textContent.includes('Camera')||!$('#siteStorage').textContent.includes('2 KB'))throw Error('privacy dashboard')
-   const savedTabs={...s,prefs:{...s.prefs,recover_tabs:true},sessions:[{count:2,time:Date.now(),clean:false}]}
+   const savedTabs={...s,prefs:{...s.prefs,recover_tabs:true},sessions:[{id:47,count:2,time:Date.now(),clean:false}]}
    update(savedTabs)
    if($('#restorePrompt').hidden||$('#restorePrompt').textContent!=='Recover 2 tabs'||$('#savedSessions').hidden)throw Error('session recovery')
+   $('#restorePrompt').click()
+   $('#savedSessions button').click()
+   $('#savedSessions button:last-child').click()
    update({...savedTabs,tabs:[{...s.tabs[0],private:true}]})
    if(!$('#restorePrompt').hidden)throw Error('private session prompt')
    update(preferences)
@@ -723,6 +1606,11 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(all('#quick .shortcut:not(.addShortcut)').length!==1||$('#quick .shortcut').textContent.trim()!=='Demo'||!$('#quick .addShortcut'))throw Error('shortcut replacement')
    $('#quick .addShortcut').click()
    if($('#quickModal').hidden)throw Error('add shortcut modal')
+   const dialog=$('#homeQuickForm')
+   if($('#homeQuickName').clientWidth<190||dialog.offsetWidth>312||dialog.offsetHeight>190||dialog.scrollWidth>dialog.clientWidth)throw Error('shortcut dialog layout')
+   $('#homeQuickCancel').click()
+   openQuickModal(0)
+   if($('#homeQuickRemove').hidden||dialog.scrollWidth>dialog.clientWidth||dialog.offsetHeight>190)throw Error('edit shortcut layout')
    $('#homeQuickCancel').click()
    if(!$('#quickModal').hidden)throw Error('add shortcut cancel')
    $('#quick .shortcut').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:120,clientY:120}))
@@ -736,6 +1624,35 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update(preferences)
    if(all('#quick .shortcut:not(.addShortcut)').length!==2||!$('#quick .addShortcut'))throw Error('default shortcuts')
    if(all('#quick .bundledIcon').length!==2||!$('#quick .shortcut').title.startsWith('https://discord.com/channels/@me')||!$('#quick .shortcut:nth-child(2)').title.startsWith('https://fmhy.net/'))throw Error('bundled shortcut icons')
+   {
+     // The editor is in Settings. Measure the actual new tab, then return.
+     update({...preferences,active:0})
+     if($('#home').hidden||$('#quick').hidden)throw Error('new tab is hidden')
+     const bar=$('#search'),field=$('#query'),add=$('#quick .addShortcut')
+     const brand=$('#home .brand svg[role="img"][aria-label="Naut"]')
+     if(!brand||!brand.querySelector('path'))throw Error('missing new-tab logo')
+     const logoBox=brand.getBoundingClientRect(),searchBox=bar.getBoundingClientRect()
+     if(!logoBox.width||logoBox.bottom>=searchBox.top||
+        Math.abs(logoBox.left+logoBox.right-searchBox.left-searchBox.right)>2)throw Error('new-tab logo alignment')
+     const pixel=new OffscreenCanvas(1,1).getContext('2d')
+     const alpha=()=>{
+       pixel.clearRect(0,0,1,1)
+       pixel.fillStyle=getComputedStyle(bar).backgroundColor
+       pixel.fillRect(0,0,1,1)
+       return pixel.getImageData(0,0,1,1).data[3]
+     }
+     const before=field.value
+     field.value=''
+     const idle=alpha()
+     field.value='Naut'
+     const typing=alpha()
+     field.value=before
+     if(idle<120||idle>=typing||typing>=255)throw Error('search transparency '+idle+'/'+typing)
+     if(add.offsetWidth<34||add.offsetWidth!==add.offsetHeight)throw Error('add shortcut target')
+     const bounds=$('#quick').getBoundingClientRect()
+     if(bounds.top<bar.getBoundingClientRect().bottom||$('#quick').scrollWidth>$('#quick').clientWidth)throw Error('shortcut overflow')
+     update(preferences)
+   }
    editLink(0)
    $('#quickName').value='New name'
    $('#quickUrl').value='example.org'
@@ -756,6 +1673,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    update(preferences)
    showGroup(groups.findIndex(g=>g[1]==='puzzle'))
    if(!$('#extArchive')||!$('#extFolder')||!$('#extList'))throw Error('extensions settings')
+   if(!$('#pages section:not([hidden]) [data-pref=ublock]'))throw Error('missing built-in extension')
    update({...preferences,extensions:[{id:'demo-1',name:'Demo Ext',version:'1.0',description:'Test ext',options:'options.html',enabled:true,runtime_id:'abc'}]})
    $('#extList .linkTools button').click()
    if(!$('#toolEditor textarea').value.includes('extension:demo-1'))throw Error('extension toolbar insertion')
@@ -763,6 +1681,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    if(pill.offsetHeight!==22||getComputedStyle(pill).paddingTop!=='3px'||!pill.classList.contains('checked'))throw Error('extension switch alignment')
    extensionsBtn.click()
    if(!$('#extensionsMenu')?.textContent.includes('Demo Ext')||$('#extensionsMenu .switch').offsetWidth!==38)throw Error('extensions dropdown')
+   if($('#extensionsMenu [aria-label="Enable uBlock Origin"]')?.getAttribute('aria-checked')!==String(!!state.ubo))throw Error('built-in extension switch')
    extensionsBtn.click()
    if($('#extensionsMenu'))throw Error('extensions dropdown did not close')
    openSection('palette')
@@ -772,10 +1691,15 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    downloadsBtn.click()
    if(!$('#downloadsMenu .idmSwitch')?.disabled)throw Error('private IDM')
    extensionsBtn.click()
-   if(!$('#extensionsMenu .emptyMenu')||$('#extensionsMenu .extRow'))throw Error('incognito extensions menu')
+   if(!$('#extensionsMenu .emptyMenu')||all('#extensionsMenu .extRow').length!==1||!$('#extensionsMenu [aria-label="Enable uBlock Origin"]'))throw Error('incognito extensions menu')
    closeMenu()
    if($('.privateTab .tab b')?.textContent!=='Incognito'||!$('#idmToggle').disabled||!$('[data-pref=remember_sites]').disabled)throw Error('incognito controls')
+   update({...s,incognito:false,idmAvailable:true,idmEnabled:false,prefs:{...s.prefs,idm:false,protect_downloads:false}})
+   if(!$('[data-pref=idm_min_mb]').disabled||!$('#idmInfo').textContent.includes('IDM is off'))throw Error('inactive IDM settings')
+   update({...s,incognito:false,idmAvailable:true,idmEnabled:true,prefs:{...s.prefs,protect_downloads:true,compact:true,theme:'Rose',motion:false}})
+   if(!$('#idmToggle').disabled||!$('[data-pref=idm_min_mb]').disabled||!$('[data-pref=winrar_extract]').disabled||!$('[data-pref=winrar_extract]').closest('.row').textContent.includes('Download protection'))throw Error('download protection conflicts')
    update({...s,incognito:false,idmAvailable:true,idmEnabled:true,prefs:{...s.prefs,protect_downloads:false,compact:true,theme:'Rose',motion:false}})
+   if($('[data-pref=idm_min_mb]').disabled)throw Error('IDM not re-enabled')
    if($('#privateBtn span')||$('#idmToggle').disabled||$('#idmToggle').getAttribute('aria-checked')!=='true')throw Error('IDM controls')
    if($('header').offsetHeight!==62)throw Error('compact header height')
    checkLayout()
@@ -786,6 +1710,13 @@ fn toolbar_editor_and_tabs() -> Result<()> {
    const custom={...preferences,picture:1,prefs:{...s.prefs,theme:'Custom',base_colour:'#f2e8dc',accent_colour:'#464388',wallpaper:'Picture',picture_dim:40,picture_fit:'Fit',motion:false}}
    update(custom)
    if(getComputedStyle($('#strip')).backgroundColor!=='rgb(242, 232, 220)')throw Error('custom base')
+   {
+     const selected=$('.tab.active'),idle=$('.tab:not(.active)')
+     const fills=[$('#strip'),idle,selected].map(n=>getComputedStyle(n,n===idle?'::before':null).backgroundColor)
+     if(fills[2]!==getComputedStyle($('header')).backgroundColor||getComputedStyle(idle,'::before').bottom!=='3px')throw Error('disconnected tab')
+     if(new Set(fills).size!==3||fills.includes('rgba(0, 0, 0, 0)'))throw Error('custom tab contrast '+fills)
+     if(getComputedStyle(selected,'::after').content!=='none'||getComputedStyle(selected).borderBottomLeftRadius!=='0px'||getComputedStyle(idle).borderTopLeftRadius!==getComputedStyle(selected).borderTopLeftRadius)throw Error('custom tab shape')
+   }
    if($('#useColours').getAttribute('aria-pressed')!=='true'||$('#pictureOptions').hidden)throw Error('personalisation settings')
    if($('#pictureOptions output').textContent!=='40%')throw Error('dimming')
    showGroup(groups.findIndex(g=>g[1]==='palette'))
@@ -794,6 +1725,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
      return Promise.all([siteImage.decode(),$('#picture').decode()])
    }).then(()=>{
      if($('#previewImage').hasAttribute('src'))throw Error('hidden preview still loaded')
+     update({...custom,active:0,prefs:{...custom.prefs,match_site:true}})
+     if(!wallTints.has($('#picture').src)||!$('header').dataset.tint)throw Error('local wallpaper tint')
      const tile=getComputedStyle($('.addShortcut .tile'))
      if(tile.color!=='rgb(70, 67, 136)'||tile.backgroundColor!==getComputedStyle($('#search')).backgroundColor)throw Error('shortcut palette '+tile.color+' '+tile.backgroundColor)
 
@@ -833,30 +1766,44 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     let (mut added_boost, mut removed_boost) = (false, false);
     let mut changed_links = None;
     let mut picked_export = None;
+    let mut frame_commands = Vec::new();
+    let mut master_commands = Vec::new();
     let mut volume = String::new();
     let mut toggled_media = String::new();
     let mut device_commands = Vec::new();
     let mut quick_commands = Vec::new();
+    let mut site_preparations = Vec::new();
+    let mut tab_targets = Vec::new();
+    let mut session_actions = Vec::new();
+    let mut removals = Vec::new();
+    let mut saved_marks = Vec::new();
     let mut detached = Vec::new();
     let mut moved_folders=Vec::new();
+    let mut deleted_folders = Vec::new();
     let mut result = String::new();
     let mut folder = None;
     let mut mark = None;
     let mut edit_entries = Vec::new();
     let mut opened = None;
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let cancel = test_timeout(events.create_proxy(), 18);
     events.run_return(|event, _, flow| {
-        *flow = ControlFlow::WaitUntil(deadline);
-        if Instant::now() >= deadline {
-            *flow = ControlFlow::Exit;
-            return;
-        }
+        *flow = ControlFlow::Wait;
         if let Event::UserEvent(Msg::Command(op, arg)) = event {
             match op.as_str() {
+                "testTimeout" => *flow = ControlFlow::Exit,
                 "ready" => {
                     let _ = ui.evaluate_script(&script);
                 }
                 "bootError" => { result = arg; *flow = ControlFlow::Exit; }
+                "prepareSite" => site_preparations.push(arg),
+                "close" | "select" => tab_targets.push((op, arg)),
+                "restoreSession" | "forgetSession" => session_actions.push((op, arg)),
+                "forget" => removals.push(arg),
+                "quickBookmarkSave" => {
+                    let mut payload: serde_json::Value = serde_json::from_str(&arg).unwrap();
+                    payload.as_array_mut().unwrap().remove(0);
+                    saved_marks.push(payload);
+                }
                 "settingIndex" => setting_index.load(&arg).unwrap(),
                 "findSetting" => ui.evaluate_script(&setting_index.reply(&arg).unwrap()).unwrap(),
                 "checkBinding" => {
@@ -902,6 +1849,14 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                 }
                 "tearOff" => detached.push(arg),
                 "loginImport" => picked_export = Some(arg),
+                "drag" | "max" => {
+                    if op == "drag" {
+                        let [x, y] = serde_json::from_str::<[i32; 2]>(&arg).unwrap();
+                        assert!((318..=322).contains(&x) && y > 0);
+                    }
+                    frame_commands.push(op)
+                }
+                "masterVolume" => master_commands.push(arg),
                 "volume" => volume = arg,
                 "toggleMedia" => toggled_media = arg,
                 "deviceDecision" => device_commands.push(arg),
@@ -919,6 +1874,7 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                     .unwrap();
                 }
                 "folder" => folder = Some(arg),
+                "dropfolder" => deleted_folders.push(serde_json::from_str::<(Folder,u64)>(&arg).unwrap()),
                 "edit" => mark = Some(arg),
                 "editEntry" => {
                     edit_entries.push(serde_json::from_str::<serde_json::Value>(&arg).unwrap())
@@ -932,9 +1888,17 @@ fn toolbar_editor_and_tabs() -> Result<()> {
             }
         }
     });
+    drop(cancel);
     assert_eq!(result, "ok");
+    assert_eq!(site_preparations, ["press:1","press:1","press:1","cancel:1","press:1","press:1","cancel:1","press:1","cancel:1"]);
+    assert_eq!(tab_targets, [("select".into(), "9".into()), ("close".into(), "9".into()), ("close".into(), "2".into())]);
+    assert_eq!(deleted_folders, vec![(vec!["Work".to_owned()], 0); 2]);
+    assert_eq!(removals, [r#"["marks",9,0]"#,r#"["marks",4,2]"#,r#"["marks",9,73]"#]);
+    assert_eq!(saved_marks, [json!([1,"https://example.org/",null,
+        {"title":"My page","url":"https://example.org/","folder":["toolbar","Reading"]},true,0])]);
+    assert_eq!(json!(session_actions),json!([["restoreSession","47"],["restoreSession","47"],["forgetSession","47"]]));
     assert_eq!(engine_changes, ["Brave"]);
-    assert_eq!(detached, ["1"]);
+    assert_eq!(detached, ["1", "1"]);
     assert_eq!(json!(moved_folders),json!([
         [["toolbar","A","Kid","Leaf"],["toolbar","A"],null,false],
         [["toolbar","A","Kid"],["toolbar"],null,true],
@@ -968,6 +1932,8 @@ fn toolbar_editor_and_tabs() -> Result<()> {
         ]
     );
     assert_eq!(picked_export.as_deref(), Some("[81,0]"));
+    assert_eq!(frame_commands, ["drag", "max", "drag", "max"]);
+    assert_eq!(&master_commands[..3], ["[0,true]", "[200,true]", "[100,true]"]);
     assert_eq!(volume, r#"[1,35,"https://example.org/"]"#);
     assert_eq!(toggled_media, "1");
     // Simulate successive native client-area changes, without dispatching
@@ -978,10 +1944,14 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     let frame = HWND(parent.hwnd() as _);
     resize::install(frame, None);
     resize::track(frame, &ui, Some(&web), None, [4, 72, 4, 4], None);
-    for (w, h) in [(830, 550), (1650, 990), (1000, 740), (1379, 810)] {
+    for (w, h) in [(830, 550), (1650, 990), (1000, 740), (1650, 990), (1379, 810)] {
         unsafe {
             use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
-            let _ = SendMessageW(frame, WM_SIZE, Some(WPARAM(0)), Some(LPARAM(w | (h << 16))));
+            let state = if w == 1650 { SIZE_MAXIMIZED } else { SIZE_RESTORED };
+            let _ = SendMessageW(frame, WM_SIZE, Some(WPARAM(state as usize)), Some(LPARAM(w | (h << 16))));
+            let size = PhysicalSize::new(w as u32, h as u32);
+            assert!(resize::current(frame, size));
+            assert!(!resize::current(HWND::default(), size));
             for (view, dx, dy) in [(&ui, 0, 0), (&web, 8, 76)] {
                 let mut r = RECT::default();
                 GetClientRect(view.hwnd(), &mut r)?;
@@ -989,6 +1959,18 @@ fn toolbar_editor_and_tabs() -> Result<()> {
                 view.controller().Bounds(&mut r)?;
                 assert_eq!((r.right, r.bottom), (w as i32 - dx, h as i32 - dy));
             }
+            let expected = || rect(4, 72, size.width - 8, size.height - 76);
+            assert!(!resize::reconcile(frame, &web, expected()));
+            // Simulate delayed controller and child-window updates separately.
+            web.controller().SetBounds(RECT { left: 0, top: 0, right: 640, bottom: 360 })?;
+            assert!(resize::reconcile(frame, &web, expected()));
+            assert!(!resize::reconcile(frame, &web, expected()));
+            SetWindowPos(web.hwnd(), None, 0, 0, 640, 360, SWP_NOZORDER | SWP_NOACTIVATE)?;
+            assert!(!resize::reconcile(HWND::default(), &web, expected()));
+            assert!(resize::reconcile(frame, &web, expected()));
+            assert!(!resize::reconcile(frame, &web, expected()));
+            let _ = SendMessageW(frame, WM_SIZE, Some(WPARAM(SIZE_MINIMIZED as usize)), Some(LPARAM(0)));
+            assert!(!resize::current(frame, size));
         }
     }
     resize::detach(frame);
@@ -1017,11 +1999,11 @@ fn toolbar_editor_and_tabs() -> Result<()> {
     player::verify_players(&events, &ui, &parent, events.create_proxy())?;
     drop(ui);
     drop(ctx);
-    verify_reopen(&parent, temp.path())?;
     drop(parent);
     std::thread::sleep(Duration::from_millis(350));
-    assert_eq!(folder.as_deref(), Some(r#"[null,["Work","Docs"],"Sites"]"#));
-    let (_, mark, create): (Option<usize>, Bookmark, bool) = serde_json::from_str(&mark.unwrap())?;
+    assert_eq!(folder.as_deref(), Some(r#"[null,["Work","Docs"],"Sites",0]"#));
+    let (_, mark, create, revision): (Option<usize>, Bookmark, bool, u64) = serde_json::from_str(&mark.unwrap())?;
+    assert_eq!(revision, 0);
     assert!(create);
     assert_eq!(opened.as_deref(), Some("https://example.org/"));
     assert_eq!(mark.folder, ["Work", "Docs", "Examples"]);
@@ -1062,8 +2044,28 @@ fn verify_idle_page(ui: &WebView, parent: &Window) -> Result<()> {
               if(check()!==null)throw Error('Released guarded page')
               window.onbeforeunload=null
               const discard=document[Symbol.for('naut.discardSafe')]
+              const probe=document[Symbol.for('naut.checkIdle')]
+              navigator.mediaSession.playbackState='paused'
+              if(probe(true)!==true)throw Error('paused media session eligible for sleep')
+              navigator.mediaSession.playbackState='none'
+              if(!Array.isArray(probe(true)))throw Error('stopped media blocked sleep')
               document.body.innerHTML='<video></video><iframe src="about:blank"></iframe><input type=search value="cats"><textarea></textarea>'
               if(!Array.isArray(discard()))throw Error('Safe media/search page blocked discard')
+              for(const attrs of ['type=search','name=q','name=search_query','role=combobox']){
+                document.body.innerHTML='<input '+attrs+'>'
+                document.body.firstChild.value='unsaved search'
+                if(discard()!==null||probe(false)!==null)throw Error('Discard lost draft '+attrs)
+              }
+              document.body.innerHTML='<select multiple><option selected>One</option></select>'
+              document.body.firstChild.selectedIndex=-1
+              if(probe(false)!==null)throw Error('Discard lost cleared selection')
+              document.body.innerHTML='<input type=checkbox><input type=radio checked><select><option disabled>Skip</option><option>Default</option></select>'
+              if(!Array.isArray(check())||!Array.isArray(discard()))throw Error('Pristine browser defaults retained')
+              document.querySelector('select').selectedIndex=-1
+              if(probe(false)!==null)throw Error('Discard lost implicit selection change')
+              document.body.innerHTML='<input type=checkbox>'
+              document.body.firstChild.checked=true
+              if(probe(false)!==null)throw Error('Discard lost checkbox')
               document.body.innerHTML='<textarea></textarea>'
               document.body.firstChild.value='unsaved comment'
               if(discard()!==null)throw Error('Discard released unsaved textarea')
@@ -1094,6 +2096,16 @@ fn verify_idle_page(ui: &WebView, parent: &Window) -> Result<()> {
 }
 
 // Synthetic profile data only. Opt-in extension fixtures may contact their services.
+#[test]
+fn profile_reopen_and_extensions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let events = EventLoopBuilder::<Msg>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let parent = WindowBuilder::new().with_visible(false).build(&events)?;
+    verify_reopen(&parent, temp.path())
+}
+
 fn verify_reopen(parent: &Window, root: &std::path::Path) -> Result<()> {
     let clean = Library::default();
     assert_eq!(clean.counts(), [0, 0, 0]);
@@ -1463,16 +2475,20 @@ fn verify_incognito(
         Some("https://dashboard.invalid".into()),
     );
     let mut report = json!({});
-    let limit = Instant::now() + Duration::from_secs(5);
+    let cancel = test_timeout(events.create_proxy(), 5);
     events.run_return(|event, _, flow| {
-        *flow = ControlFlow::WaitUntil(limit);
+        *flow = ControlFlow::Wait;
+        if matches!(&event, Event::UserEvent(Msg::Command(op, _)) if op == "testTimeout") {
+            *flow = ControlFlow::Exit;
+        }
         if let Event::UserEvent(Msg::Privacy(71, key, result)) = event {
             report[key] = result;
         }
-        if report.as_object().unwrap().len() == 3 || Instant::now() >= limit {
+        if report.as_object().unwrap().len() == 3 {
             *flow = ControlFlow::Exit;
         }
     });
+    drop(cancel);
     assert_eq!(report["cookies"]["rows"], json!([["dashboard.invalid", 1]]));
     assert!(report["permissions"].is_array());
     assert_eq!(report["usage"][0], "https://dashboard.invalid");
@@ -1535,9 +2551,30 @@ fn new_tab_wallpapers() -> Result<()> {
       const s=STATE
       const d=INFO
       Object.defineProperty(document,'hidden',{value:false})
-      update({...s,prefs:{...s.prefs,wallpaper:'Desktop'}})
-      if(document.body.style.getPropertyValue('--brightness')!=='100%'||$('#pictureOptions input').dataset.pref!=='desktop_dim')throw Error('desktop brightness')
-      if(d.poster&&d.kind!=='video'){
+      const desktopState={...s,prefs:{...s.prefs,wallpaper:'Desktop',motion:false,match_site:true}}
+      update(desktopState)
+      if(settingsBuilt||document.body.style.getPropertyValue('--brightness')!=='100%')throw Error('desktop before Settings')
+      update({...desktopState,tabs:[{...s.tabs[0],url:settingsUrl}]})
+      if(!settingsBuilt||$('#pictureOptions input')?.dataset.pref!=='desktop_dim')throw Error('desktop brightness setting')
+      update(desktopState)
+      if(d.kind==='grid'){
+        desktopReady(d)
+        if($('header').dataset.tint!=='#'+d.grid.background.toString(16).padStart(6,'0'))throw Error('desktop grid tint')
+        update({...desktopState,prefs:{...desktopState.prefs,desktop_dim:50}})
+        const dimmed=getComputedStyle($('header')).backgroundColor
+        if(dimmed!==getComputedStyle($('.tab.active')).backgroundColor||dimmed===getComputedStyle($('#gridWall')).backgroundColor)throw Error('dimmed grid tint')
+        update(desktopState)
+        const art=$('#gridWall')
+        if(wallTimer)throw Error('interactive grid scheduled to stop')
+        if(art.hidden||getComputedStyle(art).display==='none'||!$('#desktopImage').hidden)throw Error('grid display')
+        if(art.width!==Math.round(art.clientWidth*devicePixelRatio)||art.height!==Math.round(art.clientHeight*devicePixelRatio))throw Error('grid resolution')
+        const c=art.getContext('2d')
+        if(!c.getImageData(0,0,art.width,art.height).data.some(v=>v))throw Error('blank grid')
+        window.setMinimised(true)
+        if(!art.hidden||art.width!==1||art.height!==1)throw Error('hidden grid memory')
+        window.setMinimised(false)
+        if(art.hidden||art.width<2||wallTimer)throw Error('grid restore')
+      }else if(d.poster&&d.kind!=='video'){
         update({...s,prefs:{...s.prefs,wallpaper:'Desktop'}})
         desktopReady(d)
         await $('#desktopImage').decode()
@@ -1548,8 +2585,11 @@ fn new_tab_wallpapers() -> Result<()> {
         if(!$('#desktopImage').naturalWidth||$('#desktopImage').hidden||getComputedStyle($('canvas')).display!=='none')throw Error('desktop preview')
       }else update(s)
       const video=$('#wallVideo')
-      update({...state,video:1,prefs:{...state.prefs,wallpaper:'Video',wallpaper_saver:true}})
+      update({...state,video:1,prefs:{...state.prefs,wallpaper:'Video',wallpaper_saver:true,motion:true,match_site:true}})
+      if(!$('#gridWall').hidden||$('#gridWall').width!==1)throw Error('stale grid')
+      if(!reduceWallpaper.matches&&!wallTimer)throw Error('low-power video should still pause')
       await video.play()
+      if(!wallTints.has(video.src)||!$('header').dataset.tint)throw Error('video tint')
       if(video.videoWidth!==96||video.paused||!video.loop||!video.muted||video.hidden)throw Error('loop playback')
       window.setMinimised(true)
       if(!video.paused||video.hasAttribute('src'))throw Error('video memory release')
@@ -1737,20 +2777,27 @@ fn volume_before_first_play() -> Result<()> {
                          const updateVolume=document[Symbol.for('naut.tabVolume')]
                          updateVolume(.2)
                          check(music.volume,.2)
-                         let sources=0
+                         let sources=0,boostNode
+                         const external=new Audio()
+                         Object.defineProperty(external,'currentSrc',{value:'https://example.invalid/no-cors.mp3'})
                          window.AudioContext=class {
                           createMediaElementSource(){sources++;return {connect:n=>n}}
-                          createGain(){return {gain:{value:1},connect(){}}}
+                          createGain(){return boostNode={gain:{value:1},connect(){}}}
                          }
                          sample.muted=true
                          updateVolume(1.5)
                          sample.play()
-                         if(sources)throw Error('audio graph created for silent preview')
+                         external.play()
+                         if(sources)throw Error('audio graph created for muted or restricted media')
                          sample.muted=false
                          sample.play()
                          sample.play()
                          if(sources!==1)throw Error('boost did not reuse a single media source')
+                         check(boostNode.gain.value,1.5)
+                         updateVolume(2)
+                         check(boostNode.gain.value,2)
                          updateVolume(1)
+                         check(boostNode.gain.value,1)
                          check(music.volume,1)
                          check(sample.volume,.8)
                          send('done','ok')
@@ -1820,7 +2867,7 @@ fn feed_previews_and_scrolling() -> Result<()> {
     let mut ctx = WebContext::new(Some(temp.path().join("Feed")));
     let script = video_progress::site_script(false, true)
         .replace("location.hostname", "'www.youtube.com'")
-        .replace("location.pathname", "'/'");
+        .replace("location.pathname", "(window.testRoute||'/')");
     let html = include_str!("feed_test.html")
         .replace("WEBM_DATA", &BASE64_STANDARD.encode(include_bytes!("test-wallpaper.webm")));
     let _page = WebViewBuilder::new_with_web_context(&mut ctx)

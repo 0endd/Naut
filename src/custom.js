@@ -1,6 +1,7 @@
 let customStyles=[]
 function paintColours(p){
  const style=document.body.style
+ document.body.classList.toggle('blackChrome',p.theme==='Custom'&&/^#([0-9a-f]{2})\1\1$/i.test(p.base_colour)&&parseInt(p.base_colour.slice(1,3),16)<=18)
  if(p.theme!=='Custom'){
   for(const key of customStyles)style.removeProperty(key)
   customStyles=[]
@@ -69,18 +70,27 @@ function applyCustom(s){
 }
 function tintHeader(s){
  const t=s.tabs[s.active],header=$('header')
- const colour=s.prefs.match_site&&!settingsActive(s)&&t.url&&t.colour
- const key=colour||''
+ const colour=s.prefs.match_site&&!settingsActive(s)&&(t.url?t.colour:homeColour(s))
+ const key=typeof colour==='string'&&/^#[a-fA-F0-9]{6}$/.test(colour)?colour:''
  if(header.dataset.tint===key)return
  header.dataset.tint=key
- header.removeAttribute('style')
- if(!colour||!/^#[a-fA-F0-9]{6}$/.test(colour))return
- const vars=palette(colour,s.prefs.accent_colour)
- const light=vars['color-scheme']==='light'
- const shade=light?'black':'white'
- vars['--strip']='color-mix(in srgb,'+colour+' 94%,'+shade+')'
- vars['--bar']=colour
- vars['--field']='color-mix(in srgb,'+colour+' 91%,'+shade+')'
- vars['--sub']=vars['--text']
- for(const [name,value] of Object.entries(vars))header.style.setProperty(name,value)
+ // Menus are siblings of the header, including menus created after navigation.
+ const body=document.body
+ if(!key){
+  delete body.dataset.siteScheme
+  body.removeAttribute('data-site-tonal')
+  body.style.removeProperty('--site-bg')
+  body.style.removeProperty('--site-danger')
+  return
+ }
+ const value=luminance(key),light=value>.179
+ body.dataset.siteScheme=light?'light':'dark'
+ body.style.setProperty('--site-bg',key)
+ // Bright saturated colours can be nearly as luminous as white. Keep
+ // more separation on them while leaving near-white pages neutral.
+ const middle=value>.035&&value<.52
+ const rgb=key.slice(1).match(/../g).map(v=>parseInt(v,16))
+ const vivid=light&&Math.max(...rgb)-Math.min(...rgb)>64
+ body.toggleAttribute('data-site-tonal',middle||vivid)
+ body.style.setProperty('--site-danger',middle?'var(--site-ink)':light?'#700017':'#ffbcc4')
 }

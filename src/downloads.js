@@ -81,7 +81,7 @@ function fillDownloads(menu,place){
  menu.dispose=()=>{clearTimeout(timer);send('downloadMenu','close')}
  menu.update=rows=>{
   clearTimeout(timer)
-  clearBtn.hidden=!rows.some(r=>!['Downloading','Paused','Extracting'].includes(r.status))
+  clearBtn.hidden=!rows.some(r=>!r.resume&&!['Downloading','Paused','Extracting'].includes(r.status))
   const key=rows.map(r=>r.id+':'+r.status+':'+r.resume+':'+r.pending).join(',')
   const changed=key!==layout
   if(changed){

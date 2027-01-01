@@ -25,12 +25,17 @@
   return '#'+[r,g,b].map(n=>n.toString(16).padStart(2,'0')).join('')
  }
  const colours=new Map()
+ // Several sample points usually hit the same header. Reuse only its
+ // qualifying style for this single synchronous pass, preserving each vote.
+ let previous,previousHex
+ const width=innerWidth
  for(const x of [.06,.18,.34,.5,.66,.82,.94]){
-  let el=document.elementFromPoint(innerWidth*x,10)
+  let el=document.elementFromPoint(width*x,10)
   while(el&&el!==document.body&&el!==document.documentElement){
-   const style=getComputedStyle(el)
-   const hex=parse(style.backgroundColor)
-   if(hex&&el.getBoundingClientRect().width>=innerWidth*.45){
+   const hex=el===previous?previousHex:parse(getComputedStyle(el).backgroundColor)
+   if(hex&&(el===previous||el.getBoundingClientRect().width>=width*.45)){
+    previous=el
+    previousHex=hex
     const votes=1+(colours.get(hex)||0)
     if(votes>=4)return hex
     colours.set(hex,votes)

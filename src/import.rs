@@ -12,6 +12,7 @@ use std::{
     fs,
     num::NonZeroU32,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -36,8 +37,9 @@ pub struct Library {
     #[serde(default)]
     pub folders: Vec<Folder>,
     pub marks: Vec<Bookmark>,
-    pub history: Vec<Bookmark>,
-    pub tabs: Vec<Bookmark>,
+    // Bookmark edits share imported lists with pending writes until a list changes.
+    pub history: Arc<Vec<Bookmark>>,
+    pub tabs: Arc<Vec<Bookmark>>,
 }
 impl Library {
     pub fn counts(&self) -> [usize; 3] {
@@ -48,17 +50,17 @@ impl Library {
             self.marks.extend_from_slice(&other.marks)
         }
         if which[1] {
-            self.history.extend_from_slice(&other.history)
+            Arc::make_mut(&mut self.history).extend_from_slice(&other.history)
         }
         if which[2] {
-            self.tabs.extend_from_slice(&other.tabs)
+            Arc::make_mut(&mut self.tabs).extend_from_slice(&other.tabs)
         }
     }
     pub fn unique(&mut self, old: &Self) {
         for (new, existing) in [
             (&mut self.marks, &old.marks),
-            (&mut self.history, &old.history),
-            (&mut self.tabs, &old.tabs),
+            (Arc::make_mut(&mut self.history), &*old.history),
+            (Arc::make_mut(&mut self.tabs), &*old.tabs),
         ] {
             let mut seen: HashSet<_> = existing
                 .iter()
@@ -473,7 +475,7 @@ fn read_json(data: &[u8], out: &mut Library) -> Result<()> {
         .or_else(|| v["history"].as_array())
     {
         for row in rows {
-            json_link(&mut out.history, row)
+            json_link(Arc::make_mut(&mut out.history), row)
         }
         if v["marks"].is_array() {
             tree(&mut out.marks, &v["marks"], vec![])
@@ -489,10 +491,10 @@ fn read_json(data: &[u8], out: &mut Library) -> Result<()> {
                     .unwrap_or(entries.len() as u64)
                     .saturating_sub(1) as usize;
                 if let Some(entry) = entries.get(i) {
-                    json_link(&mut out.tabs, entry)
+                    json_link(Arc::make_mut(&mut out.tabs), entry)
                 }
             } else {
-                json_link(&mut out.tabs, tab)
+                json_link(Arc::make_mut(&mut out.tabs), tab)
             }
         }
     }
@@ -590,12 +592,12 @@ fn sqlite_links(path: &Path, out: &mut Library, firefox: bool) -> Result<()> {
         }
         read(
             "SELECT title,url FROM moz_places WHERE last_visit_date IS NOT NULL ORDER BY last_visit_date DESC LIMIT 100000",
-            &mut out.history,
+            Arc::make_mut(&mut out.history),
         )?;
     } else {
         read(
             "SELECT title,url FROM urls WHERE last_visit_time>0 ORDER BY last_visit_time DESC LIMIT 100000",
-            &mut out.history,
+            Arc::make_mut(&mut out.history),
         )?;
     }
     Ok(())
@@ -1549,7 +1551,7 @@ fn extract_profile_dir(
         }
     }
     if out.library.tabs.is_empty() {
-        extract_chromium_tabs(path, &mut out.library.tabs);
+        extract_chromium_tabs(path, Arc::make_mut(&mut out.library.tabs));
     }
     if path.join("favicons.sqlite").is_file() || path.join("Favicons").is_file() {
         out.icon_sources.push(path.to_path_buf());
@@ -1646,7 +1648,7 @@ fn extract_links_file(path: &Path, out: &mut Library) -> Result<()> {
         return read_json(&bytes, out);
     }
     if data.starts_with(b"SNSS") {
-        parse_snss_tabs(&data, &mut out.tabs);
+        parse_snss_tabs(&data, Arc::make_mut(&mut out.tabs));
         return Ok(());
     }
     let text = std::str::from_utf8(&data)?.trim_start_matches('\u{feff}');
@@ -1655,7 +1657,7 @@ fn extract_links_file(path: &Path, out: &mut Library) -> Result<()> {
     } else if name.ends_with(".txt") {
         for line in text.lines() {
             let (link, title) = line.split_once(" | ").unwrap_or((line, ""));
-            add(&mut out.tabs, title, link)
+            add(Arc::make_mut(&mut out.tabs), title, link)
         }
     } else if name.ends_with(".csv") {
         let mut reader = csv::Reader::from_reader(text.as_bytes());
@@ -1678,7 +1680,7 @@ fn extract_links_file(path: &Path, out: &mut Library) -> Result<()> {
         for row in reader.records() {
             let r = row?;
             add(
-                &mut out.history,
+                Arc::make_mut(&mut out.history),
                 t.and_then(|i| r.get(i)).unwrap_or(""),
                 r.get(u).unwrap_or(""),
             )

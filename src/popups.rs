@@ -40,13 +40,14 @@ impl Popups {
         unsafe {
             let mut token = 0;
             page.webview().add_NewWindowRequested(
-                &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else { return Ok(()) };
                     args.SetHandled(true)?;
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
                     let url = take_pwstr(uri);
-                    if protocol::ignore_reopen(sender.as_ref(), &url, |v| args.IsUserInitiated(v)) {
+                    // SetHandled above prevents fallback to Windows for external links.
+                    if protocol::extract_scheme(&url).is_some() {
                         return Ok(());
                     }
                     if let Some(NewWindowResponse::Create { webview }) = gate.take(source, &url) {
@@ -72,6 +73,11 @@ impl Popups {
             )?;
         }
         Ok(())
+    }
+    fn take_request(&self, source: u64) -> Option<Request> {
+        let mut requests = self.requests.borrow_mut();
+        let index = requests.iter().position(|r| r.source == source)?;
+        requests.remove(index)
     }
     pub fn take_download(&mut self, id: u64) -> Option<WebView> {
         let index = self.pages.iter().position(|p| p.tab.id == id)?;
@@ -104,37 +110,38 @@ impl TestRequest {
     }
 }
 impl Browser {
-    pub fn accept_popup(&mut self) -> Result<()> {
-        let Some(request) = self.popups.requests.borrow_mut().pop_front() else {
+    pub fn accept_popup(&mut self, opener: u64) -> Result<()> {
+        // Always consume this opener's request, even in the tray. Dropping
+        // it completes the deferral after releasing the queue borrow.
+        let Some(request) = self.popups.take_request(opener) else {
             return Ok(());
         };
+        if self.tray.is_some() {
+            return Ok(());
+        }
         let Some(source) = self.tabs.iter().find(|t| t.id == request.source) else {
             return Ok(());
         };
         let url = &request.url;
-        if crate::protocol::extract_scheme(url).is_some() {
-            let _ = self
-                .proxy
-                .send_event(Msg::ExternalProtocol(request.source, url.clone()));
-            return Ok(());
-        }
-        if self.popups.pages.len() >= 8
-            || !(url == "about:blank"
-                || self.policy.allows(url)
-                || url
-                    .strip_prefix("blob:")
-                    .is_some_and(|u| self.policy.allows(u)))
-        {
+        if self.popups.pages.len() >= 8 || !protocol::site_navigation(&self.policy, source.private, url) {
             return Ok(());
         }
         let private = source.private;
-        self.counter += 1;
-        let mut tab = Tab::new(self.counter);
-        tab.private = private;
-        tab.zoom = self.prefs.zoom;
+        // Reuse only an unvisited, prepared WebView from the matching
+        // profile. SetNewWindow preserves POST bodies and opener state.
+        let mut tab = self.new_tab(private);
         tab.opener = Some(request.source);
-        let page = self.create_page(tab.id, private)?;
+        // Retain the requested URL until commit so a direct link (including
+        // a POST to the current page) is distinct from a download redirect.
+        tab.url.clone_from(url);
+        let page = match tab.page.take() {
+            Some(page) => page,
+            None => self.create_page(tab.id, private)?,
+        };
+        // A hidden request may redirect or turn into a download. Keep its
+        // WebView silent until the receiving window knows the final site.
         unsafe {
+            page.webview().cast::<ICoreWebView2_8>()?.SetIsMuted(true)?;
             request.args.SetNewWindow(&page.webview())?;
         }
         tab.page = Some(page);
@@ -163,7 +170,7 @@ impl Browser {
             return Ok(());
         };
         // Some download endpoints redirect a popup back to the opener.
-        if url == source.url {
+        if url == source.url && tab.url != url && tab.url != "about:blank" {
             if let Some(view) = tab.page.take()
                 && let Some(list) = self.downloads_for(tab.private)
             {
@@ -190,6 +197,13 @@ impl Browser {
                 .collect();
         }
         tab.volume = self.site_volume.get(&url, tab.private);
+        // Loading and Document apply non-default levels immediately after
+        // commit. The normal level skips those calls, so restore it here.
+        if tab.volume == 100 && self.prefs.master_volume == 100 && !self.muted {
+            unsafe {
+                tab.page.as_ref().unwrap().webview().cast::<ICoreWebView2_8>()?.SetIsMuted(false)?;
+            }
+        }
         tab.url = url;
         tab.loading = true;
         let now = Instant::now();
@@ -254,6 +268,7 @@ pub fn verify_post(
     });
     let mut popups = Popups::default();
     popups.observe(web, 1, proxy.clone(), Default::default())?;
+    web.evaluate_script("window.open('naut-test-unregistered://external/link','_blank')")?;
     let pump = || -> Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         ui.evaluate_script_with_callback("1", move |_| {
@@ -270,11 +285,10 @@ pub fn verify_post(
             break;
         }
     }
-    let request = popups
-        .requests
-        .borrow_mut()
-        .pop_front()
-        .ok_or("Missing popup request")?;
+    assert!(popups.take_request(2).is_none(), "wrong opener took the POST request");
+    let request = popups.take_request(1).ok_or("Missing popup request")?;
+    assert!(popups.take_request(1).is_none(), "popup processed twice");
+    assert_eq!(request.url, format!("http://{address}/save"), "external link queued as a page");
     let target = root.join("post.txt");
     let child = WebViewBuilder::new()
         .with_environment(web.environment())

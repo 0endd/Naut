@@ -2,7 +2,8 @@
 // pixel coordinates. It never reads a site document or captures a screenshot.
 ;(()=>{
  if(!window.nautNative)return
- let timer,serial=0
+ let timer,serial=0,ctx
+ const colors=new Map()
  const blocked=()=>!state||!state.tabs[state.active]?.url||settingsActive(state)||
   state.tabs[state.active].loading||state.panel||state.warning||state.extensionPanel||
   state.prefs.toolbar_title||state.floating||menuAnchor||deviceDialog||protocolDialog||
@@ -18,13 +19,14 @@
    const r=el.getBoundingClientRect()
    return [r.left,r.top,r.right,r.bottom].map(x=>Math.round(x*d))
   }
-  const colors=new Map()
-  const c=document.createElement('canvas')
-  c.width=c.height=1
-  const ctx=c.getContext('2d',{willReadFrequently:true})
   const rgb=(value,base='transparent')=>{
    const key=value+'|'+base
    if(colors.has(key))return colors.get(key)
+   if(!ctx){
+    const c=document.createElement('canvas')
+    c.width=c.height=1
+    ctx=c.getContext('2d',{willReadFrequently:true})
+   }
    ctx.clearRect(0,0,1,1)
    ctx.fillStyle=base
    ctx.fillRect(0,0,1,1)
@@ -32,6 +34,7 @@
    ctx.fillRect(0,0,1,1)
    const [r,g,b]=ctx.getImageData(0,0,1,1).data
    const v=(r<<16)|(g<<8)|b
+   if(colors.size>=96)colors.clear()
    colors.set(key,v)
    return v
   }
@@ -74,16 +77,19 @@
    b.dispatchEvent(new MouseEvent(kind==='right'?'contextmenu':'auxclick',
     {bubbles:true,cancelable:true,button:kind==='right'?2:1,clientX:r.left+r.width/2,clientY:r.bottom}))
   }
+  window.releaseHiddenArtwork?.()
   send('nativePlan',JSON.stringify({ticket,dpi:d,active:state.active,back:!!state.back,forward:!!state.forward,star:!!state.star,header:rect(header),strip:rect($('#strip')),
     field:rect($('#bar')),address:rect($('#url')),drag:rect($('#drag')),tools,tabs,
+    tabRest:rgb(headerStyle.getPropertyValue('--resting-tab').trim()),
     bar:bg(header),top:bg($('#strip')),box:bg($('#bar')),ink:fg(selected),urlColor:fg($('#url')),
     boxEdge:rgb(fieldStyle.borderTopColor,fieldStyle.backgroundColor),boxRadius:parseFloat(fieldStyle.borderTopLeftRadius),
     bottomEdge:rgb(headerStyle.borderBottomColor,headerStyle.backgroundColor),
     sub:fg($('#privateBtn')),accent:rgb(getComputedStyle(document.body).getPropertyValue('--accent').trim())}))
  }
  function schedule(){
-  clearTimeout(timer)
-  if(!blocked())timer=setTimeout(snapshot,1100)
+  if(blocked()){clearTimeout(timer);timer=undefined;return}
+  // Coalesce title/icon changes without continually delaying the Rust bar.
+  timer??=setTimeout(()=>{timer=undefined;snapshot()},700)
  }
  window.planNative=schedule
  $('header').addEventListener('pointerleave',schedule)

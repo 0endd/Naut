@@ -1,66 +1,85 @@
 [
   ["General", "globe", [
     ["Browsing", [
-      ["engine","Search engine","",["DuckDuckGo","Brave","Google","Bing","Startpage","Wikipedia"]]
+      ["engine","Search engine","",["DuckDuckGo","Brave","Google","Bing","Startpage","Wikipedia"]],
+      ["zoom","Default page zoom","",[75,80,90,100,110,125,150,175,200]]
     ]],
-    ["Startup and tabs", [
+    ["Tabs", [
+      ["new_foreground","Switch to links opened in new tabs",""],
+      ["close_last","Close the window when the last tab closes",""]
+    ]],
+    ["Startup and recovery", [
       ["startup_restore","Continue where you left off","Reopen regular tabs when Naut starts."],
-      ["recover_tabs","Session recovery","Offer to restore tabs after a crash or restart. Turning this off clears saved sessions."],
-      ["new_foreground","Switch to new tabs when opening links",""],
-      ["close_last","Close the window with the last tab",""]
+      ["recover_tabs","Session recovery","Offer to restore saved tabs. Turn off both startup options to clear saved sessions."]
     ]],
     ["Updates", [
       ["auto_update","Check for updates on startup","Paused in Incognito and while using Tor."]
     ]],
     ["Advanced", [
-      ["devtools","Developer tools","Press F12 on a page to open the inspector."],
-      ["reset","Reset settings","Keeps bookmarks and the current capture setting."]
+      ["devtools","Developer tools","Allow the website inspector. Configure its keys in Shortcuts."],
+      ["reset","Reset settings","Keeps your bookmarks and current capture setting."]
+    ]]
+  ]],
+  ["Performance", "speed", [
+    ["Memory", [
+      ["saver","Memory saver","Let silent background tabs sleep and keep the start page still."],
+      ["unload_idle","Unload untouched tabs","Free memory after 8–11 seconds. Edited pages and media stay open."]
+    ]],
+    ["Tab preparation", [
+      ["prepare_input","Prepare tabs while typing","Prepare a blank tab for searches and shortcuts. Connect only when you open a site."],
+      ["warm","Preload a blank tab","Skipped when Memory saver and Prepare tabs while typing are both on."]
+    ]],
+    ["Web pages", [
+      ["save_previews","Pause offscreen previews","Pause muted clips and defer distant YouTube thumbnails in new tabs."]
+    ]],
+    ["Media memory", [
+      ["video_low_memory","Reduce video memory","Use smaller video buffers. Restart Naut to apply changes."],
+      ["music_memory","Music memory saver","Reclaim memory from sleeping tabs while YouTube Music or Spotify plays."],
+      ["steady_playback","Steadier playback","Keep browser controls in memory during playback. May use more RAM."]
+    ]]
+  ]],
+  ["Extensions", "puzzle", [
+    ["Built in", [
+      ["ublock","uBlock Origin","Block ads and trackers. Reload open pages after switching."]
     ]]
   ]],
   ["Appearance", "palette", [
     ["Browser", [
-      ["dark_sites","Dark mode for websites","Some sites use their own theme."],
-      ["match_site","Match toolbar to website colours",""],
-      ["motion","Animations","Respects Windows reduced motion."]
+      ["bar","Bookmarks bar",""],
+      ["dark_sites","Dark mode for websites","Some sites manage their own theme."],
+      ["match_site","Match the toolbar to site colours",""],
+      ["motion","Interface animations","Follows the Windows reduced motion setting."]
     ]],
-    ["New tabs and zoom", [
-      ["bar","Bookmarks bar","Ctrl + Shift + B"],
-      ["shortcuts","Site shortcuts",""],
+    ["New tab page", [
       ["clock","Clock and date",""],
-      ["zoom","Default page zoom","",[75,80,90,100,110,125,150,175,200]]
+      ["shortcuts","Site shortcuts",""]
     ]],
     ["", [
       ["wallpaper","Background","",["Alpine","Aurora","Sunset","Midnight","Solid","Desktop","Picture","Video"]],
       ["wallpaper_motion","Wallpaper motion","Requires animations. Still images move only in Fill mode."],
-      ["wallpaper_saver","Low-power wallpaper","Pause after 12 seconds and release video memory when you leave."]
+      ["wallpaper_saver","Low-power wallpaper","After 12 seconds, slow character effects and pause other wallpapers."]
     ]]
   ]],
-  ["Quick settings", "menu", [
-
-  ]],
+  ["Quick settings", "menu", []],
   ["Shortcuts", "keyboard", [
     ["Mouse controls", [
       ["keys","Tab volume","Scroll over a tab"],
       ["keys","Scroll the tab strip","Shift + wheel"]
     ]]
   ]],
-  ["Extensions", "puzzle", [
-
-  ]],
   ["Privacy", "shield", [
-    ["Private browsing", [
+    ["Tracking protection", [
+      ["strict","Strict tracking prevention","Turn off to use balanced protection."],
+      ["signals","Send privacy signals","Request Global Privacy Control and Do Not Track. Sites may ignore these signals."],
+      ["strip_tracking","Remove tracking parameters","Remove tracking and sharing IDs from links."]
+    ]],
+    ["Secure connections", [
+      ["https","HTTPS only","Block unencrypted navigation, including local HTTP sites."],
+      ["cloudflare_dns","Secure DNS with Cloudflare","Use DNS over HTTPS in new windows."]
+    ]],
+    ["Tor", [
       ["tor","Tor network","Route browsing and DNS through Tor and limit fingerprinting. Reload open pages after switching."],
       ["tor_kill_switch","Kill switch","Block browsing until Tor connects, even when Tor is off."]
-    ]],
-    ["Tracking protection", [
-      ["ublock","uBlock Origin","Block ads and trackers. Reload open pages after switching."],
-      ["strict","Strict tracking prevention","Turn off to use balanced protection."]
-    ]],
-    ["Connections and links", [
-      ["https","HTTPS only","Block unencrypted navigation, including local HTTP sites."],
-      ["strip_tracking","Remove tracking parameters","Strip UTM tags, click IDs and sharing IDs from links."],
-      ["cloudflare_dns","Secure DNS with Cloudflare","Use DNS over HTTPS in new windows."],
-      ["signals","Send privacy signals","Request Global Privacy Control and Do Not Track. Sites may ignore these signals."]
     ]],
     ["Site permissions", [
       ["camera_prompt","Camera","Ask before access. Turn off to block new requests."],
@@ -78,65 +97,49 @@
     ]]
   ]],
   ["Downloads", "download", [
+    ["Downloads list", [
+      ["auto_clear_downloads_days","Clear finished downloads","Files stay on disk.",[[0,"Off"],[1,"Every day"],[2,"Every 2 days"],[7,"Every 7 days"],[30,"Every 30 days"]]]
+    ]],
     ["Download safety", [
-      ["protect_downloads","Block risky downloads","Block common executables and scripts. Use Naut for downloads and extract archives manually."]
+      ["protect_downloads","Block risky downloads","Block common executables and scripts. Keep downloads in Naut and disable automatic extraction."]
     ]],
     ["Internet Download Manager", [
       ["idm_min_mb","Send to IDM above","",[[0,"All downloads"],[100,"100 MB"],[250,"250 MB"],[500,"500 MB"],[1024,"1 GB"],[1536,"1.5 GB"],[2048,"2 GB"],[2560,"2.5 GB"],[3072,"3 GB"]]]
     ]],
     ["Auto-extraction", [
       ["winrar_extract","Extract archives automatically","Use WinRAR or 7-Zip to unpack ZIP, RAR and 7z files in separate folders. Excludes IDM downloads."],
-      ["winrar_delete","Delete original archive","Only after successful extraction."]
-    ]],
-    ["Downloads list", [
-      ["auto_clear_downloads_days","Clear finished downloads","Files stay on disk.",[[0,"Off"],[1,"Every day"],[2,"Every 2 days"],[7,"Every 7 days"],[30,"Every 30 days"]]]
+      ["winrar_delete","Delete archive after extraction","Only after successful extraction."]
     ]]
   ]],
-  ["Import", "import", [
-
-  ]],
-  ["Performance", "speed", [
-    ["Memory", [
-      ["saver","Memory saver","Let silent background tabs sleep and keep the start page still."],
-      ["unload_idle","Unload untouched tabs","Release unused pages after 8–11 seconds. They reload when selected. Edited pages and media stay open."]
-    ]],
-    ["Video & music", [
-      ["save_previews","Pause offscreen previews","Pause muted clips and defer distant YouTube thumbnails. Applies to new tabs."],
-      ["video_low_memory","Reduce video memory","Use smaller buffers and less playback cache. Restart to apply buffer changes."],
-      ["steady_playback","Steadier playback","Keep more data in memory to reduce interruptions."],
-      ["popout_quality","Pop-out resolution limit","Applies with Memory saver on.",[[0,"Fit window"],[480,"480p"],[720,"720p"],[1080,"1080p"]]],
-      ["music_memory","Music memory saver","Reclaim memory from sleeping tabs while YouTube Music or Spotify plays."]
-    ]],
-    ["Tab preparation", [
-      ["prepare_input","Prepare tabs while typing","Only contact the site once you submit the address."],
-      ["warm","Preload a blank tab","Use more memory to open pages faster."]
-    ]]
-  ]],
+  ["Import", "import", []],
   ["Playback", "player", [
     ["Video", [
-      ["resume_video","Resume videos","Remember your position when you reopen a video."],
-      ["auto_pip","Pop out on tab switch","Keep video visible inside Naut until you switch back."],
-      ["minimise_pip","Pop out when minimised","Keep video above other apps until you restore Naut."]
+      ["resume_video","Resume videos","Remember your position when you reopen a video."]
     ]],
-    ["Background", [
-      ["background","Keep Naut in the system tray","Music keeps playing after closing the window. Incognito tabs close. Press Ctrl + Shift + Q to quit."]
+    ["Pop-out player", [
+      ["auto_pip","Pop out on tab switch","Show the video inside Naut until you return."],
+      ["minimise_pip","Pop out when minimised","Keep the video above other apps until you restore Naut."],
+      ["popout_quality","Pop-out resolution limit","Applies when Memory saver is on.",[[0,"Fit window"],[480,"480p"],[720,"720p"],[1080,"1080p"]]]
+    ]],
+    ["Background playback", [
+      ["background","Keep Naut in the system tray","Keep music playing when you close the window. Incognito tabs still close."]
     ]]
   ]],
   ["Sounds", "sound", [
     ["Window audio", [
-      ["mute","Mute this window","Ctrl + Shift + M"],
+      ["mute","Mute this window",""],
       ["mute_start","Start muted",""]
     ]],
     ["Interface sounds", [
-      ["sounds","Play interface sounds","Tab and button sounds can be heard during screen sharing."],
+      ["sounds","Interface sounds","Play sounds for tabs and buttons. Others may hear these during screen sharing."],
       ["tone","Sound style","",["Chime","Bubble","Arcade","Custom"]],
-      ["volume","Sound volume"],
+      ["volume","Interface sound volume",""],
       ["preview","Preview sound",""]
     ]]
   ]],
   ["Streaming", "screen", [
     ["Capture protection", [
-      ["stream","Streamproof mode","Hide this window from Windows screen capture. Press Ctrl + Shift + S to toggle."],
+      ["stream","Streamproof mode","Hide this window from Windows screen capture."],
       ["stream_start","Enable on startup",""],
       ["info","Before sharing","Check the viewer feed first. Some capture methods, menus and dialogs can still be visible."]
     ]],

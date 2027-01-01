@@ -1,7 +1,94 @@
+/* New tab. Keep the wallpaper visible and tint controls from the active palette. */
+#home{
+ position:absolute;inset:var(--header) 0 0;display:grid;place-items:center;overflow:hidden;
+ background:var(--strip);color:#fff;border-radius:9px 9px 0 0;
+ --ink:var(--text);
+ --tint:light-dark(color-mix(in srgb,var(--surface) 89%,var(--ink)),color-mix(in srgb,var(--surface) 72%,black));
+ --glass:light-dark(color-mix(in srgb,var(--tint) 83%,transparent),color-mix(in srgb,var(--tint) 74%,transparent));
+ --chip:color-mix(in srgb,var(--tint) 82%,transparent);
+ --rim:light-dark(color-mix(in srgb,var(--ink) 16%,transparent),color-mix(in srgb,var(--ink) 11%,transparent));
+ --shine:light-dark(color-mix(in srgb,var(--ink) 5%,transparent),color-mix(in srgb,var(--ink) 1%,transparent));
+}
+#home.solid{background:var(--bar);color:var(--text)}
+#home.solid :is(canvas,.sky){display:none}
+#home .center{
+ position:relative;z-index:1;width:min(604px,calc(100% - 40px));min-width:0;
+ bottom:clamp(0px,5vh - 26px,38px);text-align:center;
+}
+#home .brand{display:flex;justify-content:center;align-items:center;margin-bottom:23px}
+#home .brand svg{display:block;width:144px;height:48px;max-width:100%;stroke:none}
+#home:not(.solid) .brand svg{filter:drop-shadow(0 2px 4px #120e2540)}
+#home #search{
+ height:54px;gap:13px;padding:0 8px 0 20px;
+ border:1px solid var(--rim);border-radius:28px;color:var(--ink);
+ background:linear-gradient(var(--shine),transparent) var(--glass);
+ box-shadow:inset 0 1px 0 light-dark(#ffffff0c,#ffffff04),0 5px 22px #0002,0 1px 3px #0001;
+ font-size:15px;
+}
+#home:not(.solid) #search{backdrop-filter:blur(7px)}
+#home #search:focus-within{
+ border-color:light-dark(color-mix(in srgb,var(--accent) 36%,transparent),color-mix(in srgb,var(--accent) 26%,transparent));
+ box-shadow:0 0 0 3px light-dark(color-mix(in srgb,var(--accent) 6%,transparent),color-mix(in srgb,var(--accent) 4%,transparent)),0 6px 22px #0002;
+}
+#home #search:has(input:not(:placeholder-shown)){background-color:color-mix(in srgb,var(--tint) 87%,transparent)}
+#home #search input{height:100%;color:var(--ink);text-overflow:ellipsis}
+#home #search input::placeholder{color:color-mix(in srgb,var(--ink) 85%,transparent)}
+#home .searchLead{color:inherit;opacity:.82;flex:none;pointer-events:none}
+#home .searchLead svg{width:18px;height:18px}
+#home #search button{
+ width:36px;height:36px;border-radius:50%;background:light-dark(color-mix(in srgb,var(--ink) 10%,transparent),color-mix(in srgb,var(--ink) 6%,transparent));
+ color:var(--ink);box-shadow:none;
+}
+#home #search button svg{width:18px;height:18px}
+#home #search button:is(:hover,:focus-visible){background:var(--ink);color:var(--surface)}
+#home #quick{
+ justify-content:center;flex-wrap:wrap;margin-top:20px;gap:10px;
+ max-height:clamp(50px,100vh - var(--header) - 196px,340px);overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--rim) transparent;padding:3px;
+}
+#home .shortcut{
+ color:var(--ink);height:38px;gap:9px;max-width:min(180px,100%);border-radius:20px;
+ font:500 13px/18px 'Segoe UI Variable Text','Segoe UI',sans-serif;text-shadow:none;
+}
+#home :is(.shortcut:not(.addShortcut),.addShortcut .tile){
+ padding:0 15px 0 11px;border:1px solid var(--rim);background:var(--chip);
+ box-shadow:0 2px 6px #0001;
+}
+#home .shortcut>span:last-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#home .tile{display:grid;place-items:center;flex:none;color:var(--ink)}
+#home .tile svg{stroke:none;fill:currentColor}
+#home #quick .shortcut:not(.addShortcut) .tile :is(svg,.siteIcon,.bundledIcon){
+ width:19px;height:19px;object-fit:contain;
+}
+#home .bundledIcon{border-radius:50%}
+#home .tile .siteIcon{grid-template:1fr / 1fr;border-radius:4px;font-size:13px}
+#home .tile .siteIcon img{width:100%;height:100%;object-fit:contain;border-radius:3px}
+#home .addShortcut{width:38px;background:transparent;gap:0}
+#home .addShortcut .tile{width:100%;height:100%;padding:0;border-radius:50%;color:var(--accent);background:var(--glass)}
+#home .addShortcut .tile svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7}
+#home .addShortcut>span:last-child{position:absolute;width:1px;height:1px;clip-path:inset(50%)}
+#home .shortcut:not(.addShortcut):hover,#home .addShortcut:hover .tile{
+ background:color-mix(in srgb,var(--tint) 95%,var(--ink));border-color:color-mix(in srgb,var(--ink) 32%,transparent);
+}
+#home .shortcut:focus-visible{outline-offset:1px}
+@media(max-height:560px),(max-width:510px){
+ #home #clock{top:10px;left:16px;font-size:18px;letter-spacing:-.5px}
+ #home #clock small{font-size:11px}
+ #home .brand{margin-bottom:18px}
+ #home .brand svg{width:126px;height:42px}
+ #home #search{height:48px;font-size:14px;gap:10px;padding:0 6px 0 15px}
+ #home #search button{width:34px;height:34px}
+ #home #quick{gap:8px;margin-top:14px;max-height:max(50px,100vh - var(--header) - 160px)}
+ #home #clock:not([hidden])+.center{padding-top:46px}
+ #home #clock:not([hidden])+.center #quick{max-height:max(50px,100vh - var(--header) - 204px)}
+}
+@media(max-height:380px){
+ #home #clock:not([hidden])+.center #quick{max-height:max(48px,100vh - var(--header) - 130px)}
+ #home .brand{display:none}
+ #home #quick{max-height:max(48px,100vh - var(--header) - 130px)}
+}
+
 #home.checking-desktop :is(.sky,canvas){display:none}
-#home.photo .brand{text-shadow:0 2px 14px #0008,0 1px 2px #0005}
-#home.photo .shortcut{text-shadow:0 1px 5px #000,0 1px 2px #0007}
-#home.photo #search{backdrop-filter:none}
+#home.photo #gridWall:not([hidden]){display:block;pointer-events:none;filter:brightness(var(--brightness))}
 #desktopImage,#wallVideo{position:absolute;inset:0;width:100%;height:100%;object-fit:var(--picture-fit);filter:brightness(var(--brightness));pointer-events:none}
 #home.wall-moving :is(#desktopImage,#picture){animation:wallPan 32s ease-in-out infinite alternate}
 #home.wall-paused :is(#desktopImage,#picture){animation-play-state:paused}

@@ -70,9 +70,23 @@ impl Levels {
     }
 }
 
+// Retain sub-percent gain. Rounding 5% of 5% to integer percent used to
+// mute the entire WebView, which disagreed with the window mute toggle.
+pub fn combined(site: u8, master: u16) -> f64 {
+    f64::from(site.min(100)) * f64::from(master.min(200)) / 100.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fractional_volume_is_audible_until_a_control_reaches_zero() {
+        assert_eq!(combined(5, 5), 0.25);
+        assert_eq!(combined(5, 150), 7.5);
+        assert_eq!(combined(100, 200), 200.0);
+        assert_eq!(combined(100, 0), 0.0);
+        assert_eq!(combined(0, 200), 0.0);
+    }
     #[test]
     fn remembers_only_explicit_web_origins() -> Result<()> {
         let dir = tempfile::tempdir()?;

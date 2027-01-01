@@ -17,6 +17,14 @@ const grid=document.getElementById('contents')
 const card='<ytd-rich-item-renderer><div class="thumb"><yt-thumbnail-view-model><img width="120" height="80"></yt-thumbnail-view-model></div><div class="caption">'+
  '<span>Video description </span>'.repeat(40)+'</div></ytd-rich-item-renderer>'
 grid.innerHTML=card.repeat(180)
+for(const i of [1,91,92]){
+ const box=document.createElement('ytd-video-preview')
+ box.hidden=true
+ const v=document.createElement('video')
+ v.muted=true
+ if(i===92)v.preload='metadata'
+ box.append(v);grid.children[i].append(box)
+}
 grid.lastElementChild.querySelector('img').loading='eager'
 const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 const check=(ok,msg)=>{if(!ok)throw Error(msg)}
@@ -24,15 +32,23 @@ const report=msg=>window.ipc.postMessage(msg)
 window.addEventListener('load',async()=>{
  try{
   const height=document.documentElement.scrollHeight
-  const [near,far,watch]=document.querySelectorAll('video')
+  const [near,far,watch]=['visible','far','watch'].map(id=>document.getElementById(id))
   for(const v of [near,far,watch]){
    v.src='data:video/webm;base64,WEBM_DATA'
    v.muted=true
-   await v.play()
+   // A distant preview can be paused before its first frame is decoded.
+   // Visible and controlled videos must always finish starting normally.
+   try{await v.play()}catch(e){
+    if(v!==far||e.name!=='AbortError'||!v.paused||v.error)throw e
+   }
   }
   await wait(600)
   const count=grid.querySelectorAll('img[loading="lazy"]').length
   check(count===167,'lazy thumbnail count '+count)
+  check(grid.children[91].querySelector('img').fetchPriority==='low','thumbnail priority')
+  check(!grid.children[1].querySelector('video').hasAttribute('preload'),'first screen clip')
+  check(grid.children[91].querySelector('video').preload==='none','unused preview preloaded')
+  check(grid.children[92].querySelector('video').preload==='metadata','explicit preload changed')
   check(!grid.children[11].querySelector('img').hasAttribute('loading'),'first screen changed')
   check(grid.lastElementChild.querySelector('img').loading==='eager','explicit priority changed')
   check(height===document.documentElement.scrollHeight,'height changed')
@@ -65,6 +81,40 @@ window.addEventListener('load',async()=>{
   check(near.paused&&!watch.paused,'scroll playback')
   check(height===document.documentElement.scrollHeight,'scroll height changed')
   check(watch.getVideoPlaybackQuality().totalVideoFrames>0,'no decoded frames')
+  // Switch routes without loading a new document, as YouTube does.
+  function navigate(path){
+   window.testRoute=path
+   document.dispatchEvent(new Event('yt-navigate-finish'))
+  }
+  const sidebar=document.createElement('ytd-watch-flexy')
+  sidebar.innerHTML='<yt-thumbnail-view-model><img></yt-thumbnail-view-model><div id="related"><ytd-watch-next-secondary-results-renderer><div id="items"></div></ytd-watch-next-secondary-results-renderer></div>'
+  document.body.append(sidebar)
+  const list=sidebar.querySelector('#items')
+  const item='<yt-lockup-view-model><yt-thumbnail-view-model><img width="192" height="108"></yt-thumbnail-view-model></yt-lockup-view-model>'
+  navigate('/watch')
+  list.innerHTML=item.repeat(15)+item.replace('<img ','<img loading="eager" ')+item.replace('<img ','<img fetchpriority="high" ')
+  list.append(document.createTextNode(' '))
+  await wait(80)
+  const recommendations=list.querySelectorAll('img')
+  check(list.querySelectorAll('img[loading="lazy"]').length===3,'recommendation count')
+  check(!recommendations[11].hasAttribute('loading')&&recommendations[12].loading==='lazy','recommendation boundary')
+  check(recommendations[15].loading==='eager'&&!recommendations[16].hasAttribute('loading'),'explicit watch priority')
+  check(!sidebar.querySelector('img').hasAttribute('loading')&&!watch.paused,'outside recommendations changed')
+  grid.insertAdjacentHTML('beforeend',card)
+  await wait(50)
+  check(!grid.lastElementChild.querySelector('img').hasAttribute('loading'),'old feed observer still active')
+  // Some watch pages group recommendations in a nested section.
+  list.innerHTML='<ytd-item-section-renderer><div id="contents">'+item.repeat(13)+'</div></ytd-item-section-renderer>'
+  navigate('/watch')
+  const nested=list.querySelector('#contents')
+  check(nested.lastElementChild.querySelector('img').loading==='lazy','nested recommendations')
+  navigate('/')
+  nested.insertAdjacentHTML('beforeend',item)
+  await wait(50)
+  check(!nested.lastElementChild.querySelector('img').hasAttribute('loading'),'watch observer still active')
+  check(grid.lastElementChild.querySelector('img').loading==='lazy','return to feed')
+  grid.lastElementChild.remove()
+  sidebar.remove()
   report('ok '+JSON.stringify({cards:grid.children.length,lazy:count,height,frames:watch.getVideoPlaybackQuality().totalVideoFrames}))
  }catch(e){report(String(e))}
 })

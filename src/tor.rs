@@ -85,9 +85,14 @@ impl DohCache {
     }
     fn insert(&mut self, host: String, ips: Vec<IpAddr>) {
         let now = Instant::now();
-        self.entries.retain(|_, (_, expires)| now < *expires);
         if self.entries.len() >= 256 {
-            self.entries.clear();
+            self.entries.retain(|_, (_, expires)| now < *expires);
+            if self.entries.len() >= 256 && !self.entries.contains_key(&host)
+                && let Some(oldest) = self.entries.iter().min_by_key(|(_, (_, expires))| *expires)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
         }
         self.entries.insert(host, (ips, now + Duration::from_secs(60)));
     }
@@ -147,6 +152,7 @@ struct Inner {
     direct_tx: watch::Sender<u64>,
     isolation: Mutex<HashMap<String, IsolationToken>>,
     doh_cache: Mutex<DohCache>,
+    doh_agent: std::sync::OnceLock<ureq::Agent>,
     lookups: Lookups,
     notify: Notify,
     tor_dir: PathBuf,
@@ -232,6 +238,7 @@ impl Service {
                     doh_cache: Mutex::new(DohCache {
                         entries: HashMap::new(),
                     }),
+                    doh_agent: Default::default(),
                     lookups: Lookups::default(),
                     notify,
                     tor_dir,
@@ -261,6 +268,7 @@ impl Service {
             doh_cache: Mutex::new(DohCache {
                 entries: HashMap::new(),
             }),
+            doh_agent: Default::default(),
             lookups: Lookups::default(),
             notify,
             tor_dir,
@@ -648,6 +656,11 @@ fn tor_port_allowed(port: u16) -> bool {
 
 async fn route(service: &Service, port: u16) -> std::result::Result<Route, String> {
     let inner = &service.inner;
+    // Ordinary connections need no Tor bootstrap timer or policy listener.
+    // Subscribe to direct cancellation before resolving any destination.
+    if !inner.enabled.load(Ordering::SeqCst) && !inner.kill_switch.load(Ordering::SeqCst) {
+        return Ok(Route::Direct);
+    }
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     let mut rx = inner.policy_tx.subscribe();
     loop {
@@ -682,45 +695,82 @@ async fn route(service: &Service, port: u16) -> std::result::Result<Route, Strin
     }
 }
 
-fn doh_lookup(host: &str) -> std::result::Result<Vec<IpAddr>, String> {
-    let agent = crate::http::agent(Duration::from_secs(6));
-    let name = url::form_urlencoded::byte_serialize(host.as_bytes()).collect::<String>();
+type DnsAnswers = std::result::Result<Vec<IpAddr>, String>;
+
+fn doh_family(agent: ureq::Agent, name: &str, kind: &str) -> DnsAnswers {
     let mut ips = Vec::new();
-    for kind in ["A", "AAAA"] {
-        let url = format!("https://cloudflare-dns.com/dns-query?name={name}&type={kind}");
-        let mut response = agent
-            .get(&url)
-            .header("accept", "application/dns-json")
-            .call()
-            .map_err(|e| format!("Cloudflare Secure DNS failed. {e}"))?;
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("Cloudflare Secure DNS failed. {e}"))?;
-        let value: serde_json::Value =
-            serde_json::from_str(&body).map_err(|e| format!("Cloudflare Secure DNS failed. {e}"))?;
-        if value.get("Status").and_then(|s| s.as_u64()) == Some(3) {
-            break;
-        }
-        if let Some(answers) = value.get("Answer").and_then(|a| a.as_array()) {
-            for answer in answers {
-                let record = answer.get("type").and_then(|t| t.as_u64()).unwrap_or(0);
-                if (record == 1 || record == 28)
-                    && let Ok(ip) = answer
-                        .get("data")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("")
-                        .parse::<IpAddr>()
-                {
-                    ips.push(ip);
-                }
+    let url = format!("https://cloudflare-dns.com/dns-query?name={name}&type={kind}");
+    let mut response = agent
+        .get(&url)
+        .header("accept", "application/dns-json")
+        .call()
+        .map_err(|e| format!("Cloudflare Secure DNS failed. {e}"))?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("Cloudflare Secure DNS failed. {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("Cloudflare Secure DNS failed. {e}"))?;
+    if value.get("Status").and_then(|s| s.as_u64()) == Some(3) {
+        return Ok(ips);
+    }
+    if let Some(answers) = value.get("Answer").and_then(|a| a.as_array()) {
+        for answer in answers {
+            let record = answer.get("type").and_then(|t| t.as_u64()).unwrap_or(0);
+            if (record == 1 || record == 28)
+                && let Ok(ip) = answer
+                    .get("data")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("")
+                    .parse::<IpAddr>()
+            {
+                ips.push(ip);
             }
         }
     }
-    if ips.is_empty() {
-        return Err(format!("Cloudflare Secure DNS found no address for {host}."));
-    }
     Ok(ips)
+}
+
+fn combine_answers(host: &str, a: DnsAnswers, aaaa: DnsAnswers) -> DnsAnswers {
+    match (a, aaaa) {
+        (Ok(mut v4), Ok(v6)) if !v4.is_empty() || !v6.is_empty() => {
+            v4.extend(v6);
+            Ok(v4)
+        }
+        (Ok(ips), _) | (_, Ok(ips)) if !ips.is_empty() => Ok(ips),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+        _ => Err(format!("Cloudflare Secure DNS found no address for {host}.")),
+    }
+}
+
+// Both queries stay on the existing bounded blocking pool. Reuse TLS
+// connections within this service, including across unrelated site loads.
+async fn doh_lookup(inner: &Inner, host: &str) -> DnsAnswers {
+    let agent = inner.doh_agent.get_or_init(|| crate::http::agent(Duration::from_secs(6)));
+    let name = url::form_urlencoded::byte_serialize(host.as_bytes()).collect::<String>();
+    let request = |kind: &'static str| {
+        let agent = agent.clone();
+        let name = name.clone();
+        async move {
+            tokio::task::spawn_blocking(move || doh_family(agent, &name, kind))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    };
+    let (a, aaaa) = tokio::join!(request("A"), request("AAAA"));
+    combine_answers(host, a, aaaa)
+}
+
+#[test]
+fn secure_dns_keeps_successful_family_without_plaintext_fallback() {
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let fail = || Err("unavailable".to_owned());
+    assert_eq!(combine_answers("a", Ok(vec![v4]), fail()).unwrap(), [v4]);
+    assert_eq!(combine_answers("a", fail(), Ok(vec![v6])).unwrap(), [v6]);
+    assert_eq!(combine_answers("a", Ok(vec![v4]), Ok(vec![v6])).unwrap(), [v4, v6]);
+    assert!(combine_answers("a", fail(), Ok(vec![])).is_err());
+    assert!(combine_answers("a", fail(), fail()).is_err());
 }
 
 const MAX_ADDRESSES: usize = 4;
@@ -753,7 +803,8 @@ async fn resolve_direct(
     if let Ok(ip) = literal.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    let key = host.to_ascii_lowercase();
+    let name = key.trim_end_matches('.');
     if name == "localhost" || name.ends_with(".localhost") {
         // Browsers always treat these as loopback. Never ask a DNS server.
         return Ok(vec![
@@ -763,8 +814,11 @@ async fn resolve_direct(
     }
     let inner = &service.inner;
     let secure = inner.doh.load(Ordering::Relaxed);
-    inner.lookups.resolve((host.to_ascii_lowercase(), port, secure), || {
-        lookup_addresses(inner, host, port, secure)
+    if secure && let Some(ips) = inner.doh_cache.lock().unwrap().get(&key) {
+        return Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect());
+    }
+    inner.lookups.resolve((key.clone(), port, secure), || {
+        lookup_addresses(inner, &key, port, secure)
     }).await
 }
 
@@ -774,10 +828,7 @@ async fn lookup_addresses(inner: &Inner, host: &str, port: u16, secure: bool) ->
         let ips = match cached {
             Some(ips) => ips,
             None => {
-                let name = host.to_owned();
-                let mut ips = tokio::task::spawn_blocking(move || doh_lookup(&name))
-                    .await
-                    .map_err(|e| e.to_string())??;
+                let mut ips = doh_lookup(inner, host).await?;
                 ips.sort_by_key(|ip| !ip.is_ipv4());
                 connection_order(&mut ips, IpAddr::is_ipv4);
                 inner
@@ -839,7 +890,7 @@ where
                     return result;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(250)), if candidates.len() > 0 => {}
+            _ = tokio::time::sleep(Duration::from_millis(150)), if candidates.len() > 0 => {}
         }
         // A refusal advances immediately, while a slow attempt stays in flight.
         if let Some(next) = candidates.next() {
@@ -874,6 +925,11 @@ async fn open_upstream(
         }
         Route::Direct => {
             let mut stop = service.inner.direct_tx.subscribe();
+            if service.inner.enabled.load(Ordering::SeqCst)
+                || service.inner.kill_switch.load(Ordering::SeqCst)
+            {
+                return Err("Direct connection cancelled.".into());
+            }
             let stream = tokio::select! {
                 biased;
                 _ = stop.changed() => return Err("Direct connection cancelled.".into()),
@@ -962,23 +1018,16 @@ fn split_host_port(target: &str, default_port: u16) -> Option<(String, u16)> {
 }
 
 async fn relay(mut client: TcpStream, mut upstream: Upstream, service: &Service) {
-    let direct = matches!(upstream, Upstream::Direct(_));
-    if direct {
+    if let Upstream::Direct(socket) = &mut upstream {
         let mut abort_rx = service.inner.direct_tx.subscribe();
-        let start = *abort_rx.borrow();
-        let aborted = async move {
-            loop {
-                if abort_rx.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-                if *abort_rx.borrow() != start {
-                    break;
-                }
-            }
-        };
+        if service.inner.enabled.load(Ordering::SeqCst)
+            || service.inner.kill_switch.load(Ordering::SeqCst) { return; }
+        // Use TcpStream directly while retaining the normal upload
+        // and download budgets for large transfers.
         tokio::select! {
-            _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
-            _ = aborted => {}
+            biased;
+            _ = abort_rx.changed() => {}
+            _ = tokio::io::copy_bidirectional_with_sizes(&mut client, socket, 8192, 12288) => {}
         }
     } else {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
@@ -989,20 +1038,19 @@ async fn relay(mut client: TcpStream, mut upstream: Upstream, service: &Service)
 async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut buf = Vec::with_capacity(2048);
-    let mut tmp = [0u8; 4096];
     let head_end = loop {
-        if let Some(pos) = find_head_end(&buf) {
-            break pos;
-        }
-        if buf.len() > 65536 {
+        if buf.len() >= 65536 {
             let _ = write_http_error(&mut stream, 431, "Request Header Fields Too Large", "The proxy request is too large.").await;
             return Ok(());
         }
-        let read = stream.read(&mut tmp).await?;
-        if read == 0 {
+        // Only the last three bytes can begin an unfinished header terminator.
+        let from = buf.len().saturating_sub(3);
+        if stream.read_buf(&mut buf).await? == 0 {
             return Ok(());
         }
-        buf.extend_from_slice(&tmp[..read]);
+        if let Some(pos) = find_head_end(&buf[from..]) {
+            break from + pos;
+        }
     };
     let head = String::from_utf8_lossy(&buf[..head_end]);
     let rest = &buf[head_end..];
@@ -1028,6 +1076,9 @@ async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::
                     upstream.write_all(rest).await?;
                     let _ = upstream.flush().await;
                 }
+                // A tunnel may live for the entire browsing session.
+                drop(head);
+                drop(buf);
                 relay(stream, upstream, &service).await;
             }
             Err(reason) => {
@@ -1086,6 +1137,9 @@ async fn handle_connection(mut stream: TcpStream, service: Service) -> std::io::
                 upstream.write_all(rest).await?;
             }
             let _ = upstream.flush().await;
+            drop(request);
+            drop(head);
+            drop(buf);
             relay(stream, upstream, &service).await;
         }
         Err(reason) => {
@@ -1152,6 +1206,15 @@ mod tests {
     }
 
     #[test]
+    fn full_dns_cache_replaces_one_entry_without_flushing_other_sites() {
+        let mut cache = DohCache { entries: HashMap::new() };
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for i in 0..257 { cache.insert(i.to_string(), vec![ip]); }
+        assert_eq!(cache.entries.len(), 256);
+        assert_eq!(cache.get("256"), Some(vec![ip]));
+    }
+
+    #[test]
     fn host_port_parsing() {
         assert_eq!(
             split_host_port("example.org:443", 443),
@@ -1168,6 +1231,53 @@ mod tests {
         );
         assert!(tor_port_allowed(443) && tor_port_allowed(80));
         assert!(!tor_port_allowed(22) && !tor_port_allowed(25));
+    }
+
+    #[test]
+    fn proxy_preserves_split_headers_and_body_across_reads() {
+        let (_dir, service) = test_service();
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = origin.local_addr().unwrap();
+        // Span several receive buffers and include a header-like sequence
+        // in the binary body. The origin must receive each byte exactly once.
+        let body = b"\x00\xff\r\n\r\nab".repeat(4097);
+        let expected = body.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = origin.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            let mut data = Vec::new();
+            let mut chunk = [0; 1024];
+            let offset = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert_ne!(n, 0);
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_head_end(&data) { break pos }
+            };
+            let header = std::str::from_utf8(&data[..offset]).unwrap();
+            assert!(header.starts_with("POST /upload?part=1 HTTP/1.1\r\n"));
+            assert!(header.contains("Connection: close\r\n"));
+            assert!(!header.contains("Proxy-Connection"));
+            let received = data.len();
+            data.resize(offset + expected.len(), 0);
+            stream.read_exact(&mut data[received..]).unwrap();
+            assert_eq!(&data[offset..], expected);
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        });
+        let mut header = format!("POST http://{addr}/upload?part=1 HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nProxy-Connection: keep-alive\r\nX-Pad: ", body.len());
+        // Place the last byte of CRLFCRLF just beyond the 8 KiB boundary.
+        header.push_str(&"a".repeat(8192 - header.len() - 3));
+        header.push_str("\r\n\r\n");
+        let mut request = header.into_bytes();
+        request.extend_from_slice(&body);
+        assert!(send_proxy(service.local_port(), &request).ends_with("\r\n\r\nok"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_bounds_unterminated_headers() {
+        let (_dir, service) = test_service();
+        let response = send_proxy(service.local_port(), &vec![b'x'; 65536]);
+        assert!(response.starts_with("HTTP/1.1 431 "));
     }
 
     #[test]
@@ -1269,7 +1379,7 @@ mod tests {
             }),
         ).await.unwrap().unwrap();
         assert_eq!(winner, fast);
-        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(started.elapsed() >= Duration::from_millis(150));
         eprintln!("Stalled first address, fallback in {:?}", started.elapsed());
         let winner = staggered_connect(&[fast, slow], |addr| {
             assert_eq!(addr, fast, "fast path must not open a second socket");

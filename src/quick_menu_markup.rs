@@ -4,8 +4,7 @@ use std::{fmt::Write, fs, path::Path};
 const TOGGLES: &[(&str, &str, &str, &str)] = &[
     ("tor", "tor", "Tor network", "Privacy network"),
     ("tor_kill_switch", "lock", "Kill switch", ""),
-    ("ublock", "shield", "uBlock Origin", "Browsing"),
-    ("saver", "speed", "Memory saver", ""),
+    ("saver", "speed", "Memory saver", "Browsing"),
     ("dark_sites", "globe", "Dark mode for sites", "Appearance"),
     ("match_site", "palette", "Match website colour", ""),
     ("wallpaper_saver", "landscape", "Low-power wallpaper", ""),
@@ -29,9 +28,13 @@ pub fn generate(out: &Path) {
 <div class="quickZoom" role="group" aria-label="Page zoom" data-quick-display="pageZoom" data-editor-icon="search">Page zoom
 <button role="menuitem" data-zoom="zoomout" title="Zoom out" aria-label="Zoom out" data-symbol="min"></button>
 <button role="menuitem" data-zoom="zoomreset" title="Reset page zoom" aria-label="Reset page zoom"></button>
-<button role="menuitem" data-zoom="zoomin" title="Zoom in" aria-label="Zoom in" data-symbol="plus"></button></div>"#,
+<button role="menuitem" data-zoom="zoomin" title="Zoom in" aria-label="Zoom in" data-symbol="plus"></button></div>
+<div class="quickVolume" role="group" aria-label="Master volume" data-quick-display="masterVolume" data-editor-icon="sound">
+<label for="quickMaster">Volume</label>
+<input id="quickMaster" type="range" min="0" max="200" step="1" value="100" aria-label="Master volume" title="Naut volume. Above 100% boosts supported audio.">
+<button type="button" title="Reset to 100%" aria-label="Reset volume to 100%">100%</button></div>"#,
     );
-    let mut keys = vec!["pageZoom"];
+    let mut keys = vec!["pageZoom", "masterVolume"];
     for &(key, icon, label, section) in TOGGLES {
         keys.push(key);
         if !section.is_empty() {
@@ -42,7 +45,6 @@ pub fn generate(out: &Path) {
             .unwrap();
         }
         let tip = match key {
-            "ublock" => "Applies to all tabs. Reload open pages after switching.",
             "tor" => {
                 "Route traffic through Tor and limit fingerprinting. Reload open pages after switching."
             }

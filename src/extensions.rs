@@ -269,7 +269,46 @@ fn add_to_profile(anchor: &WebView, dir: &Path) -> Result<(ICoreWebView2BrowserE
     Ok((ext, runtime_id))
 }
 
+pub type Installed = Vec<(String, String, ICoreWebView2BrowserExtension)>;
+
+// Obtain handles once per profile. A broken third-party entry should not
+// prevent the remaining extensions from attaching after a runtime update.
+pub fn installed(anchor: &WebView, saved: bool) -> Result<Installed> {
+    if !saved { return Ok(Vec::new()); }
+    let (tx, rx) = mpsc::channel();
+    unsafe {
+        anchor.webview().cast::<ICoreWebView2_13>()?.Profile()?
+            .cast::<ICoreWebView2Profile7>()?.GetBrowserExtensions(
+                &ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |res, list| {
+                    let _ = tx.send((res, list));
+                    Ok(())
+                })),
+            )?;
+        let (status, list) = wait_with_pump(rx)?;
+        status?;
+        let mut result = Vec::new();
+        if let Some(list) = list {
+            let mut count = 0;
+            list.Count(&mut count)?;
+            for i in 0..count {
+                let Ok(ext) = list.GetValueAtIndex(i) else { continue };
+                let mut name = windows::core::PWSTR::null();
+                if ext.Name(&mut name).is_err() { continue; }
+                let name = webview2_com::take_pwstr(name);
+                let mut id = windows::core::PWSTR::null();
+                if ext.Id(&mut id).is_err() { continue; }
+                result.push((name, webview2_com::take_pwstr(id), ext));
+            }
+        }
+        Ok(result)
+    }
+}
+
 fn set_ext_enabled(ext: &ICoreWebView2BrowserExtension, enable: bool) -> Result<()> {
+    let mut state = windows::core::BOOL::default();
+    if unsafe { ext.IsEnabled(&mut state) }.is_ok() && state.as_bool() == enable {
+        return Ok(());
+    }
     let (tx, rx) = mpsc::channel();
     unsafe {
         ext.Enable(
@@ -281,6 +320,8 @@ fn set_ext_enabled(ext: &ICoreWebView2BrowserExtension, enable: bool) -> Result<
         )?;
     }
     wait_with_pump(rx)??;
+    unsafe { ext.IsEnabled(&mut state)?; }
+    if state.as_bool() != enable { return Err("WebView2 did not apply the extension change.".into()); }
     Ok(())
 }
 
@@ -335,47 +376,18 @@ impl Manager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn start(&mut self, anchor: &WebView, saved: bool) {
-        let mut existing: HashMap<String, (ICoreWebView2BrowserExtension, String)> = HashMap::new();
-        if saved {
-            let (tx, rx) = mpsc::channel();
-            let ok = unsafe {
-                anchor
-                    .webview()
-                    .cast::<ICoreWebView2_13>()
-                    .and_then(|w| w.Profile())
-                    .and_then(|p| p.cast::<ICoreWebView2Profile7>())
-                    .and_then(|p| {
-                        p.GetBrowserExtensions(
-                            &ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
-                                move |res, list| {
-                                    let _ = tx.send((res, list));
-                                    Ok(())
-                                },
-                            )),
-                        )
-                    })
-                    .is_ok()
-            };
-            if ok && let Ok((Ok(()), Some(list))) = wait_with_pump(rx) {
-                let mut count = 0;
-                if unsafe { list.Count(&mut count) }.is_ok() {
-                    for i in 0..count {
-                        if let Ok(ext) = unsafe { list.GetValueAtIndex(i) } {
-                            let (mut n, mut id) =
-                                (windows::core::PWSTR::null(), windows::core::PWSTR::null());
-                            if unsafe { ext.Name(&mut n).is_ok() && ext.Id(&mut id).is_ok() } {
-                                let name = webview2_com::take_pwstr(n);
-                                let rid = webview2_com::take_pwstr(id);
-                                if idm::is_idm(&rid) {
-                                    self.idm.attach(ext, rid);
-                                } else if name != "uBlock Origin" {
-                                    existing.insert(name, (ext, rid));
-                                }
-                            }
-                        }
-                    }
-                }
+        self.attach(anchor, installed(anchor, saved).unwrap());
+    }
+
+    pub fn attach(&mut self, anchor: &WebView, installed: Installed) {
+        let mut existing = HashMap::new();
+        for (name, rid, ext) in installed {
+            if idm::is_idm(&rid) {
+                self.idm.attach(ext, rid);
+            } else if name != "uBlock Origin" {
+                existing.insert(name, (ext, rid));
             }
         }
         for item in &mut self.items {
@@ -384,14 +396,15 @@ impl Manager {
                 item.action = meta.action;
                 item.options = meta.options;
             }
-            if let Some((ext, rid)) = existing.remove(&item.name) {
-                let _ = set_ext_enabled(&ext, item.enabled);
-                item.runtime_id = Some(rid);
-                self.handles.insert(item.id.clone(), ext);
-            } else if item.enabled
-                && let Ok((ext, rid)) = add_to_profile(anchor, &dir)
-            {
-                let _ = set_ext_enabled(&ext, true);
+            let entry = existing.remove(&item.name).or_else(|| {
+                item.enabled.then(|| add_to_profile(anchor, &dir).ok()).flatten()
+            });
+            if let Some((ext, rid)) = entry {
+                // Use the actual state if the runtime rejected the request.
+                if set_ext_enabled(&ext, item.enabled).is_err() {
+                    let mut state = windows::core::BOOL::default();
+                    item.enabled = unsafe { ext.IsEnabled(&mut state) }.is_ok() && state.as_bool();
+                }
                 item.runtime_id = Some(rid);
                 self.handles.insert(item.id.clone(), ext);
             }
@@ -477,7 +490,7 @@ impl Manager {
         let meta = parse_manifest(stage.path())?;
         if meta.name.eq_ignore_ascii_case("uBlock Origin") {
             return Err(
-                "uBlock Origin is already built into Naut (see Settings → Privacy).".into(),
+                "uBlock Origin is already built into Naut (see Settings → Extensions).".into(),
             );
         }
         let id = slug(&meta.name);

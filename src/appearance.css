@@ -15,9 +15,6 @@ header{background:var(--bar);height:var(--header)}#strip{background:var(--strip)
 #stream,#stream.safe{border:0;width:28px;height:28px;padding:0;margin:0;background:none}
 #stream svg{width:16px;height:16px}#stream:hover{background:var(--hover)}
 [data-theme=Daylight] #stream.safe{color:#0a8754}[data-theme=Daylight] #stream{color:#cf283d}
-#home{top:var(--header);color:#fff;background:var(--strip)}#home.solid canvas,#home.solid .sky{display:none}#home.solid{background:var(--bar);color:var(--text)}
-.shortcut{color:white}#home.solid .shortcut{color:var(--text);text-shadow:none}.tile{color:white}
-#home.solid .addShortcut .tile{background:var(--surface);color:var(--text);border-color:var(--line)}
 #clock{position:absolute;top:25px;left:30px;font-size:27px;font-weight:500;font-variant-numeric:tabular-nums;letter-spacing:-1px}
 #clock small{display:block;font-size:12px;font-weight:400;letter-spacing:0;opacity:.78}
 aside{top:var(--header);background:var(--surface)}p,.host,kbd{color:var(--sub)}
@@ -72,7 +69,6 @@ select:focus-visible{outline:1px solid var(--accent)}input[type=range]{accent-co
 .sky b{position:absolute;opacity:0;width:115px;height:1px;background:linear-gradient(90deg,#fff,transparent)}
 @media(prefers-reduced-motion:no-preference){
 .motion button,.motion #bar,.motion .tab,.motion .tile,.motion .switch:before,.motion canvas,.motion header,.motion #strip{transition:background .2s,color .18s,box-shadow .22s,border-color .2s,filter .45s,transform .2s cubic-bezier(.2,.8,.2,1)}
-.motion .shortcut:hover .tile{transform:translateY(-2px);box-shadow:0 9px 18px #15112655}
 .motion button:active{transform:scale(.94)}.motion .choice:hover{transform:translateY(-2px)}
 
 
@@ -125,17 +121,9 @@ body:not(.motion) *{animation:none!important;transition:none!important}
 .colours input::-webkit-color-swatch{border:none;border-radius:50%}
 .colours input:focus-visible,#pictureOptions input:focus-visible{outline:2px solid var(--accent)}
 #useColours[aria-pressed=true]{color:var(--accent);border-color:var(--accent)}
-[data-theme=Custom] .switch.checked,[data-theme=Custom] #search button,[data-theme=Custom] .primary{background:var(--picked);color:var(--on-picked);box-shadow:inset 0 0 0 1px var(--line)}
+[data-theme=Custom] .switch.checked,[data-theme=Custom] .primary{background:var(--picked);color:var(--on-picked);box-shadow:inset 0 0 0 1px var(--line)}
 [data-theme=Custom] .switch.checked:before{background:var(--on-picked)}
 [data-theme=Custom] #line{background:var(--picked)}
-[data-theme=Custom] #search{background:var(--surface);color:var(--text);border-color:var(--line)}
-[data-theme=Custom] #home .shortcut .tile{background:var(--surface);color:var(--text);border-color:var(--line);box-shadow:0 3px 10px #0002}
-[data-theme=Custom] #home .addShortcut .tile{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 50%,transparent)}
-[data-theme=Custom] #home .shortcut:hover .tile{border-color:var(--accent);background:color-mix(in srgb,var(--surface) 90%,var(--accent))}
-[data-theme=Custom] #home .addShortcut:hover .tile{background:var(--picked);color:var(--on-picked)}
-[data-theme=Custom] #search input{color:var(--text)}
-[data-theme=Custom] #search input::placeholder{color:var(--sub)}
-[data-theme=Custom] #search:focus-within{border-color:var(--accent)}
 [data-theme=Custom] #stream svg{background:#171526;border-radius:4px}
 .pictureCard{padding:15px 0 17px;border-bottom:1px solid var(--line)}
 .pictureButtons{gap:10px}
@@ -146,7 +134,7 @@ body:not(.motion) *{animation:none!important;transition:none!important}
 #picture,#previewImage{object-fit:var(--picture-fit);filter:brightness(var(--brightness));background:var(--strip)}
 #picture{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #previewImage{width:134px;height:78px;border-radius:9px;box-shadow:0 0 0 1px var(--line)}
-.photo :is(.brand,#clock,.shortcut){text-shadow:0 1px 5px #000b,0 1px 18px #0008}
+.photo #clock{text-shadow:0 1px 5px #000b,0 1px 18px #0008}
 @media(prefers-reduced-motion:no-preference){.motion #picture,.motion #previewImage{transition:filter .15s}}
 
 .slot{position:relative}
@@ -157,11 +145,6 @@ body:not(.motion) *{animation:none!important;transition:none!important}
 .level b:after{content:'';display:block;border-radius:6px;width:var(--level);height:100%;background:var(--accent)}
 .level output{font-size:12px;font-variant-numeric:tabular-nums}
 @media(prefers-reduced-motion:no-preference){.motion .level{transition:opacity .16s,transform .16s}.motion .level b:after{transition:width .14s ease-out}}
-.shortcut>span:last-child{max-width:76px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tile .siteIcon{width:24px;height:24px;grid-template-columns:24px;grid-template-rows:24px;border-radius:5px;font-size:16px}
-.tile .siteIcon img{width:auto;height:auto;max-width:100%;max-height:100%;border-radius:3px}
-.motion .shortcut:active{transform:none}
-.motion .shortcut:active .tile{transform:translateY(1px)}
 #siteLinkEditor{padding:15px 0;border-bottom:1px solid var(--line)}
 #quickList,.linkTools,#quickForm{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #quickList{margin-bottom:14px}
@@ -173,9 +156,52 @@ body:not(.motion) *{animation:none!important;transition:none!important}
 #quickForm input:focus{outline:1px solid var(--accent)}
 #quickForm #quickRemove{color:var(--accent)}
 #bar{border-radius:10px}
-#home{border-radius:9px 9px 0 0}
-@media(max-height:630px){.brand{font-size:38px;margin-bottom:15px}.brand svg{width:44px;height:44px}#quick{margin-top:10px;gap:5px}.center{bottom:0}.tile{width:36px;height:36px}.shortcut{padding:3px;gap:4px}}
 
+/* One palette for the current tab and Naut's own menus. Leave the page,
+   wallpaper, settings and toolbar editor on their original themes. */
+body[data-site-scheme=light]{--site-ink:#000;--site-scheme:light;--site-depth:#fcfbff}
+body[data-site-scheme=dark]{--site-ink:#fff;--site-scheme:dark;--site-depth:#121018}
+body[data-site-scheme]{
+ --site-panel:color-mix(in srgb,var(--site-bg) 93%,var(--site-ink));
+}
+body[data-site-tonal]{
+ --site-panel:color-mix(in srgb,var(--site-bg) 50%,var(--site-depth));
+}
+body[data-site-scheme] :where(header,.bookmarkPopup,.bmGhost,.bmPlaces,aside,#quickMenu,#homeQuickForm,#warning,#updateBanner,#line){
+ color-scheme:var(--site-scheme);color:var(--site-ink);
+ --surface:var(--site-panel);--bar:var(--surface);--text:var(--site-ink);
+ --field:color-mix(in srgb,var(--bar) 91%,var(--text));
+ --line:color-mix(in srgb,var(--text) 16%,transparent);
+ --hover:color-mix(in srgb,var(--text) 9%,transparent);
+ --sub:color-mix(in srgb,var(--text) 83%,var(--surface));
+ --accent:var(--text);--picked:var(--text);--on-picked:var(--bar);
+}
+body[data-site-scheme] header[data-tint]{
+ --bar:var(--site-bg);--surface:var(--bar);--sub:var(--text);
+ --strip:color-mix(in srgb,var(--bar) 94%,var(--text));
+ --resting-tab:color-mix(in srgb,var(--bar) 87%,var(--text));
+ --hover-tab:color-mix(in srgb,var(--bar) 81%,var(--text));
+}
+body[data-site-tonal] header[data-tint]{
+ --strip:color-mix(in srgb,var(--bar) 45%,var(--site-depth));
+ --resting-tab:color-mix(in srgb,var(--bar) 63%,var(--site-depth));
+ --hover-tab:color-mix(in srgb,var(--bar) 76%,var(--site-depth));
+ --field:color-mix(in srgb,var(--bar) 78%,var(--site-depth));
+ --hover:color-mix(in srgb,var(--site-depth) 18%,transparent);
+}
+/* The site WebView clips external shadows at the popup bounds. */
+body[data-site-scheme] :is(.bookmarkPopup,#quickMenu,#homeQuickForm){
+ border-color:color-mix(in srgb,var(--site-ink) 25%,var(--surface));
+ box-shadow:0 6px 22px #0003;
+}
+body[data-site-scheme] :is(.bookmarkPopup,#quickMenu,#homeQuickForm,aside) :is(.danger,.quickBookmark [role=alert],.torStatus.blocking,#homeQuickRemove,#deleteItem){color:var(--site-danger)}
+body[data-site-scheme] #quickMenu .danger svg{color:currentColor}
+body[data-site-scheme] #quickSettings .torStatus.connecting{color:var(--text)}
+body[data-site-scheme] #downloadsMenu .downloadItem button:is(.cancelBtn,.deleteBtn:is(:hover,:focus-visible)){
+ color:var(--site-danger);background:var(--hover);
+}
+body[data-site-scheme] #downloadsMenu .downloadItem button.cancelBtn:is(:hover,:focus-visible){box-shadow:inset 0 0 0 1px currentColor}
+body[data-site-scheme] :is(.bookmarkPopup,aside,#homeQuickForm,#updateBanner) .primary{color:var(--on-picked)}
 header[data-tint]:not([data-tint=""]) #stream svg{background:#171526;border-radius:4px}
 header[data-tint]:not([data-tint=""]) #stream.safe{color:#38e59b}
 header[data-tint]:not([data-tint=""]) #stream:not(.safe){color:#ff6b7a}
@@ -193,7 +219,6 @@ header[data-tint]:not([data-tint=""]) #bar:focus-within{border-color:var(--accen
 .slot{contain:layout paint}
 
 svg.logo{stroke:none}
-.brand{letter-spacing:-2px;gap:10px}
 [data-theme=Daylight] :is(header,nav) svg.logo{filter:drop-shadow(0 0 1px #28244399)}
 
 #quickMenu{position:fixed;z-index:20;min-width:154px;padding:5px;border-radius:11px;background:var(--surface);border:1px solid var(--line);box-shadow:0 12px 32px #00000055;display:flex;flex-direction:column;gap:2px}
@@ -201,13 +226,16 @@ svg.logo{stroke:none}
 #quickMenu button svg{width:15px;height:15px;color:var(--sub)}
 #quickMenu button.danger:hover{color:#ff7b89;background:#ff5a6e1c}#quickMenu button.danger:hover svg{color:#ff7b89}
 #quickModal{position:absolute;inset:0;z-index:25;display:grid;place-items:center;background:#0a091288;backdrop-filter:blur(6px)}
-#homeQuickForm{width:min(380px,90%);display:block;padding:22px;border-radius:16px;background:var(--surface);border:1px solid var(--line);box-shadow:0 18px 48px #00000066;text-align:left}
-#homeQuickForm h3{font-size:17px;margin-bottom:14px;color:var(--text)}
-#homeQuickForm label{display:block;font-size:13px;color:var(--sub);margin:12px 0}
-#homeQuickForm input{display:block;width:100%;margin-top:6px;padding:10px 12px;border-radius:9px;background:var(--field);color:var(--text);border:1px solid var(--line)}
+#homeQuickForm{display:block;width:min(312px,calc(100% - 24px));max-height:calc(100% - 16px);overflow:auto;padding:14px 16px;border-radius:12px;background:var(--surface);border:1px solid var(--line);box-shadow:0 8px 26px #0005;text-align:left;font-size:13px}
+#homeQuickForm h3{font-size:14px;line-height:20px;margin:0 0 12px;font-weight:600;color:var(--text)}
+#homeQuickForm label{display:grid;grid-template-columns:42px minmax(0,1fr);align-items:center;color:var(--sub);margin-top:8px}
+#homeQuickForm input{width:100%;min-width:0;height:32px;padding:0 9px;border-radius:7px;background:var(--field);color:var(--text);border:1px solid var(--line)}
 #homeQuickForm input:focus{border-color:var(--accent)}
-.quickModalActions{margin-top:18px;gap:8px}.quickModalActions .spacer{flex:1}
-#homeQuickRemove{padding:8px 10px;color:#ff7b89;font-size:13px}#homeQuickRemove:hover{background:#ff5a6e1a}
+.quickModalActions{margin-top:12px;gap:6px;flex-wrap:wrap}.quickModalActions .spacer{flex:1}
+#homeQuickForm button{height:29px;padding:0 11px;border-radius:7px;font-size:13px}
+#homeQuickCancel{border-color:transparent;background:transparent;color:var(--sub)}
+#homeQuickCancel:hover{background:var(--hover);color:var(--text)}
+#homeQuickRemove{color:#ff7b89}#homeQuickRemove:hover{background:#ff5a6e1a}
 
 #streamOutline{position:fixed;inset:0;pointer-events:none;z-index:40;opacity:0;border-radius:7px;border:var(--stream-ring-w,1px) solid var(--stream-ring)}
 .max #streamOutline{border-radius:0}
@@ -251,6 +279,20 @@ body.streamRing #streamOutline{opacity:.7}
 #settingResults button:hover{color:var(--accent)}
 .searchHit{outline:1px solid var(--accent);outline-offset:2px;border-radius:7px}
 
+/* The selected tab continues into the toolbar. Inset only the idle
+   background so the entire tab still responds to clicks and drags. */
+body{
+ --resting-tab:color-mix(in srgb,var(--strip) 85%,var(--text));
+ --hover-tab:color-mix(in srgb,var(--strip) 80%,var(--text));
+}
+body.blackChrome:not([data-site-scheme]) header{
+ --bar:#050506;--strip:#131316;--field:#19191b;--sub:#c3c3c7;
+ --resting-tab:#222225;--hover-tab:#303034;
+}
+#tabs .tab{position:relative;isolation:isolate;background:transparent}
+#tabs .tab:not(.active)::before{content:"";position:absolute;inset:0 0 3px;border-radius:7px;background:var(--resting-tab);z-index:-1;pointer-events:none}
+#tabs .tab:not(.active):hover::before{background:var(--hover-tab)}
+#tabs .tab.active{background:var(--bar)}
 #tabs{touch-action:pan-y}
 #tabs.moving,#tabs.moving *{cursor:grabbing}
 #tabs.moving .slot{transition:none}
@@ -319,13 +361,8 @@ body.streamRing #streamOutline{opacity:.7}
 #exportRow{flex-wrap:wrap}
 #exportHelp{color:var(--sub);font-size:12px;overflow-wrap:anywhere;padding:8px 0 12px}
 
-#quick .shortcut:not(.addShortcut) .tile :is(svg,.siteIcon,.bundledIcon){object-fit:contain;width:30px;height:30px}
-#quick .tile .siteIcon{grid-template:1fr / 1fr}
-#quick .tile .siteIcon img{width:100%;height:100%;object-fit:contain}
-@media(max-height:630px){#quick .shortcut:not(.addShortcut) .tile :is(svg,.siteIcon,.bundledIcon){width:25px;height:25px}}
 #bar .enginePicker{display:flex;align-items:center;justify-content:center;gap:4px;padding:0 5px;background:transparent;color:inherit;box-shadow:none;height:24px;width:auto;border-radius:7px;flex:none;margin-left:-4px}
 #bar .enginePicker svg{width:11px;height:11px;transform:rotate(90deg);opacity:.72}
-.searchLead{color:inherit;opacity:.75;flex:none;pointer-events:none}
 .pickerLogo{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:5px;background:#fff;padding:2px;box-shadow:0 1px 2px #0004;flex:none}
 .pickerLogo img{display:block;width:100%;height:100%;object-fit:contain}
 #bar .enginePicker:hover{background:var(--hover);color:var(--accent)}

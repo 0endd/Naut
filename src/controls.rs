@@ -68,6 +68,7 @@ struct Activity<'a> {
     revision: u64,
     counts: [usize; 3],
     warning: &'a str,
+    bookmark_undo: Option<(u64, &'static str)>,
     back: bool,
     forward: bool,
 }
@@ -86,6 +87,7 @@ struct PaintedTab {
     colour: Option<String>,
     volume: u8,
     unloaded: bool,
+    crashed: bool,
 }
 
 impl From<&Tab> for PaintedTab {
@@ -101,6 +103,7 @@ impl From<&Tab> for PaintedTab {
             colour: t.colour.clone(),
             volume: t.volume,
             unloaded: t.unloaded,
+            crashed: t.crashed,
         }
     }
 }
@@ -114,6 +117,7 @@ impl PaintedTab {
             && self.has_media == t.has_media
             && self.volume == t.volume
             && self.unloaded == t.unloaded
+            && self.crashed == t.crashed
             && self.colour == t.colour
             && self.title == t.title
             && self.url == t.url
@@ -264,7 +268,7 @@ impl Browser {
             winrar_available: self.winrar.available(),
             extractor_name: self.winrar.backend_name(),
             ubo: self.blocker_enabled(),
-            maximized: self.window.is_maximized(),
+            maximized: crate::resize::maximized(self.hwnd()),
             muted: self.muted,
             stream: privacy::protected(self.hwnd()),
             panel: &self.panel,
@@ -278,6 +282,7 @@ impl Browser {
     fn serialize_activity(&self) -> String {
         let page = self.page();
         let active = &self.tabs[self.active];
+        let (back,forward)=if page.is_some(){active.navigation_buttons()}else{(false,false)};
         let activity = Activity {
             active: self.active,
             floating: self.player.is_some(),
@@ -297,8 +302,9 @@ impl Browser {
             revision: self.revision,
             counts: self.library.counts(),
             warning: &self.warning,
-            back: page.is_some_and(|v| v.can_go_back().unwrap_or(false)),
-            forward: page.is_some_and(|v| v.can_go_forward().unwrap_or(false)),
+            bookmark_undo: self.bookmark_undo.offer(),
+            back,
+            forward,
         };
         serde_json::to_string(&activity).expect("serializable tabs")
     }
@@ -316,6 +322,9 @@ impl Browser {
                 self.end_native();
             }
             return;
+        }
+        if !self.deferred_icons.borrow().is_empty() && !is_suspended(&self.ui) {
+            self.flush_deferred_icons();
         }
         let partial = activity_only && !self.painting.borrow().configuration.is_empty();
         let frame = Frame {

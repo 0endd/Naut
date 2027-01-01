@@ -61,13 +61,30 @@ function fillExtensions(box){
   el.textContent=text
   box.append(el)
  }
+ const addToggle=(row,name,enabled,change)=>{
+  const toggle=document.createElement('button')
+  toggle.className='switch'+(enabled?' checked':'')
+  toggle.setAttribute('role','menuitemcheckbox')
+  toggle.setAttribute('aria-checked',String(!!enabled))
+  toggle.setAttribute('aria-label','Enable '+name)
+  toggle.onclick=change
+  row.append(toggle)
+ }
+ const blocker=document.createElement('div')
+ blocker.className='extRow'
+ box.append(blocker)
+ const ubo=action(blocker,'uBlock Origin','shield',()=>sendAndClose('settingsSection','puzzle'))
+ ubo.title='Manage uBlock Origin in Extensions'
+ const hint=document.createElement('small')
+ hint.textContent='Built in · Reload tabs after changes'
+ ubo.lastChild.append(hint)
+ addToggle(blocker,'uBlock Origin',state.ubo,()=>sendAndClose('quickToggle','ublock'))
  const privateTab=state.incognito||state.tabs[state.active].private
  if(privateTab){
   message('Custom extensions are off in Incognito.')
   return
  }
  const items=state.extensions||[]
- if(!items.length)message('No extensions installed')
  for(const ext of items){
   const row=document.createElement('div')
   row.className='extRow'
@@ -81,13 +98,7 @@ function fillExtensions(box){
   const desc=document.createElement('small')
   desc.textContent=!ext.enabled?'Off':!ready?'Failed to load':opened?'Close panel':ext.action?'Open panel':ext.options?'Open options':'Active on supported sites'
   main.lastChild.append(desc)
-  const toggle=document.createElement('button')
-  toggle.className='switch'+(ext.enabled?' checked':'')
-  toggle.setAttribute('role','menuitemcheckbox')
-  toggle.setAttribute('aria-checked',String(ext.enabled))
-  toggle.setAttribute('aria-label','Enable '+ext.name)
-  toggle.onclick=()=>sendAndClose('extToggle',JSON.stringify([ext.id,!ext.enabled]))
-  row.append(toggle)
+  addToggle(row,ext.name,ext.enabled,()=>sendAndClose('extToggle',JSON.stringify([ext.id,!ext.enabled])))
  }
  if(!$('#storeAdd').hidden){
   if(!$('#storeRisk').hidden)message('Installs immediately with access to site data.')

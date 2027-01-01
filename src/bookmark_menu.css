@@ -116,6 +116,26 @@
 .markMenu :is(input,select){min-width:0;width:100%;border:1px solid var(--line);background:var(--surface);color:var(--text);border-radius:6px;padding:8px}
 .markMenu .primary{background:var(--accent);color:#111;justify-content:center}
 .markMenu .danger{color:#f47983}
+.quickBookmark{padding:10px 13px 13px;min-width:0}
+.quickBookmark form{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.quickBookmark .row{gap:6px;justify-content:space-between;align-items:end}
+.quickBookmark .row:first-child{align-items:center}
+.quickBookmark strong{font-size:14px}
+.quickBookmark label{display:grid;gap:4px;min-width:0;flex:1;color:var(--sub);font-size:12px}
+.quickBookmark :is(input,select){width:100%;min-width:0;max-width:none;border:1px solid var(--line);background:var(--field);color:var(--text);border-radius:6px;padding:5px 7px;font:13px 'Segoe UI',sans-serif;height:31px}
+.quickBookmark :is(input,select):focus{border-color:var(--accent);outline:none}
+.quickBookmark button{width:auto;justify-content:center;min-height:31px;padding:5px 8px}
+.quickBookmark button[aria-expanded=true]{background:var(--hover)}
+.quickBookmark .cancel{margin-left:auto}
+.quickBookmark button.primary{background:var(--picked,var(--accent));color:var(--on-picked,var(--field));font-weight:600;padding-inline:16px}
+.quickBookmark button.primary:hover{filter:brightness(.92)}
+.quickBookmark .danger,.quickBookmark [role=alert]{color:color-mix(in srgb,#f04c56 76%,var(--text));overflow-wrap:anywhere}
+.quickBookmark [role=alert]:empty{display:none}
+.folderConfirm p{margin:6px 9px 10px;white-space:normal;overflow-wrap:anywhere;color:var(--text);font-size:13px;line-height:1.45}
+#folderConfirmation{margin-top:18px}
+#folderConfirmation button{padding:7px 10px;border-radius:7px;font-size:13px}
+#folderConfirmation button:hover{background:var(--hover)}
+#folderConfirmation .danger{color:#f47983}
 .suggestions{max-width:calc(100vw - 16px);padding:5px;border-radius:11px;box-shadow:0 12px 30px #0006}
 .suggestions button{gap:9px;padding:6px 10px;min-height:33px;border-radius:7px}
 .suggestions small{margin-left:auto;max-width:44%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sub);font-size:12px}

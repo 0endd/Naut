@@ -255,12 +255,18 @@ pub fn days_to_secs(days: u16) -> u64 {
 }
 
 fn is_tracking_param(host: &str, key: &str, value: &str) -> bool {
-    let k = key.to_ascii_lowercase();
+    let lower;
+    let k = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = key.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        key
+    };
     if k.starts_with("utm_") {
         return true;
     }
     if matches!(
-        k.as_str(),
+        k,
         "fbclid"
             | "gclid"
             | "gbraid"
@@ -291,7 +297,7 @@ fn is_tracking_param(host: &str, key: &str, value: &str) -> bool {
     }
     let h = host.trim_start_matches("www.").trim_start_matches("m.");
     if h == "youtube.com" || h == "youtu.be" || h == "music.youtube.com" {
-        if matches!(k.as_str(), "si" | "pp") {
+        if matches!(k, "si" | "pp") {
             return true;
         }
         if k == "feature" && matches!(value, "shared" | "share") {
@@ -301,60 +307,40 @@ fn is_tracking_param(host: &str, key: &str, value: &str) -> bool {
     if h == "open.spotify.com" && k == "si" {
         return true;
     }
-    if (h == "x.com" || h == "twitter.com") && matches!(k.as_str(), "ref_src" | "ref_url") {
+    if (h == "x.com" || h == "twitter.com") && matches!(k, "ref_src" | "ref_url") {
         return true;
     }
     false
 }
 
-pub fn strip_tracking(raw: &str) -> String {
-    let Ok(mut url) = Url::parse(raw) else {
-        return raw.to_owned();
-    };
-    if !matches!(url.scheme(), "http" | "https") || is_loopback(&url) || url.query().is_none() {
-        return raw.to_owned();
+// Called on already validated web URLs. Keep ordinary links byte-for-byte
+// intact and allocate a replacement query only when a tracker was found.
+pub fn remove_tracking(url: &mut Url) -> bool {
+    let Some(query) = url.query() else { return false };
+    let host = url.host_str().unwrap_or("");
+    if is_loopback(url) || !url.query_pairs().any(|(k,v)| is_tracking_param(host, &k, &v)) {
+        return false;
     }
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    let kept: Vec<(String, String)> = pairs
-        .iter()
-        .filter(|(k, v)| !is_tracking_param(&host, k, v))
-        .cloned()
-        .collect();
-    if kept.len() == pairs.len() {
-        return raw.to_owned();
-    }
-    if kept.is_empty() {
-        url.set_query(None);
-    } else {
-        let mut ser = url.query_pairs_mut();
-        ser.clear();
-        for (k, v) in kept {
-            ser.append_pair(&k, &v);
+    let mut kept = url::form_urlencoded::Serializer::new(String::with_capacity(query.len()));
+    for (key, value) in url.query_pairs() {
+        if !is_tracking_param(host, &key, &value) {
+            kept.append_pair(&key, &value);
         }
     }
-    url.into()
+    let kept = kept.finish();
+    url.set_query((!kept.is_empty()).then_some(&kept));
+    true
+}
+
+pub fn cleaned_link(raw: &str) -> Option<Url> {
+    if !raw.contains('?') { return None }
+    let mut url = web_url(raw)?;
+    remove_tracking(&mut url).then_some(url)
 }
 
 pub fn clean_path_suffix(raw: &str) -> Option<String> {
-    let cleaned = strip_tracking(raw);
-    if cleaned == raw {
-        return None;
-    }
-    let url = Url::parse(&cleaned).ok()?;
-    let mut suffix = url.path().to_owned();
-    if let Some(q) = url.query() {
-        suffix.push('?');
-        suffix.push_str(q);
-    }
-    if let Some(f) = url.fragment() {
-        suffix.push('#');
-        suffix.push_str(f);
-    }
-    Some(suffix)
+    let url = cleaned_link(raw)?;
+    Some(url[url::Position::BeforePath..].to_owned())
 }
 
 pub fn copy_to_clipboard(owner: HWND, text: &str) -> bool {
@@ -606,6 +592,12 @@ mod tests {
     }
     #[test]
     fn strips_tracking_parameters_without_breaking_oauth_or_real_queries() {
+        fn strip_tracking(raw: &str) -> String {
+            cleaned_link(raw).map(String::from).unwrap_or_else(|| raw.to_owned())
+        }
+        assert_eq!(clean_path_suffix("https://example.org/a?UTM_Source=x&v=1&v=2&q=a%2Bb#section"), Some("/a?v=1&v=2&q=a%2Bb#section".into()));
+        assert!(cleaned_link("https://example.org/no-query").is_none());
+        assert!(cleaned_link("https://user@example.org/?fbclid=x").is_none());
         assert_eq!(
             strip_tracking("https://example.org/post?id=42&utm_source=twitter&fbclid=abc#top"),
             "https://example.org/post?id=42#top"

@@ -34,7 +34,9 @@ pub struct Settings {
     pub bar: bool,
     pub motion: bool,
     pub shortcuts: bool,
+    #[serde(deserialize_with = "quick_items")]
     pub quick_hidden: Vec<String>,
+    #[serde(deserialize_with = "quick_items")]
     pub quick_order: Vec<String>,
     pub key_bindings: crate::bindings::Map,
     pub toolbar_order: Vec<String>,
@@ -87,6 +89,13 @@ pub struct Settings {
     pub wallpaper_saver: bool,
     pub wallpaper_motion: bool,
 }
+// Keep legacy menu layouts valid after moving uBlock into Extensions.
+fn quick_items<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    let mut keys = Vec::<String>::deserialize(de)?;
+    keys.retain(|k| k != "ublock");
+    Ok(keys)
+}
+
 impl Settings {
     // Only edited values cross the bridge. Apply the entire edit to a copy
     // of the newest state, including preferences changed in other windows.
@@ -185,6 +194,21 @@ impl Settings {
         Ok(next)
     }
 }
+impl Settings {
+    /// Tab strip and accent, shared by the Windows frame and media player.
+    pub fn theme_colours(&self) -> (&str, &str) {
+        match self.theme.as_str() {
+            "Custom" => (&self.base_colour, &self.accent_colour),
+            "Ocean" => ("#0b1c2d", "#73ccff"),
+            "Forest" => ("#0d211e", "#8ce4ba"),
+            "Rose" => ("#281623", "#ffa2cc"),
+            "Graphite" => ("#141517", "#ced1dc"),
+            "Daylight" => ("#dfe1ee", "#6441c1"),
+            _ => ("#14131e", "#c2acff"),
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -431,6 +455,15 @@ impl Settings {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_quick_menus_preserve_other_settings() {
+        let s: Settings = serde_json::from_str(r#"{"quick_order":["sounds","ublock","saver"],
+            "quick_hidden":["ublock","tor"],"ublock":false,"zoom":110}"#).unwrap();
+        assert!(s.validate() && !s.ublock && s.zoom == 110);
+        assert_eq!(s.quick_order, ["sounds", "saver"]);
+        assert_eq!(s.quick_hidden, ["tor"]);
+        assert!(!crate::menu_plan::QUICK.contains(&"ublock"));
+    }
     #[test]
     fn partial_edits_preserve_changes_from_other_windows() {
         let mut prefs = super::Settings::default();

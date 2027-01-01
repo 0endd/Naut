@@ -91,7 +91,32 @@ pub struct Player {
     pub deadline: Option<Instant>,
     pub auto: bool,
     pub locked: bool,
+    float_grab: Option<(POINT, bool)>,
     aspect: Option<f64>,
+}
+fn floating_window() -> WindowBuilder {
+    WindowBuilder::new()
+        .with_title("Naut Video")
+        .with_decorations(false)
+        .with_maximizable(false)
+        .with_undecorated_shadow(false)
+        .with_visible(false)
+        .with_always_on_top(true)
+        .with_inner_size(LogicalSize::new(496., 279.))
+        .with_min_inner_size(LogicalSize::new(220., 126.))
+        .with_theme(Some(Theme::Dark))
+        .with_background_color((9, 9, 14, 255))
+        .with_window_icon(Icon::from_resource(32512, None).ok())
+        .with_taskbar_icon(Icon::from_resource(32512, None).ok())
+}
+
+// Keep the system move loop (and Windows Snap Layouts) out of player drags.
+// The cursor and the window rectangle both use physical desktop coordinates.
+fn move_float(hwnd: HWND, cursor: POINT, grab: POINT) -> windows::core::Result<()> {
+    unsafe {
+        SetWindowPos(hwnd, None, cursor.x - grab.x, cursor.y - grab.y, 0, 0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)
+    }
 }
 fn aspect(message: &str) -> Option<f64> {
     let (x, y) = message.strip_prefix("aspect:")?.split_once('x')?;
@@ -191,10 +216,11 @@ impl Player {
     }
 }
 pub fn theme(prefs: &Settings) -> serde_json::Value {
+    let (base, accent) = prefs.theme_colours();
     if prefs.theme == "Custom" {
-        json!([prefs.base_colour, prefs.accent_colour])
+        json!([base, accent])
     } else {
-        serde_json::Value::Null
+        json!({"music": [base, accent]})
     }
 }
 pub fn update_theme(view: &WebView, prefs: &Settings) -> Result<()> {
@@ -224,6 +250,7 @@ fn player_script(
 ) -> String {
     player
         .replace("MUSIC_PANEL", panel)
+        .replace("VIDEO_PREVIEW", include_str!("seek_preview.js"))
         .replace("PLAYER_CSS", &json!(css).to_string())
         .replace("PLAYER_PALETTE", palette)
         .replace("PLAYER_THEME", &theme(prefs).to_string())
@@ -365,7 +392,6 @@ pub fn surface_in(
                             | "return"
                             | "detach"
                             | "lock"
-                            | "drag"
                             | "drag-start"
                             | "drag-move"
                             | "drag-end"
@@ -410,6 +436,14 @@ impl Browser {
         let _ = p.view.set_visible(true);
     }
     fn end_player_inner(&mut self, keep_source_visible: bool) {
+        self.finish_player(keep_source_visible, false);
+    }
+    pub fn return_to_source(&mut self) {
+        // The caller immediately selects the source. Hiding its controller
+        // even for one event causes a visibilitychange and a decoder stall.
+        self.finish_player(true, true);
+    }
+    fn finish_player(&mut self, keep_source_visible: bool, returning: bool) {
         self.gate.0.borrow_mut().take();
         if let Some(p) = self.player.take() {
             let was_docked = p.is_docked();
@@ -440,7 +474,9 @@ impl Browser {
             }
             self.tabs[self.active].sleep_at = None;
             drop(p);
-            if was_docked {
+            if was_docked && returning {
+                self.update_resize_track();
+            } else if was_docked {
                 self.layout();
             }
         }
@@ -454,6 +490,7 @@ impl Browser {
             return;
         }
         p.locked = !p.locked;
+        p.float_grab = None;
         let locked = p.locked;
         resize::set_lock_hotkey(hwnd, locked);
         let _ = p.view.evaluate_script(if locked {
@@ -469,8 +506,45 @@ impl Browser {
         let Some(p) = self.player.as_mut().filter(|p| p.serial == serial) else {
             return Ok(());
         };
-        if p.locked && (op.starts_with("drag") || op.starts_with("size-")) {
+        if p.locked && (op.starts_with("drag") || op.starts_with("size-") || op.starts_with("size:")) {
             return Ok(());
+        }
+        if let PlayerHost::Window(window) = &p.host {
+            let hwnd = HWND(window.hwnd() as _);
+            match op {
+                "drag-start" => {
+                    let mut cursor = POINT::default();
+                    let mut bounds = RECT::default();
+                    p.float_grab = None;
+                    unsafe {
+                        GetCursorPos(&mut cursor)?;
+                        GetWindowRect(hwnd, &mut bounds)?;
+                    }
+                    resize::cancel_snap(hwnd);
+                    p.float_grab = Some((POINT {
+                        x: (cursor.x - bounds.left).clamp(0, (bounds.right - bounds.left).max(0)),
+                        y: (cursor.y - bounds.top).clamp(0, (bounds.bottom - bounds.top).max(0)),
+                    }, false));
+                    return Ok(());
+                }
+                "drag-move" => {
+                    if let Some((grab, moved)) = &mut p.float_grab {
+                        let mut cursor = POINT::default();
+                        unsafe { GetCursorPos(&mut cursor)?; }
+                        move_float(hwnd, cursor, *grab)?;
+                        *moved = true;
+                    }
+                    return Ok(());
+                }
+                "drag-end" => {
+                    // A plain click also sends drag-end. Only move after a real drag.
+                    if let Some((_, true)) = p.float_grab.take() {
+                        resize::snap_float(hwnd, window.scale_factor());
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         if let Some(ratio) = aspect(op) {
             if p.deadline.is_some() || p.aspect.is_some() {
@@ -511,8 +585,9 @@ impl Browser {
                     } else if p.aspect.is_none() {
                         p.fit_video(16. / 9.);
                     }
-                    p.resize();
                     if let PlayerHost::Window(window) = &p.host {
+                        if op=="music" { window.set_min_inner_size(Some(LogicalSize::new(220.,92.))); }
+                        p.resize();
                         window.set_visible(true);
                     }
                     p.view
@@ -523,6 +598,7 @@ impl Browser {
                 if let PlayerHost::Window(window) = &p.host {
                     let scale = window.scale_factor();
                     resize::video(HWND(window.hwnd() as _), &p.view, 0., scale);
+                    window.set_min_inner_size(Some(LogicalSize::new(220.,92.)));
                     window.set_inner_size(LogicalSize::new(560., 184.));
                     window.set_resizable(false);
                     window.set_title("Naut Music");
@@ -530,15 +606,9 @@ impl Browser {
                 p.aspect = None;
                 p.resize();
             }
-            "music-compact" => {
+            "music-compact" | "music-full" => {
                 if let PlayerHost::Window(window) = &p.host {
-                    window.set_inner_size(LogicalSize::new(368., 92.));
-                }
-                p.resize();
-            }
-            "music-full" => {
-                if let PlayerHost::Window(window) = &p.host {
-                    window.set_inner_size(LogicalSize::new(560., 184.));
+                    resize::resize_music(window, op == "music-compact");
                 }
                 p.resize();
             }
@@ -559,7 +629,7 @@ impl Browser {
             "return" => {
                 let source = p.source;
                 let floating = !p.is_docked();
-                self.end_player();
+                self.return_to_source();
                 if floating && self.tray.is_some() {
                     self.restore_window();
                 }
@@ -569,11 +639,6 @@ impl Browser {
                         self.window.set_focus();
                     }
                     self.select_tab(i, false);
-                }
-            }
-            "drag" => {
-                if let PlayerHost::Window(window) = &p.host {
-                    let _ = window.drag_window();
                 }
             }
             "drag-start" => {
@@ -652,7 +717,7 @@ impl Browser {
             "drag-end" | "size-end" => {
                 let scale = self.window.scale_factor();
                 let bounds = resize::dock_bounds(self.content_box(), scale);
-                let thresh = (44. * scale).round() as i32;
+                let thresh = resize::dock_threshold(scale);
                 let now = Instant::now();
                 if let Some(p) = self.player.as_mut()
                     && let PlayerHost::Docked(d) = &mut p.host
@@ -798,21 +863,9 @@ impl Browser {
             .find(|t| t.id == source && !t.url.is_empty())
             .and_then(|t| t.page.as_ref())
             .ok_or("Start a video or song first.")?;
-        let window = WindowBuilder::new()
-            .with_title("Naut Video")
-            .with_decorations(false)
-            .with_undecorated_shadow(false)
-            .with_visible(false)
-            .with_always_on_top(true)
-            .with_inner_size(LogicalSize::new(496., 279.))
-            .with_min_inner_size(LogicalSize::new(220., 126.))
-            .with_theme(Some(Theme::Dark))
-            .with_background_color((9, 9, 14, 255))
-            .with_window_icon(Icon::from_resource(32512, None).ok())
-            .with_taskbar_icon(Icon::from_resource(32512, None).ok())
-            .build(target)?;
+        let window = floating_window().build(target)?;
         let hwnd = HWND(window.hwnd() as _);
-        frame_style(hwnd);
+        frame_style(hwnd, &self.prefs);
         set_border_colour(
             hwnd,
             self.stream_border_active()
@@ -841,6 +894,7 @@ impl Browser {
             serial,
             view,
             host: PlayerHost::Window(window),
+            float_grab: None,
             aspect: None,
             auto: false,
             locked: false,
@@ -945,6 +999,7 @@ impl Browser {
                 drag: None,
                 snap: None,
             }),
+            float_grab: None,
             aspect: None,
             auto: true,
             locked: false,
@@ -1070,10 +1125,24 @@ pub fn verify_players(
         Ok(webview2_com::wait_with_pump(rx)?)
     };
     for kind in ["video", "music", "spotify", "empty"] {
-        let float = WindowBuilder::new()
-            .with_visible(false)
-            .with_inner_size(LogicalSize::new(496., 279.))
-            .build(events)?;
+        let float = floating_window().build(events)?;
+        assert!(!float.is_maximizable());
+        assert!(float.is_resizable());
+        let hwnd = HWND(float.hwnd() as _);
+        let size = float.outer_size();
+        unsafe {
+            assert_eq!(GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0, 0);
+            for x in [450, -10, 25] {
+                move_float(hwnd, POINT { x, y: 2 }, POINT { x: 30, y: 12 })?;
+                let mut bounds = RECT::default();
+                GetWindowRect(hwnd, &mut bounds)?;
+                assert_eq!((bounds.left, bounds.top), (x - 30, -10));
+                assert_eq!(float.outer_size(), size);
+                assert!(!IsZoomed(hwnd).as_bool());
+            }
+        }
+        let drag_actions = Rc::new(RefCell::new(Vec::new()));
+        let drag_log = drag_actions.clone();
         let returned = std::rc::Rc::new(std::cell::Cell::new(false));
         let signal = returned.clone();
         let source_ratio = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -1083,6 +1152,9 @@ pub fn verify_players(
         let compact_seen = std::rc::Rc::new(std::cell::Cell::new(false));
         let compact_flag = compact_seen.clone();
         let child = player::surface(&float, &page, move |action| {
+            if action.starts_with("drag") {
+                drag_log.borrow_mut().push(action.to_owned());
+            }
             if let Some(r) = aspect(action) {
                 ratio.set(Some(r));
             }
@@ -1096,6 +1168,29 @@ pub fn verify_players(
                 signal.set(true);
             }
         })?;
+        if matches!(kind, "music" | "video") {
+            resize::video(hwnd, &child, if kind=="music" {0.} else {16./9.}, float.scale_factor());
+            if kind == "music" {
+                let other = floating_window().build(events)?;
+                let second = HWND(other.hwnd() as _);
+                let other_view = WebViewBuilder::new().with_environment(controls.environment()).build_as_child(&other)?;
+                resize::video(second, &other_view, 16./9., other.scale_factor());
+                resize::verify_float_snap(second, other.scale_factor())?;
+                resize::stop_video(second);
+                float.set_min_inner_size(Some(LogicalSize::new(220., 92.)));
+                float.set_resizable(false);
+                for compact in [true, false] {
+                    resize::resize_music(&float, compact);
+                    let expected = if compact { (368.,92.) } else { (560.,184.) };
+                    let size = LogicalSize::new(expected.0,expected.1).to_physical::<u32>(float.scale_factor());
+                    let mut r = RECT::default();
+                    unsafe { GetClientRect(child.hwnd(), &mut r)?; }
+                    assert_eq!((r.right, r.bottom), (size.width as i32,size.height as i32));
+                }
+            }
+            resize::verify_float_snap(hwnd, float.scale_factor())?;
+            resize::stop_video(hwnd);
+        }
         if kind == "music" || kind == "spotify" {
             child.set_bounds(rect(0, 0, 560, 184))?;
         }
@@ -1237,6 +1332,24 @@ pub fn verify_players(
         let mode = webview2_com::wait_with_pump(rx)?;
         assert_eq!(mode, if kind == "spotify" { "music" } else { kind });
         if kind != "empty" {
+            let result = js(&child, r#"(()=>{
+                const root=document.querySelector('main')
+                const fire=(name,x,id=8)=>root.dispatchEvent(new PointerEvent(name,
+                  {bubbles:true,pointerId:id,button:0,buttons:1,screenX:x,screenY:30}))
+                fire('pointerdown',12)
+                fire('pointermove',54)
+                fire('pointercancel',54,9)
+                fire('pointermove',55)
+                fire('pointerup',55)
+                fire('pointermove',80)
+                return true
+            })()"#)?;
+            assert!(result.contains("\"value\":true"), "{result}");
+            for _ in 0..10 {
+                if drag_actions.borrow().len() >= 3 { break; }
+                js(&child, "new Promise(r=>setTimeout(r,20))")?;
+            }
+            assert_eq!(&*drag_actions.borrow(), &["drag-start","drag-move","drag-end"], "{kind}");
             let initial = js(
                 &child,
                 r#"(()=>{
@@ -1260,7 +1373,7 @@ pub fn verify_players(
             )?;
             let palette_changed = js(
                 &child,
-                "document.body.style.getPropertyValue('--picked')==='#0044aa'&&getComputedStyle(document.body).backgroundColor==='rgb(255, 255, 255)'",
+                "document.body.style.getPropertyValue('--picked')==='#0044aa'&&getComputedStyle(document.querySelector('main')).getPropertyValue('--accent').trim()==='#0044aa'&&getComputedStyle(document.body).backgroundColor==='rgb(255, 255, 255)'",
             )?;
             assert!(
                 palette_changed.contains("\"value\":true"),
@@ -1269,9 +1382,31 @@ pub fn verify_players(
             update_theme(&child, &Settings::default())?;
             let reset = js(
                 &child,
-                "!document.body.classList.contains('custom')&&!document.body.style.getPropertyValue('--picked')",
+                "document.body.classList.contains('music') ? getComputedStyle(document.querySelector('main')).getPropertyValue('--accent').trim()==='#c2acff' : !document.body.classList.contains('custom')&&!document.body.style.getPropertyValue('--picked')",
             )?;
             assert!(reset.contains("\"value\":true"), "{mode} reset: {reset}");
+            if mode == "music" {
+                for name in ["Ocean", "Forest", "Rose", "Graphite", "Daylight", "Dusk"] {
+                    let prefs = Settings { theme: name.into(), ..Default::default() };
+                    update_theme(&child, &prefs)?;
+                    let check = r#"(()=>{
+                      const [base,accent]=PAIR
+                      const style=el=>getComputedStyle(el)
+                      const matches=el=>style(el).getPropertyValue('--accent').trim()===accent
+                      const active=document.createElement('button')
+                      active.className='song'
+                      active.setAttribute('aria-current','true')
+                      active.style.borderLeftColor=accent
+                      document.querySelector('.queue').append(active)
+                      const highlighted=style(active).color===style(active).borderLeftColor
+                      active.remove()
+                      return highlighted && style(document.body).getPropertyValue('--strip').trim()===base &&
+                        ['main','.seek','.level','.play'].every(sel=>matches(document.querySelector(sel)))
+                    })()"#.replace("PAIR", &theme(&prefs)["music"].to_string());
+                    let changed=js(&child,&check)?;
+                    assert!(changed.contains("\"value\":true"),"{name} theme: {changed}");
+                }
+            }
             if kind == "music" {
                 let loaded = js(
                     &child,
@@ -1310,13 +1445,33 @@ pub fn verify_players(
                 )?;
                 assert!(played.contains("\"value\":true"), "{kind} {played}");
                 if kind == "music" {
+                    js(&page, &include_str!("volume.js").replace("VOLUME_LEVEL", "50"))?;
                     let sync = js(
                         &child,
                         r#"(async()=>{
                           const s=document.querySelector('.level'),m=window.opener.document.querySelector('audio')
+                          const seek=document.querySelector('.seek'),rect=seek.getBoundingClientRect()
+                          const drag=(name,f)=>seek.dispatchEvent(new PointerEvent(name,{
+                           pointerId:7,clientX:rect.left+rect.width*f,buttons:1,bubbles:true
+                          }))
+                          drag('pointerdown',.4)
+                          if(!document.querySelector('.seekTip.show'))return 'music seek did not start'
+                          m.currentTime=0
+                          m.dispatchEvent(new Event('loadstart'))
+                          drag('pointerup',.8)
+                          if(m.currentTime!==0||document.querySelector('.seekTip.show'))return 'seek crossed track change '+m.currentTime
+                          m.currentTime=67
+                          m.dispatchEvent(new Event('timeupdate'))
                           const set=position=>{s.value=position;s.dispatchEvent(new Event('input'))}
                           set(.5)
-                          if(m.muted||Math.abs(m.volume-.25)>.001)return 'level'
+                          if(m.muted||Math.abs(m.volume-.125)>.001)return 'effective level'
+                          for(let i=0;i<3;i++){
+                           if(Math.abs(+s.value-.5)>.001)return 'slider drift '+s.value
+                           document.querySelector('.sound').click()
+                           if(!m.muted)return 'mute failed'
+                           document.querySelector('.sound').click()
+                           if(m.muted||Math.abs(m.volume-.125)>.001)return 'unmute drift '+m.volume
+                          }
                           set(0)
                           if(!m.muted||m.volume!==0)return 'mute'
                           const mic=document.querySelector('.mic')
@@ -1331,6 +1486,7 @@ pub fn verify_players(
                           return true
                         })()"#,
                     )?;
+                    js(&page, &include_str!("volume.js").replace("VOLUME_LEVEL", "100"))?;
                     assert!(sync.contains("\"value\":true"), "{sync}");
                 }
                 // Verify timestamp seeking and compact music toggle.
@@ -1364,6 +1520,67 @@ pub fn verify_players(
                     )?;
                     assert!(sought.contains("\"value\":true"), "{sought}");
                 }
+            }
+            if kind == "video" {
+                // Keep the real captured track running while providing a
+                // deterministic seekable test source for the preview decoder.
+                use base64::prelude::*;
+                let preview = js(&child, &r#"(async()=>{
+                  const m=window.opener.document.querySelector('video')
+                  const seek=document.querySelector('.seek'),tip=document.querySelector('.seekTip')
+                  const frame=tip.querySelector('canvas'),clock=document.querySelector('.videoTime')
+                  const fire=(name,f)=>{
+                   const r=seek.getBoundingClientRect()
+                   seek.dispatchEvent(new PointerEvent(name,{pointerId:4,clientX:r.left+f*r.width,bubbles:true,buttons:1}))
+                  }
+                  let seconds=134,seeks=0
+                  try{
+                   Object.defineProperties(m,{
+                    currentTime:{get:()=>seconds,set:v=>{seconds=v;seeks++},configurable:true},
+                    duration:{value:7322,configurable:true},
+                    srcObject:{value:null,configurable:true},
+                    currentSrc:{value:'data:video/webm;base64,TEST_CLIP',configurable:true}
+                   })
+                   document.body.classList.remove('idle')
+                   m.dispatchEvent(new Event('durationchange'))
+                   if(clock.textContent!=='2:14/2:02:02'||seek.disabled)return 'clock '+clock.textContent
+                   document.querySelector('button.right').dispatchEvent(new PointerEvent('pointerenter'))
+                   if(tip.matches('.show'))return 'skip button showed preview'
+                   fire('pointermove',.5)
+                   if(!tip.matches('.show')||tip.textContent!=='1:01:01')return 'hover '+tip.textContent
+                   for(let i=0;frame.hidden&&i<45;i++)await new Promise(resolve=>setTimeout(resolve,40))
+                   if(frame.hidden||!frame.offsetWidth)return 'missing WebM thumbnail'
+                   if(m.currentTime!==134||seeks)return 'hover moved playback'
+                   for(const f of [0,1]){
+                    fire('pointermove',f)
+                    const r=tip.getBoundingClientRect()
+                    if(r.left<0||r.right>innerWidth||r.top<0)return 'tooltip outside video '+JSON.stringify(r)
+                   }
+                   fire('pointerdown',.2);fire('pointermove',.7);fire('pointercancel',0)
+                   if(tip.matches('.show')||seeks||seconds!==134)return 'cancel changed playback'
+                   fire('pointerdown',.2);fire('pointermove',.6);fire('pointerup',.5)
+                   if(seeks!==1||Math.abs(seconds-3661)>.1)return 'commit '+seeks+' '+seconds
+                   seek.value='0.25'
+                   seek.dispatchEvent(new Event('input',{bubbles:true}))
+                   seek.dispatchEvent(new Event('change',{bubbles:true}))
+                   if(seeks!==2||Math.abs(seconds-1830.5)>.1)return 'duplicate keyboard seek '+seeks
+                   if(seek.getAttribute('aria-valuetext')!=='30:30 / 2:02:02')return 'stale timestamp'
+                   fire('pointerdown',.45)
+                   m.dispatchEvent(new Event('emptied'))
+                   fire('pointerup',.8)
+                   if(!frame.hidden||tip.matches('.show')||seeks!==2)return 'seek crossed source change'
+                   // The canvas MediaStream is live and has a fixed playback rate.
+                   Object.defineProperty(m,'playbackRate',{value:1.5,configurable:true})
+                   m.dispatchEvent(new Event('ratechange'))
+                   if(document.querySelector('.speed').textContent!=='1.5x')return 'stale speed'
+                   return 'ok'
+                  }finally{
+                   for(const key of ['currentTime','duration','srcObject','currentSrc','playbackRate'])delete m[key]
+                   m.dispatchEvent(new Event('ratechange'))
+                   m.dispatchEvent(new Event('durationchange'))
+                  }
+                })()"#.replace("TEST_CLIP", &BASE64_STANDARD.encode(include_bytes!("test-wallpaper.webm"))))?;
+                assert!(preview.contains("\"value\":\"ok\""), "{preview}");
             }
             let check = js(
                 &child,
@@ -1453,6 +1670,7 @@ pub fn verify_players(
         bg.muted=true;bg.loop=true;bg.style.width='320px';bg.style.height='180px'
         const canvas=document.createElement('canvas');canvas.width=320;canvas.height=180
         const c=canvas.getContext('2d');c.fillStyle='#225566';c.fillRect(0,0,320,180)
+        bg.nextFrame=i=>c.clearRect(i,0,1,1)
         bg.srcObject=canvas.captureStream(24)
         document.body.append(bg)
         await bg.play()
@@ -1509,6 +1727,20 @@ pub fn verify_players(
         "window.__nautLock(true);const a=document.body.classList.contains('locked')&&['.lock','.close','.play','.level','.detach'].every(sel=>document.querySelector(sel).offsetWidth>0);window.__nautLock(false);a&&!document.body.classList.contains('locked')",
     )?;
     assert!(lock_ok.contains("\"value\":true"), "{lock_ok}");
-    js(&page, "window[Symbol.for('naut.endPlayer')]?.()")?;
+    let continuous = js(&page, r#"(async()=>{
+        const v=document.querySelector('video'), track=v.srcObject.getVideoTracks()[0]
+        const start=v.currentTime
+        let paused=false
+        v.addEventListener('pause',()=>paused=true,{once:true})
+        if(v.style.opacity==='0')return false
+        window[Symbol.for('naut.endPlayer')]?.()
+        for(let i=0;i<12&&v.currentTime<=start;i++){
+          v.nextFrame(i)
+          track.requestFrame?.()
+          await new Promise(r=>setTimeout(r,40))
+        }
+        return !paused&&!v.paused&&track.readyState==='live'&&v.currentTime>start
+    })()"#)?;
+    assert!(continuous.contains("\"value\":true"), "{continuous}");
     Ok(())
 }

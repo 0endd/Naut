@@ -101,7 +101,9 @@ function musicPanel(){
    return reconcileQueue(rows,musicData('track',{title}))
   }
   const container=one(queueRoot)
-  let nodes=many(ytRow)
+  const known=watchedQueue?.isConnected&&watchedQueue.matches('ytmusic-player-queue,ytmusic-playlist-panel-renderer,ytd-playlist-panel-renderer')
+  let nodes=known?Array.from(watchedQueue.querySelectorAll(ytRow)):many(ytRow)
+  if(known&&!nodes.length)nodes=many(ytRow)
   if(!nodes.length){
    nodes=Array.from((container||one('main [data-testid="playlist-tracklist"], main [data-testid="track-list"],main [role=grid]')||one('aside'))?.querySelectorAll(spotifyRow)||[])
    if(!nodes.length)nodes=many('ytmusic-playlist-shelf-renderer ytmusic-responsive-list-item-renderer')
@@ -410,12 +412,19 @@ function musicPanel(){
   lastWords=lyric
   drawWords()
  }
+ const controlWatch=new MutationObserver(scheduleTrack)
  return {
   showTime,
+  needsCheck(){
+   return !body.classList.contains('compact')&&(!watchedQueue?.isConnected||!words.hidden)
+  },
   update(){
+   controlWatch.disconnect()
    if(d.body.classList.contains('compact'))return
    for(const b of actions){
     const source=one(switches[b.className])
+    if(source)controlWatch.observe(source,{attributes:true,attributeFilter:[
+     'disabled','aria-disabled','hidden','aria-pressed','aria-checked','active']})
     const disabled=!usable(source),hidden=!source&&b.parentElement===ratings
     const pressed=String(source?.matches('[aria-pressed=true],[aria-checked=true],[active]')||false)
     if(b.disabled!==disabled)b.disabled=disabled
@@ -426,6 +435,7 @@ function musicPanel(){
    else updateWords()
   },
   dispose(){
+   controlWatch.disconnect()
    queueObserver?.disconnect()
    if(!w.closed)w.clearTimeout(queueTimer)
    rows=null

@@ -41,7 +41,7 @@ function beginTabDrag(e){
  if(!slot||slot.inert||draggingTab)return
  const nodes=state.tabs.map(t=>slots.get(t.id))
  const from=nodes.indexOf(slot)
- if(from<0||nodes.length<2)return
+ if(from<0)return
  draggingTab={slot,nodes,from,to:from,x:e.clientX,start:e.clientX,y:e.clientY,startY:e.clientY,scroll:stripTabs.scrollLeft,pointer:e.pointerId}
  if(e.isTrusted)slot.firstChild.setPointerCapture(e.pointerId)
 }
@@ -146,8 +146,11 @@ stripTabs.addEventListener('pointerup',e=>{
  draggingTab.y=e.clientY
  endTabDrag(true)
 })
-stripTabs.addEventListener('pointercancel',()=>endTabDrag(false))
-stripTabs.addEventListener('lostpointercapture',()=>endTabDrag(false))
+function cancelTabPointer(e){
+ if(e.pointerId===draggingTab?.pointer)endTabDrag(false)
+}
+stripTabs.addEventListener('pointercancel',cancelTabPointer)
+stripTabs.addEventListener('lostpointercapture',cancelTabPointer)
 stripTabs.addEventListener('click',e=>{if(suppressTabClick)e.stopImmediatePropagation()},true)
 window.addEventListener('blur',()=>endTabDrag(false))
 window.addEventListener('resize',()=>endTabDrag(false))

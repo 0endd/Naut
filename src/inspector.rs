@@ -59,7 +59,7 @@ impl Browser {
             })
             .with_html(inspector_html())
             .build_as_child(&self.window)?;
-        shortcuts(&view, self.proxy.clone(), 0, self.bindings.clone())?;
+        shortcuts(&view, self.proxy.clone(), ShortcutTarget::Window(self.window.id()), self.bindings.clone())?;
         if self.prefs.saver {
             let _ = view.set_memory_usage_level(wry::MemoryUsageLevel::Low);
         }

@@ -313,21 +313,22 @@ function refreshImport(s){
 function fetchRows(){
  send('rows',JSON.stringify([category,queryText,pageNo,folder]))
 }
-function showRows([kind,q,page,rows,more,dir,children=[]]){
+function showRows([kind,q,page,rows,more,dir,children=[],revision=state.revision]){
+ if(revision!==state.revision||(children.length&&revision!==catalogRevision))return
  if(!equal(dir,folder)||kind!==category||q!==queryText||page!==pageNo)return
  if(!rows.length&&pageNo){pageNo--;fetchRows();return}
  $('#list').replaceChildren()
- const folderCount=folderRows(children)
+ const folderCount=folderRows(children,revision)
  if(!rows.length&&!folderCount)$('#list').textContent=queryText?'No matches.':({marks:'Use Ctrl+D to bookmark a page.',history:'Only imported history appears here.',tabs:'Import saved tabs from Settings.'})[kind]
  for(const [i,m] of rows){
   let el=document.createElement('div');el.className='row'
   el.innerHTML='<button class="mark"><div dir="auto"></div><div class="host"></div></button><button class="x" title="Remove link">'+icon('x')+'</button>'
   el.querySelector('.mark div').textContent=m.title||m.url;el.querySelector('.host').textContent=m.url
-  el.querySelector('.mark').onclick=()=>send('go',m.url);el.querySelector('.x').onclick=()=>send('forget',JSON.stringify([kind,i]))
+  el.querySelector('.mark').onclick=()=>send('go',m.url);el.querySelector('.x').onclick=()=>send('forget',JSON.stringify([kind,i,revision]))
   if(kind==='marks'){
     el.prepend(siteIcon(m.url))
     const edit=document.createElement('button');edit.className='x';edit.title='Edit bookmark';edit.innerHTML=icon('pencil')
-    edit.onclick=()=>editBookmark(i,m);el.replaceChild(edit,el.lastChild)
+    edit.onclick=()=>editBookmark(i,m,revision);el.replaceChild(edit,el.lastChild)
     if(q&&m.folder?.length)el.querySelector('.host').textContent=pathName(m.folder)+' \u00b7 '+m.url
     if(!q&&typeof attachSidebarMarkDrag==='function')attachSidebarMarkDrag(el,m)
   }

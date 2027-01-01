@@ -149,7 +149,8 @@
  body.className=(music?'music':'video')+(docked?' docked':'')+(PLAYER_MOTION?' animated':'')
  PLAYER_PALETTE
  let paintNotice=()=>{},colours=null
- function setPlayerTheme(pair){
+ function setPlayerTheme(theme){
+  const pair=Array.isArray(theme)?theme:music?theme?.music:null
   if(colours)for(const key of Object.keys(colours))body.style.removeProperty(key)
   colours=pair?palette(...pair):null
   body.classList.toggle('custom',!!colours)
@@ -212,6 +213,10 @@
  const seekWrap=el('div','seekWrap',timeline)
  const seek=slider(seekWrap,'seek','Seek')
  const seekTip=el('div','seekTip',seekWrap)
+ VIDEO_PREVIEW
+ const preview=music?null:videoPreview()
+ // Only video needs a separate label alongside its thumbnail.
+ const seekLabel=music?seekTip:el('time','',seekTip)
  const end=el('time','',timeline,'0:00')
  const row=el('div','row',controls)
  const transport=el('div','transport',row)
@@ -230,13 +235,18 @@
  if(!music)button(transport,'right','Forward 10 seconds',()=>jump(10))
  if(music)next=button(transport,'next','Next track',()=>skip(true))
  const nextBtn=next
+ if(!music){
+  const timing=el('div','videoTime',controls)
+  timing.append(current,el('span','slash',timing,'/'),end)
+ }
  const rightTools=music?root:el('div','rightTools',row)
+ let syncSpeed
  if(!music){
   const speeds=[1,1.25,1.5,2,0.75]
   const speedBtn=el('button','speed',rightTools,'1x')
   speedBtn.title='Playback speed'
   speedBtn.setAttribute('aria-label','Playback speed')
-  const syncSpeed=()=>{
+  syncSpeed=()=>{
    const r=Number(media.playbackRate)||1
    speedBtn.textContent=(Number.isInteger(r)?r:Number(r.toFixed(2)))+'x'
   }
@@ -286,7 +296,7 @@
   const total=Math.max(0,Math.floor(n||0)),h=Math.floor(total/3600),m=Math.floor((total%3600)/60),s=String(total%60).padStart(2,'0')
   return h?h+':'+String(m).padStart(2,'0')+':'+s:m+':'+s
  }
- let seeking=false,seekHoldUntil=0
+ let seeking=false,seekPointer=null,seekHoldUntil=0
  function seekTo(seconds){
   if(!Number.isFinite(seconds))return
   const dur=media.duration
@@ -305,7 +315,13 @@
     try{if(Math.abs((media.currentTime||0)-target)>1.2)media.currentTime=target}catch{}
    }
   }
-  current.textContent=format(target)
+  displayTime(target,dur)
+ }
+ function displayTime(seconds,duration){
+  const elapsed=format(seconds)
+  if(current.textContent!==elapsed)current.textContent=elapsed
+  const label=Number.isFinite(duration)&&duration>0?elapsed+' / '+format(duration):'LIVE'
+  if(seek.getAttribute('aria-valuetext')!==label)seek.setAttribute('aria-valuetext',label)
  }
  function progress(){
   if(!music&&body.classList.contains('idle'))return
@@ -314,11 +330,17 @@
   const duration=media.duration,live=!Number.isFinite(duration)||duration<=0
   const total=live?'LIVE':format(duration)
   if(end.textContent!==total)end.textContent=total
+  if(!music&&live!==current.hidden){
+   current.hidden=live
+   end.previousElementSibling.hidden=live
+  }
   const disabled=live||(isRemote&&!media.canSeek)
-  if(seek.disabled!==disabled)seek.disabled=disabled
+  if(seek.disabled!==disabled){
+   seek.disabled=disabled
+   if(disabled)cancelSeek()
+  }
   if(seeking||performance.now()<seekHoldUntil)return
-  const elapsed=format(seconds)
-  if(current.textContent!==elapsed)current.textContent=elapsed
+  displayTime(seconds,duration)
   value(seek,live?1:Math.min(1,Math.max(0,seconds/duration)))
  }
  // YouTube restores its own saved volume after media element changes.
@@ -329,7 +351,9 @@
  function readVolume(){
   const api=youtubePlayer()
   const reported=api?.getVolume?.()
-  const amount=Number.isFinite(reported)?reported/100:media.volume
+  const original=document[Symbol.for('naut.tabVolume')]?.sourceLevel
+  const amount=Number.isFinite(reported)?reported/100:
+   !isRemote&&typeof original==='function'?original(media):media.volume
   return media.muted||api?.isMuted?.()?0:Math.max(0,Math.min(1,amount))
  }
  function setLevel(position){
@@ -393,58 +417,75 @@
   if(!r.width)return +seek.value||0
   return Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))
  }
- const showSeekTip=(frac)=>{
+ function hideSeekTip(){
+  seekTip.classList.remove('show')
+  preview?.hide()
+ }
+ function showSeekTip(frac){
   const dur=media.duration
-  if(!Number.isFinite(dur)||dur<=0||seek.disabled){seekTip.classList.remove('show');return}
-  seekTip.textContent=format(dur*frac)
-  seekTip.style.left=(frac*100).toFixed(2)+'%'
+  if(!Number.isFinite(dur)||dur<=0||seek.disabled){hideSeekTip();return}
+  const seconds=dur*frac
+  seekLabel.textContent=format(seconds)
+  const at=(frac*100).toFixed(2)+'%'
+  if(music)seekTip.style.left=at
+  else seekTip.style.setProperty('--at',at)
+  preview?.show(seconds,dur)
   seekTip.classList.add('show')
  }
  const applyFraction=(frac,commit)=>{
   value(seek,frac)
   const dur=media.duration
   if(!Number.isFinite(dur)||dur<=0)return
-  current.textContent=format(dur*frac)
-  if(commit||!isRemote){
+  displayTime(dur*frac,dur)
+  if(commit||(music&&!isRemote)){
    seekHoldUntil=performance.now()+(commit?450:250)
    seekTo(dur*frac)
   }
  }
  seek.onpointerdown=e=>{
-  if(e.button||seek.disabled)return
+  if(e.button||seek.disabled||seeking)return
   e.preventDefault()
   seeking=true
+  seekPointer=e.pointerId
   try{seek.setPointerCapture(e.pointerId)}catch{}
   const f=fractionAt(e)
   showSeekTip(f)
-  applyFraction(f,!isRemote)
+  applyFraction(f,music&&!isRemote)
   reveal()
  }
  seek.onpointermove=e=>{
+  if(seeking&&seekPointer!==e.pointerId)return
   const f=fractionAt(e)
   showSeekTip(f)
   if(seeking)applyFraction(f,false)
  }
- seek.onpointerleave=()=>{if(!seeking)seekTip.classList.remove('show')}
- const endSeek=e=>{
+ function cancelSeek(e){
+  if(seeking&&e?.pointerId!=null&&e.pointerId!==seekPointer)return
+  hideSeekTip()
   if(!seeking)return
   seeking=false
-  try{if(e?.pointerId!=null)seek.releasePointerCapture(e.pointerId)}catch{}
-  seekTip.classList.remove('show')
-  applyFraction(e?.clientX!=null?fractionAt(e):+seek.value,true)
+  seekPointer=null
+  seekHoldUntil=0
+  progress()
+ }
+ seek.onpointerleave=()=>{if(!seeking)hideSeekTip()}
+ seek.onpointerup=e=>{
+  if(!seeking||seekPointer!==e.pointerId)return
+  seeking=false
+  seekPointer=null
+  hideSeekTip()
+  applyFraction(fractionAt(e),true)
   reveal()
  }
- seek.onpointerup=endSeek
- seek.onpointercancel=endSeek
- w.addEventListener('blur',()=>{if(seeking){seeking=false;seekTip.classList.remove('show')}})
+ seek.onpointercancel=cancelSeek
+ seek.onlostpointercapture=cancelSeek
+ w.addEventListener('blur',cancelSeek)
  seek.oninput=()=>{
   if(seeking)return
   applyFraction(+seek.value,true)
  }
- seek.onchange=()=>{
-  if(seeking)return
-  applyFraction(+seek.value,true)
- }
+ // Keyboard changes already dispatch input. Handling change as well
+ // seeks the same time twice and can restart buffering.
  level.oninput=()=>{
   const position=Number(level.value)
   value(level,position)
@@ -486,34 +527,43 @@
   },1200)
  }
  root.onpointerdown=e=>{
-  if(body.classList.contains("locked"))return
-  if(!e.button&&!e.target.closest('button,input,.resize,.side,.controls'))drag=[e.screenX,e.screenY,e.pointerId]
+  if(drag||body.classList.contains('locked')||e.button||e.target.closest('button,input,.resize,.side,.controls'))return
+  drag=[e.screenX,e.screenY,e.pointerId]
+  if(!docked){
+   try{e.target.setPointerCapture(e.pointerId)}catch{}
+   send('drag-start')
+  }
  }
  root.onpointermove=e=>{
+  if(drag&&drag[2]!==e.pointerId)return
+  if(drag&&(!(e.buttons&1)||body.classList.contains('locked'))){endDrag(e);return}
   if(dragging){dragMove.queue();return}
-  if(drag&&(e.buttons&1)&&Math.hypot(e.screenX-drag[0],e.screenY-drag[1])>4){
-   const pointerId=drag[2];drag=null
+  if(drag&&Math.hypot(e.screenX-drag[0],e.screenY-drag[1])>4){
+   dragging=true
    if(docked){
-    dragging=true
-    try{root.setPointerCapture(pointerId)}catch{}
-    send('drag-start');dragMove.queue()
-   }else send('drag')
+    try{root.setPointerCapture(e.pointerId)}catch{}
+    send('drag-start')
+   }
+   dragMove.queue()
   }
   reveal()
  }
  const endDrag=e=>{
+  if(!drag||(e?.pointerId!=null&&drag[2]!==e.pointerId))return
   drag=null
   if(dragging){
    dragging=false;suppressClick=true
    w.setTimeout(()=>suppressClick=false,0)
    try{if(e?.pointerId!=null)root.releasePointerCapture(e.pointerId)}catch{}
    dragMove.flush();send('drag-end')
-  }
+  }else if(!docked)send('drag-end')
   reveal()
  }
  root.onpointerup=endDrag
  root.onpointercancel=endDrag
  root.onlostpointercapture=endDrag
+ const cancelDrag=()=>endDrag()
+ w.addEventListener('blur',cancelDrag)
  d.onkeydown=e=>{
   if(e.key==='Escape')send('close')
   else if(!e.target.closest('button,input')){
@@ -623,7 +673,8 @@
   }
   tryNext()
  }
- let trackWatch,trackTimer,trackNode,trackTitle,trackBar,checkedAt=0
+ let trackWatch,trackTimer,trackNode,trackTitle,trackBar,trackArtist,checkedAt=0
+ let sessionTitle,sessionArtist,sessionCover
  function scheduleTrack(){
   if(trackTimer||cleaned||w.closed)return
   trackTimer=w.setTimeout(()=>{trackTimer=0;refreshTrack()},100)
@@ -631,18 +682,21 @@
  function observeTrack(){
   const titleNode=document.querySelector('title')
   const track=document.querySelector('ytmusic-player-bar .title,[data-testid="context-item-link"]')
+  const byline=document.querySelector('ytmusic-player-bar .byline,[data-testid="context-item-info-artist"]')
   const bar=document.querySelector('ytmusic-player-bar img.image,[data-testid="cover-art-image"]')
-  if(trackWatch&&titleNode===trackTitle&&track===trackNode&&bar===trackBar)return
+  if(trackWatch&&titleNode===trackTitle&&track===trackNode&&bar===trackBar&&byline===trackArtist)return
   trackWatch?.disconnect()
-  trackTitle=titleNode;trackNode=track;trackBar=bar
+  trackTitle=titleNode;trackNode=track;trackBar=bar;trackArtist=byline
   trackWatch=new MutationObserver(scheduleTrack)
-  for(const node of [trackTitle,trackNode])if(node)trackWatch.observe(node,{childList:true,characterData:true,subtree:true})
+  for(const node of [trackTitle,trackNode,trackArtist])if(node)trackWatch.observe(node,{childList:true,characterData:true,subtree:true})
   if(bar)trackWatch.observe(bar,{attributes:true,attributeFilter:['src','srcset']})
  }
  function refreshTrack(){
   if(w.closed||cleaned||!music)return
   checkedAt=performance.now()
   observeTrack()
+  const session=navigator.mediaSession?.metadata
+  sessionTitle=session?.title;sessionArtist=session?.artist;sessionCover=session?.artwork?.[0]?.src
   const latest=metadata()
   if(isRemote){progress();audio();playback()}
   else if(youtube)audio()
@@ -749,9 +803,25 @@
   },150)
  }
  const events=isRemote?{}:{resize:syncAspect,loadedmetadata:refreshTrack,timeupdate:progress,durationchange:progress,play:playback,pause:playback,volumechange:audio}
+ if(!music)events.ratechange=syncSpeed
+ // A site can reuse its audio or video element for the next track.
+ // Discard any pending pointer release before the new timeline is used.
+ if(!isRemote)events.emptied=events.loadstart=()=>{
+  cancelSeek()
+  preview?.release()
+  seekHoldUntil=0
+  progress()
+  syncSpeed?.()
+ }
  function cleanup(){
   if(cleaned)return
   cleaned=true
+  preview?.release()
+  if(!w.closed){
+   w.removeEventListener('blur',cancelSeek)
+   w.removeEventListener('blur',cancelDrag)
+   w.removeEventListener('pagehide',cleanup)
+  }
   ++imageGeneration
   trackWatch?.disconnect()
   if(!w.closed)w.clearTimeout(trackTimer)
@@ -806,7 +876,9 @@
   syncAspect();progress();audio();playback()
   const firstQueue=refreshTrack()
   if(!music&&!root.matches(':hover'))body.classList.add('idle')
-  restoreSource=coverSource()
+  // Auto-PiP is already behind another tab. Keep the source composited so
+  // returning to it requires no style changes or video layer reconstruction.
+  if(!docked)restoreSource=coverSource()
   for(const [name,fn] of Object.entries(events))media.addEventListener(name,fn)
   window.addEventListener('pagehide',close,{once:true})
   window[Symbol.for('naut.endPlayer')]=cleanup
@@ -817,9 +889,14 @@
    // The page only needs a full scan on metadata changes. Keep the
    // transport clock responsive even on sites with no media events.
    const latest=navigator.mediaSession?.metadata
-   if(performance.now()-checkedAt>=4500||
-      (latest?.title&&latest.title!==copy.firstChild.textContent)||
-      (latest?.artist&&latest.artist!==copy.lastChild.textContent))refreshTrack()
+   // Compare raw hints, including a cleared MediaSession. Don't traverse
+   // a stable player's DOM just because the playback clock ticked.
+   const stable=(latest?.title||trackNode?.isConnected)&&!panel.needsCheck()
+   if(performance.now()-checkedAt>=(stable?15000:4500)||
+      latest?.title!==sessionTitle||latest?.artist!==sessionArtist||
+      latest?.artwork?.[0]?.src!==sessionCover||
+      (trackNode&&!trackNode.isConnected)||(trackBar&&!trackBar.isConnected)||
+      (trackArtist&&!trackArtist.isConnected)||(trackTitle&&!trackTitle.isConnected))refreshTrack()
    else if(isRemote){progress();audio();playback()}
    else if(youtube)audio()
   },music?1000:2000)

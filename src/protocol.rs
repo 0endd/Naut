@@ -1,7 +1,8 @@
-//! Validate and prompt before handing non-HTTP(S) protocol links to external Windows apps.
+//! Websites stay in Naut. Only an explicit browser command may request a Windows handoff.
 use crate::Result;
 use webview2_com::{
-    Microsoft::Web::WebView2::Win32::ICoreWebView2, NavigationStartingEventHandler, take_pwstr,
+    Microsoft::Web::WebView2::Win32::ICoreWebView2_18, LaunchingExternalUriSchemeEventHandler,
+    NavigationStartingEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
@@ -11,43 +12,15 @@ use windows::{
             WindowsAndMessaging::SW_SHOWNORMAL,
         },
     },
-    core::{HSTRING, PWSTR, w},
+    core::{HSTRING, Interface, PWSTR, w},
 };
 use winreg::{RegKey, enums::HKEY_CLASSES_ROOT};
 use wry::{WebView, WebViewExtWindows};
 
-// Login has already completed. Discard the page's automatic new-thread
-// request without launching anything. Explicit clicks still use the prompt.
-fn login_reopen(source: &str, target: &str, clicked: bool) -> bool {
-    if clicked || target != "codex://threads/new" {
-        return false;
-    }
-    crate::privacy::web_url(source).is_some_and(|page| {
-        page.scheme() == "https"
-            && page.host_str() == Some("chatgpt.com")
-            && page.port().is_none()
-            && page.path().trim_end_matches('/') == "/codex/open-app"
-            && page
-                .query_pairs()
-                .any(|(k, v)| k == "source" && v == "login")
-    })
-}
-
-pub fn ignore_reopen(
-    sender: Option<&ICoreWebView2>,
-    target: &str,
-    user_initiated: impl FnOnce(&mut windows::core::BOOL) -> windows::core::Result<()>,
-) -> bool {
-    if target != "codex://threads/new" {
-        return false;
-    }
-    let Some(view) = sender else { return false };
-    let mut source = PWSTR::null();
-    let mut clicked = windows::core::BOOL::default();
-    if user_initiated(&mut clicked).is_err() || unsafe { view.Source(&mut source) }.is_err() {
-        return false;
-    }
-    login_reopen(&take_pwstr(source), target, clicked.as_bool())
+pub fn site_navigation(policy: &crate::privacy::Policy, private: bool, url: &str) -> bool {
+    let target = url.strip_prefix("blob:").unwrap_or(url);
+    url == "about:blank"
+        || (policy.allows(target) && !(private && policy.is_allowed_extension(target)))
 }
 
 // Wry's URL-only navigation callback omits WebView2's user gesture flag.
@@ -60,8 +33,18 @@ pub fn install_navigation(
 ) -> Result<()> {
     unsafe {
         let mut token = 0;
+        // Catch embedded frames and redirects at the runtime handoff, too.
+        if let Ok(core) = view.webview().cast::<ICoreWebView2_18>() {
+            core.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args { args.SetCancel(true)?; }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
         view.webview().add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
                 if let Err(err) = args.Uri(&mut uri) {
@@ -69,24 +52,22 @@ pub fn install_navigation(
                     return Err(err);
                 }
                 let url = take_pwstr(uri);
-                if private && policy.is_allowed_extension(&url) {
-                    return args.SetCancel(true);
-                }
-                if policy.allows(&url)
-                    || url == "about:blank"
-                    || url
-                        .strip_prefix("blob:")
-                        .is_some_and(|inner| policy.allows(inner))
-                {
+                if site_navigation(&policy, private, &url) {
+                    // ContentLoading arrives after the server responds. Show
+                    // the normal loading indicator during the initial wait too.
+                    let mut clicked = windows::core::BOOL::default();
+                    let mut redirected = windows::core::BOOL::default();
+                    if (url.starts_with("https://") || url.starts_with("http://"))
+                        && args.IsUserInitiated(&mut clicked).is_ok() && clicked.as_bool()
+                        && args.IsRedirected(&mut redirected).is_ok() && !redirected.as_bool()
+                    {
+                        let _ = proxy.send_event(crate::Msg::LinkStart(id));
+                    }
                     return Ok(());
                 }
                 args.SetCancel(true)?;
                 if url.starts_with("http://") {
                     crate::send(&proxy, "httpblocked", "");
-                } else if extract_scheme(&url).is_some()
-                    && !ignore_reopen(sender.as_ref(), &url, |value| args.IsUserInitiated(value))
-                {
-                    let _ = proxy.send_event(crate::Msg::ExternalProtocol(id, url));
                 }
                 Ok(())
             })),
@@ -244,34 +225,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suppresses_only_automatic_login_reopen() {
-        let page = "https://chatgpt.com/codex/open-app?source=login&app_brand=chatgpt";
-        let target = "codex://threads/new";
-        assert!(login_reopen(page, target, false));
-        assert!(login_reopen(
-            "https://chatgpt.com/codex/open-app/?app_brand=chatgpt&source=login",
-            target,
-            false
-        ));
-        assert!(!login_reopen(page, target, true));
-        for other in [
-            "http://chatgpt.com/codex/open-app?source=login",
-            "https://chatgpt.com.example.org/codex/open-app?source=login",
-            "https://chatgpt.com@other.example/codex/open-app?source=login",
-            "https://chatgpt.com:8443/codex/open-app?source=login",
-            "https://chatgpt.com/codex/open-app?source=button",
-            "https://chatgpt.com/other?source=login",
-            "about:blank",
-        ] {
-            assert!(!login_reopen(other, target, false));
-        }
-        for link in [
-            "codex://threads/new?test=1",
-            "codex://threads/1",
-            "mailto:test@example.org",
-            "steam://run/730",
-        ] {
-            assert!(!login_reopen(page, link, false));
+    fn sites_cannot_dispatch_app_links_even_with_a_click() {
+        let policy = crate::privacy::Policy::default();
+        for private in [true, false] {
+            for target in ["codex://threads/new", "mailto:test@example.org", "steam://run/730",
+                           "custom-app:action", "blob:custom-app:action", "file:///C:/"] {
+                assert!(!site_navigation(&policy, private, target), "{target}");
+            }
+            for target in ["https://example.org/", "blob:https://example.org/test", "about:blank"] {
+                assert!(site_navigation(&policy, private, target), "{target}");
+            }
         }
     }
 

@@ -116,6 +116,7 @@ const POPULAR_SITES: &[(&str, &str)] = &[
 ];
 
 struct Visit {
+    index: std::cell::OnceCell<Option<VisitFields>>,
     tab: u64,
     title: String,
     url: String,
@@ -257,21 +258,19 @@ fn fuzzy_match_score(q: &str, host_clean: &str, label: &str, title_lower: &str) 
 fn score_candidate(
     q_raw: &str,
     terms: &[&str],
-    title: &str,
-    url: &str,
-    parsed: &url::Url,
-    force_root: bool,
+    title_lower: &str,
+    url_lower: &str,
+    url_len: usize,
+    host: &str,
+    is_root: bool,
 ) -> Option<i32> {
-    let is_root = force_root || (parsed.path() == "/" && parsed.query().is_none());
     let q_host = q_raw
         .strip_prefix("https://")
         .or_else(|| q_raw.strip_prefix("http://"))
         .unwrap_or(q_raw);
     let q_host = q_host.strip_prefix("www.").unwrap_or(q_host);
 
-    let host = clean_host(parsed.host_str()?);
     let label = primary_label(host);
-    let title_lower = title.to_lowercase();
 
     if terms.len() == 1 {
         let q = q_host;
@@ -290,19 +289,18 @@ fn score_candidate(
             610
         } else if title_lower.contains(q) {
             520
-        } else if url.to_lowercase().contains(q) {
+        } else if url_lower.contains(q) {
             460
         } else {
-            fuzzy_match_score(q, host, label, &title_lower)?
+            fuzzy_match_score(q, host, label, title_lower)?
         };
         if is_root {
             base += 110;
         }
         // Shorter, cleaner URLs rank slightly higher than deeply nested URLs at the same tier.
-        base -= (url.len().min(120) as i32) / 6;
+        base -= (url_len.min(120) as i32) / 6;
         Some(base)
     } else {
-        let url_lower = url.to_lowercase();
         let mut total = 0i32;
         for &term in terms {
             if host.starts_with(term) || label == term {
@@ -311,7 +309,7 @@ fn score_candidate(
                 total += 160;
             } else if url_lower.contains(term) {
                 total += 110;
-            } else if let Some(f) = fuzzy_match_score(term, host, label, &title_lower) {
+            } else if let Some(f) = fuzzy_match_score(term, host, label, title_lower) {
                 total += f / 3;
             } else {
                 return None;
@@ -347,36 +345,149 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
     false
 }
 
-impl Recent {
-    #[cfg(test)]
-    pub fn suggestions(
-        &self,
-        query: &str,
-        marks: &[Bookmark],
-    ) -> Vec<(String, String, &'static str)> {
-        self.suggestions_full(query, marks, &[], &[], &[], &[])
+#[derive(Default, serde::Deserialize, Serialize)]
+pub struct SearchIndex {
+    marks: Vec<(usize, Fields)>,
+    imported: Vec<(usize, Fields)>,
+    tabs: Vec<(usize, Fields)>,
+    roots: HashMap<String, (usize, String)>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct Fields {
+    title: String,
+    url: Option<String>,
+    host: String,
+    root: bool,
+}
+
+impl Fields {
+    fn new(title: &str, url: &str, parsed: &url::Url) -> Self {
+        let lower = url.to_lowercase();
+        Self {
+            title: title.to_lowercase(),
+            url: (lower != url).then_some(lower),
+            host: clean_host(parsed.host_str().unwrap_or_default()).to_owned(),
+            root: parsed.path() == "/" && parsed.query().is_none(),
+        }
+    }
+    fn score(&self, q: &str, terms: &[&str], url: &str, force_root: bool) -> Option<i32> {
+        score_candidate(
+            q,
+            terms,
+            &self.title,
+            self.url.as_deref().unwrap_or(url),
+            url.len(),
+            &self.host,
+            force_root || self.root,
+        )
+    }
+}
+
+impl SearchIndex {
+    fn add(&mut self, rows: &[Bookmark], kind: &str, weight: usize) {
+        let entries = match kind {
+            "bookmark" => &mut self.marks,
+            "history" => &mut self.imported,
+            _ => &mut self.tabs,
+        };
+        for (i, row) in rows.iter().enumerate() {
+            let Some(page) = privacy::web_url(&row.url) else {
+                continue;
+            };
+            let fields = Fields::new(&row.title, &row.url, &page);
+            if weight > 0 {
+                if let Some((count, _)) = self.roots.get_mut(&fields.host) {
+                    *count += weight;
+                } else {
+                    self.roots
+                        .insert(fields.host.clone(), (weight, root_url(&page)));
+                }
+            }
+            entries.push((i, fields));
+        }
     }
 
-    pub fn suggestions_full(
-        &self,
-        query: &str,
-        marks: &[Bookmark],
-        imported_history: &[Bookmark],
-        saved_tabs: &[Bookmark],
-        open_tabs: &[(&str, &str)],
-        quick_links: &[(&str, &str)],
-    ) -> Vec<(String, String, &'static str)> {
-        let q = query.trim().to_lowercase();
-        let mut rows: Vec<(String, String, &'static str)> = Vec::new();
-        let mut seen = HashSet::new();
+    pub fn build(lib: &crate::Library) -> Self {
+        Self::load(lib, None)
+    }
 
-        // Empty query: show recent search terms (exact prior behavior for clicking an empty box).
-        if q.is_empty() {
-            for v in &self.visits {
-                let Some(page) = privacy::web_url(&v.url) else {
-                    continue;
-                };
-                let search = match clean_host(page.host_str().unwrap_or("")) {
+    // Persist only bookmark-derived fields for large libraries. Imported history,
+    // open tabs and session visits never enter this cache. There is always an
+    // in-memory fallback, including when the profile is private or read-only.
+    pub fn load(lib: &crate::Library, cache: Option<&std::path::Path>) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut index = Self::default();
+        let mut loaded = false;
+        if let Some(path) = cache.filter(|_| lib.marks.len() >= 128) {
+            let mut hash = Sha256::new();
+            hash.update(b"naut-bookmark-index-v1");
+            for mark in &lib.marks {
+                for field in [&mark.title, &mark.url] {
+                    hash.update(field.len().to_le_bytes());
+                    hash.update(field);
+                }
+            }
+            let key = hash.finalize();
+            if path.metadata().is_ok_and(|m| m.len() < 16 * 1024 * 1024)
+                && let Ok(bytes) = std::fs::read(path)
+                && let Ok(clear) = crate::protected_data::protect(&bytes, false)
+                && let Some(body) = clear.strip_prefix(&key[..])
+                && let Ok(data) = serde_json::from_slice::<Self>(body)
+                && data.tabs.is_empty()
+                && data.imported.is_empty()
+                && data.marks.iter().all(|(i, _)| *i < lib.marks.len())
+            {
+                index = data;
+            } else {
+                index.add(&lib.marks, "bookmark", 3);
+                let mut clear = zeroize::Zeroizing::new(key.to_vec());
+                if serde_json::to_writer(&mut *clear, &index).is_ok()
+                    && clear.len() < 15 * 1024 * 1024
+                    && let Ok(blob) = crate::protected_data::protect(&clear, true)
+                    && let Some(dir) = path.parent()
+                    && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+                    && std::io::Write::write_all(&mut tmp, &blob).is_ok()
+                {
+                    let _ = tmp.persist(path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            loaded = true;
+        } else if let Some(path) = cache {
+            let _ = std::fs::remove_file(path);
+        }
+        if !loaded {
+            index.add(&lib.marks, "bookmark", 3);
+        }
+        index.add(&lib.history[..lib.history.len().min(2000)], "history", 1);
+        index.add(&lib.tabs[..lib.tabs.len().min(500)], "tab", 0);
+        index
+    }
+}
+
+fn root_url(page: &url::Url) -> String {
+    format!(
+        "{}://{}/",
+        page.scheme(),
+        page.host_str().unwrap_or_default()
+    )
+}
+
+struct VisitFields {
+    page: Fields,
+    search: Option<String>,
+    root: String,
+}
+
+impl Visit {
+    fn fields(&self) -> Option<&VisitFields> {
+        self.index
+            .get_or_init(|| {
+                let page = privacy::web_url(&self.url)?;
+                let fields = Fields::new(&self.title, &self.url, &page);
+                let search = match fields.host.as_str() {
                     "duckduckgo.com" | "google.com" | "bing.com" | "search.brave.com"
                     | "startpage.com" | "en.wikipedia.org" => page
                         .query_pairs()
@@ -384,10 +495,62 @@ impl Recent {
                         .map(|(_, val)| val.into_owned()),
                     _ => None,
                 };
-                if let Some(term) = search
+                Some(VisitFields {
+                    page: fields,
+                    search,
+                    root: root_url(&page),
+                })
+            })
+            .as_ref()
+    }
+}
+
+// Title, target, kind, hint, and length of the ASCII host prefix for inline completion.
+type Suggestion = (String, String, &'static str, String, usize);
+
+impl Recent {
+    #[cfg(test)]
+    fn suggestions(&self, query: &str, marks: &[Bookmark]) -> Vec<Suggestion> {
+        self.suggestions_full(query, marks, &[], &[], &[], &[])
+    }
+
+    #[cfg(test)]
+    fn suggestions_full(
+        &self,
+        query: &str,
+        marks: &[Bookmark],
+        imported: &[Bookmark],
+        tabs: &[Bookmark],
+        open: &[(&str, &str)],
+        quick: &[(&str, &str)],
+    ) -> Vec<Suggestion> {
+        let lib = crate::Library {
+            marks: marks.to_vec(),
+            history: imported.to_vec().into(),
+            tabs: tabs.to_vec().into(),
+            ..Default::default()
+        };
+        self.suggestions_indexed(query, &lib, &SearchIndex::build(&lib), open, quick)
+    }
+
+    pub fn suggestions_indexed<'a>(
+        &'a self,
+        query: &str,
+        lib: &'a crate::Library,
+        index: &'a SearchIndex,
+        open_tabs: &[(&'a str, &'a str)],
+        quick_links: &[(&'a str, &'a str)],
+    ) -> Vec<Suggestion> {
+        use std::cmp::Reverse;
+        let q = query.trim().to_lowercase();
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        if q.is_empty() {
+            for v in &self.visits {
+                if let Some(term) = v.fields().and_then(|f| f.search.as_ref())
                     && seen.insert(term.to_lowercase())
                 {
-                    rows.push((term, v.url.clone(), "search"));
+                    rows.push((term.clone(), v.url.clone(), "search", "Recent search".into(), 0));
                     if rows.len() == 7 {
                         break;
                     }
@@ -395,106 +558,101 @@ impl Recent {
             }
             return rows;
         }
-
-        let terms: Vec<&str> = q.split_whitespace().collect();
-        if terms.is_empty() {
-            return rows;
-        }
-
-        // Track domain frequency across recent visits, bookmarks, and imported history so we can
-        // synthesize high-priority homepage suggestions (e.g. typing "git" -> https://github.com/).
-        let mut host_hits: HashMap<String, (usize, String)> = HashMap::new();
-        let mut note_host = |parsed: &url::Url, weight: usize| {
-            if let Some(h) = parsed.host_str() {
-                let key = clean_host(h);
-                if let Some((count, _)) = host_hits.get_mut(key) {
-                    *count = count.saturating_add(weight);
-                } else {
-                    host_hits.insert(key.to_owned(), (weight, format!("{}://{h}/", parsed.scheme())));
+        let terms: Vec<_> = q.split_whitespace().collect();
+        let mut hits: HashMap<&str, (usize, &str)> = HashMap::new();
+        // Heapify once and only materialize as many winners as needed.
+        // The input position preserves stable tie-breaking across sources.
+        let mut matches = Vec::new();
+        let mut push =
+            |score: Option<i32>, bonus: i32, title: &'a str, url: &'a str, kind: &'static str| {
+                if let Some(value) = score {
+                    let name = if title.trim().is_empty() {
+                        url
+                    } else {
+                        title.trim()
+                    };
+                    matches.push((
+                        value + bonus,
+                        Reverse(url.len()),
+                        Reverse(matches.len()),
+                        name,
+                        url,
+                        kind,
+                    ));
                 }
-            }
-        };
-
-        let mut scored: Vec<(i32, String, String, &'static str)> = Vec::new();
-        let push_if = |out: &mut Vec<(i32, String, String, &'static str)>,
-                       title: &str,
-                       url: &str,
-                       kind: &'static str,
-                       bonus: i32,
-                       page: &url::Url,
-                       is_root: bool| {
-            if let Some(s) = score_candidate(&q, &terms, title, url, page, is_root) {
-                let display = if title.trim().is_empty() {
-                    url.to_owned()
-                } else {
-                    title.trim().to_owned()
-                };
-                out.push((s + bonus, display, url.to_owned(), kind));
-            }
-        };
-
-        // 1. Recent search queries & visited pages in this window
-        for (idx, v) in self.visits.iter().enumerate() {
-            let recency = (60 - (idx as i32).min(60)) / 2;
-            let Some(page) = privacy::web_url(&v.url) else {
-                continue;
             };
-            note_host(&page, 3);
-            let search = match clean_host(page.host_str().unwrap_or("")) {
-                "duckduckgo.com" | "google.com" | "bing.com" | "search.brave.com"
-                | "startpage.com" | "en.wikipedia.org" => page
-                    .query_pairs()
-                    .find(|(key, _)| matches!(key.as_ref(), "q" | "query" | "search"))
-                    .map(|(_, val)| val.into_owned()),
-                _ => None,
-            };
-            if let Some(term) = search {
+        for (i, v) in self.visits.iter().enumerate() {
+            let Some(f) = v.fields() else { continue };
+            hits.entry(&f.page.host).or_insert((0, &f.root)).0 += 3;
+            let recent = (60 - (i as i32).min(60)) / 2;
+            if let Some(term) = &f.search {
                 if term.to_lowercase().contains(&q) {
-                    scored.push((780 + recency, term, v.url.clone(), "search"));
+                    push(Some(780), recent, term, &v.url, "search");
                 }
             } else {
-                push_if(&mut scored, &v.title, &v.url, "history", 125 + recency, &page, false);
+                push(
+                    f.page.score(&q, &terms, &v.url, false),
+                    125 + recent,
+                    &v.title,
+                    &v.url,
+                    "history",
+                );
             }
         }
-
-        // 2. Currently open tabs
         for &(title, url) in open_tabs {
             if let Some(page) = privacy::web_url(url) {
-                push_if(&mut scored, title, url, "tab", 145, &page, false);
+                push(
+                    Fields::new(title, url, &page).score(&q, &terms, url, false),
+                    145,
+                    title,
+                    url,
+                    "tab",
+                );
             }
         }
-
-        // 3. Bookmarks
-        for m in marks {
-            if let Some(page) = privacy::web_url(&m.url) {
-                note_host(&page, 3);
-                push_if(&mut scored, &m.title, &m.url, "bookmark", 135, &page, false);
-            }
+        for (i, f) in &index.marks {
+            let m = &lib.marks[*i];
+            push(
+                f.score(&q, &terms, &m.url, false),
+                135,
+                &m.title,
+                &m.url,
+                "bookmark",
+            );
         }
-
-        // 4. Home quick links
-        for &(name, url) in quick_links {
+        for &(title, url) in quick_links {
             if let Some(page) = privacy::web_url(url) {
-                push_if(&mut scored, name, url, "bookmark", 110, &page, true);
+                push(
+                    Fields::new(title, url, &page).score(&q, &terms, url, true),
+                    110,
+                    title,
+                    url,
+                    "bookmark",
+                );
             }
         }
-        for h in imported_history.iter().take(2000) {
-            if let Some(page) = privacy::web_url(&h.url) {
-                note_host(&page, 1);
+        let mut root = |host: &'a str, count: usize, url: &'a str| {
+            push(
+                score_candidate(&q, &terms, host, url, url.len(), host, true),
+                95 + (count.min(12) as i32 * 8).min(90),
+                host,
+                url,
+                "history",
+            );
+        };
+        for (host, (count, url)) in &index.roots {
+            if let Some((extra, visited)) = hits.remove(host.as_str()) {
+                root(host, count + extra, visited);
+            } else {
+                root(host, *count, url);
             }
         }
-
-        // 5. Synthesized root domains from user's own visited/imported/bookmarked sites
-        for (host_clean, (hits, root_url)) in &host_hits {
-            let freq_bonus = ((*hits as i32) * 8).min(90);
-            if let Some(page) = privacy::web_url(root_url) {
-                push_if(&mut scored, host_clean, root_url, "history", 95 + freq_bonus, &page, true);
-            }
+        for (host, (count, url)) in hits {
+            root(host, count, url);
         }
-
-        // 6. Imported / saved history (scan up to 2000 most recent entries with zero-alloc pre-filter)
         let ascii_terms = terms.iter().all(|t| t.is_ascii());
-        for (idx, h) in imported_history.iter().take(2000).enumerate() {
+        for (i, f) in &index.imported {
+            let h = &lib.history[*i];
             if ascii_terms
                 && terms.iter().all(|t| {
                     t.len() >= 3
@@ -504,47 +662,68 @@ impl Recent {
             {
                 continue;
             }
-            let recency = (30 - (idx as i32 / 100).min(30)).max(0);
-            if let Some(page) = privacy::web_url(&h.url) {
-                push_if(&mut scored, &h.title, &h.url, "history", 60 + recency, &page, false);
-            }
+            push(
+                f.score(&q, &terms, &h.url, false),
+                90 - (*i as i32 / 100),
+                &h.title,
+                &h.url,
+                "history",
+            );
+        }
+        for (i, f) in &index.tabs {
+            let t = &lib.tabs[*i];
+            push(
+                f.score(&q, &terms, &t.url, false),
+                45,
+                &t.title,
+                &t.url,
+                "tab",
+            );
+        }
+        static POPULAR: std::sync::OnceLock<Vec<Fields>> = std::sync::OnceLock::new();
+        let popular = POPULAR.get_or_init(|| {
+            POPULAR_SITES
+                .iter()
+                .map(|&(name, url)| {
+                    Fields::new(name, url, &privacy::web_url(url).expect("catalog URL"))
+                })
+                .collect()
+        });
+        for (&(name, url), f) in POPULAR_SITES.iter().zip(popular) {
+            push(f.score(&q, &terms, url, true), 20, name, url, "site");
         }
 
-        // 7. Saved tabs
-        for t in saved_tabs.iter().take(500) {
-            if let Some(page) = privacy::web_url(&t.url) {
-                push_if(&mut scored, &t.title, &t.url, "tab", 45, &page, false);
-            }
-        }
-
-        // 8. Built-in popular sites catalog (ensures great suggestions even on a fresh install)
-        for &(name, url) in POPULAR_SITES {
-            if let Some(page) = privacy::web_url(url) {
-                push_if(&mut scored, name, url, "site", 20, &page, true);
-            }
-        }
-
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.len().cmp(&b.2.len())));
-
-        for (_, name, url, kind) in scored {
-            let dedup_key = if kind == "search" {
-                format!("s:{}", name.to_lowercase())
+        let mut ranked = std::collections::BinaryHeap::from(matches);
+        while let Some((_, _, _, name, url, kind)) = ranked.pop() {
+            let (hint, host_len) = if kind == "search" {
+                if !seen.insert(format!("s:{}", name.to_lowercase())) {
+                    continue;
+                }
+                ("Recent search".into(), 0)
+            } else if let Some(parsed) = privacy::web_url(url) {
+                let host = clean_host(parsed.host_str().unwrap_or_default());
+                let path = parsed.path().trim_end_matches('/');
+                if !seen.insert(format!("u:{host}{path}?{}", parsed.query().unwrap_or_default())) {
+                    continue;
+                }
+                // Reuse the URL parsed for deduplication. The controls never need to parse it.
+                let mut hint = String::with_capacity(host.len() + 44);
+                hint.push_str(host);
+                if parsed.path() != "/" {
+                    hint.extend(parsed.path().chars().take(32));
+                }
+                hint.push_str(match kind {
+                    "bookmark" => " · Bookmark",
+                    "tab" => " · Open tab",
+                    _ => "",
+                });
+                (hint, host.len())
             } else {
-                // Treat https://example.com and https://www.example.com/ as the same root site.
-                if let Some(parsed) = privacy::web_url(&url) {
-                    let h = clean_host(parsed.host_str().unwrap_or("")).to_ascii_lowercase();
-                    let p = parsed.path().trim_end_matches('/');
-                    let qstr = parsed.query().unwrap_or("");
-                    format!("u:{h}{p}?{qstr}")
-                } else {
-                    url.clone()
-                }
+                continue;
             };
-            if seen.insert(dedup_key) {
-                rows.push((name, url, kind));
-                if rows.len() == 8 {
-                    break;
-                }
+            rows.push((name.to_owned(), url.to_owned(), kind, hint, host_len));
+            if rows.len() == 8 {
+                break;
             }
         }
         rows
@@ -556,6 +735,7 @@ impl Recent {
         }
         self.visits.retain(|item| item.url != tab.url);
         self.visits.push_front(Visit {
+            index: Default::default(),
             tab: tab.id,
             url: tab.url.clone(),
             title: tab.title.clone(),
@@ -577,6 +757,7 @@ impl Recent {
             && item.title != tab.title
         {
             item.title.clone_from(&tab.title);
+            item.index.take();
             self.revision += 1;
         }
     }
@@ -637,28 +818,88 @@ mod tests {
     #[ignore = "manual suggestion benchmark"]
     fn profile_suggestions() {
         let recent = Recent::default();
-        let marks: Vec<_> = (0..2500).map(|i| Bookmark {
-            title: format!("Sample bookmark {i} in the library"),
-            url: format!("https://site{i}.invalid/article/{i}"),
-            folder: vec![],
-        }).collect();
+        let marks: Vec<_> = (0..2500)
+            .map(|i| Bookmark {
+                title: format!("Sample bookmark {i} in the library"),
+                url: format!("https://site{i}.invalid/article/{i}"),
+                folder: vec![],
+            })
+            .collect();
+        let lib = crate::Library {
+            marks,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let index = SearchIndex::build(&lib);
+        eprintln!("Building the index {:?}", start.elapsed());
         let mut samples = Vec::new();
         for _ in 0..6 {
             let start = std::time::Instant::now();
-            for query in ["e", "ex", "exa", "exam", "example", "github", "book", "site", "site1000", "site1000.invalid"] {
-                std::hint::black_box(recent.suggestions(query, &marks));
+            for query in [
+                "e",
+                "ex",
+                "exa",
+                "exam",
+                "example",
+                "github",
+                "book",
+                "site",
+                "site1000",
+                "site1000.invalid",
+            ] {
+                std::hint::black_box(recent.suggestions_indexed(query, &lib, &index, &[], &[]));
             }
             samples.push(start.elapsed());
         }
         samples.sort();
-        eprintln!("10 suggestion queries with 2,500 bookmarks {:?}", samples[3]);
+        eprintln!(
+            "10 suggestion queries with 2,500 bookmarks {:?}",
+            samples[3]
+        );
+    }
+    #[test]
+    fn persisted_index_invalidates_on_content_and_ignores_session_data() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("index");
+        let mut lib = crate::Library::default();
+        lib.marks = (0..140)
+            .map(|i| Bookmark {
+                title: format!("test bookmark {i}"),
+                url: format!("https://site{i}.invalid/"),
+                folder: vec![],
+            })
+            .collect();
+        std::sync::Arc::make_mut(&mut lib.history).push(Bookmark {
+            title: "Imported".into(),
+            url: "https://private.invalid/".into(),
+            folder: vec![],
+        });
+        SearchIndex::load(&lib, Some(&cache));
+        let bytes = std::fs::read(&cache)?;
+        let clear = crate::protected_data::protect(&bytes, false)?;
+        assert!(!String::from_utf8_lossy(&clear).contains("private.invalid"));
+        let warm = SearchIndex::load(&lib, Some(&cache));
+        assert_eq!(warm.marks.len(), 140);
+        assert_eq!(bytes, std::fs::read(&cache)?);
+        lib.marks[0].title = "Changed".into();
+        let new = SearchIndex::load(&lib, Some(&cache));
+        assert_eq!(new.marks[0].1.title, "changed");
+        std::fs::write(&cache, b"bad data")?;
+        assert_eq!(SearchIndex::load(&lib, Some(&cache)).marks.len(), 140);
+        lib.marks.clear();
+        SearchIndex::load(&lib, Some(&cache));
+        assert!(!cache.exists());
+        Ok(())
     }
     #[test]
     fn suggestions_keep_unicode_transpositions_and_long_labels() {
         assert_eq!(edit_distance_bounded("naut", "nuat", 1), Some(1));
         assert_eq!(edit_distance_bounded("café", "cafe", 1), Some(1));
         assert_eq!(edit_distance_bounded("文書", "書文", 1), Some(1));
-        assert_eq!(edit_distance_bounded(&"a".repeat(48), &"a".repeat(49), 1), Some(1));
+        assert_eq!(
+            edit_distance_bounded(&"a".repeat(48), &"a".repeat(49), 1),
+            Some(1)
+        );
         assert_eq!(edit_distance_bounded("abc", "aed", 1), None);
         assert_eq!(edit_distance_bounded("abc", "aed", 2), Some(2));
     }
@@ -669,9 +910,29 @@ mod tests {
         tab.url = "https://duckduckgo.com/?q=red+planet".into();
         recent.visit(&tab);
         assert_eq!(recent.suggestions("", &[])[0].0, "red planet");
-        assert!(recent.suggestions("Plan", &[]).iter().any(|r| r.0 == "red planet"));
+        assert!(
+            recent
+                .suggestions("Plan", &[])
+                .iter()
+                .any(|r| r.0 == "red planet")
+        );
         recent.forget(None);
         assert!(recent.suggestions("", &[]).is_empty());
+    }
+    #[test]
+    fn suggestions_keep_queries_out_of_hints() {
+        let recent = Recent::default();
+        let marks = [Bookmark {
+            title: "Test".into(),
+            url: "https://www.widget.invalid/path/?x=private#section".into(),
+            folder: vec![],
+        }];
+        let rows = recent.suggestions("widget", &marks);
+        assert!(rows.iter().any(|row| row.3 == "widget.invalid"));
+        let row = rows.iter().find(|row| row.2 == "bookmark").unwrap();
+        assert_eq!(row.3, "widget.invalid/path/ · Bookmark");
+        assert_eq!(&row.3[..row.4], "widget.invalid");
+        assert_eq!(row.1, marks[0].url);
     }
     #[test]
     fn smart_popular_imported_and_fuzzy_suggestions() {
@@ -756,12 +1017,14 @@ mod tests {
         let now = 10_000_000u64;
         let two_days = crate::privacy::AUTO_CLEAR_SECS;
         list.visits.push_back(Visit {
+            index: Default::default(),
             tab: 1,
             title: "Fresh".into(),
             url: "https://fresh.invalid/".into(),
             time: now - (two_days - 60),
         });
         list.visits.push_back(Visit {
+            index: Default::default(),
             tab: 2,
             title: "Expired".into(),
             url: "https://old.invalid/".into(),

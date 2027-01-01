@@ -7,13 +7,20 @@ const themes={
 const filters={Alpine:'none',Aurora:'hue-rotate(-89deg) saturate(1.25)',Sunset:'hue-rotate(68deg) saturate(1.55)',Midnight:'hue-rotate(-34deg) brightness(.63)',Solid:'none'}
 // Rust emits the navigation and option markup once at build time.
 const groups=Array.from(all('nav button[data-section]'),b=>[b.textContent,b.dataset.section])
-let audioContext,audioSleep,customAudio
+let audioContext,audioSleep,customAudio,interfaceGain
+const masterFactor=p=>(p.master_volume??100)/100
 function note(kind,force=false){
- if(!state||state.muted||(!force&&!state.prefs.sounds)||!state.prefs.volume)return
+ if(!state||state.muted||(!force&&!state.prefs.sounds)||!state.prefs.volume||!masterFactor(state.prefs))return
  if(state.prefs.tone==='Custom'&&state.sound){
-  const src='http://naut.localhost/interface-sound?v='+state.sound
-  if(!customAudio||customAudio.src!==src)customAudio=new Audio(src)
-  customAudio.volume=state.prefs.volume/100
+  const level=state.prefs.volume*masterFactor(state.prefs)
+  const boost=Math.max(100,Math.round(level))
+  const src='http://naut.localhost/interface-sound?v='+state.sound+'&gain='+boost
+  if(!customAudio||customAudio.src!==src){
+   customAudio?.pause()
+   customAudio=new Audio(src)
+   customAudio.boost=boost
+  }
+  customAudio.volume=Math.min(1,level/boost)
   customAudio.currentTime=0
   customAudio.play().catch(()=>{})
   return
@@ -21,6 +28,11 @@ function note(kind,force=false){
  try{
  const ctx=audioContext??=new AudioContext()
  if(ctx.state==='suspended')ctx.resume().catch(()=>{})
+ if(!interfaceGain){
+  interfaceGain=ctx.createGain()
+  interfaceGain.connect(ctx.destination)
+ }
+ interfaceGain.gain.value=masterFactor(state.prefs)
  const {tone,volume}=state.prefs
  let notes={new:[523,784],close:[587,392],bookmark:[660,830,988],on:[660,880],off:[659,494],tap:[587]}[kind]||[523]
  notes.forEach((f,i)=>{
@@ -30,7 +42,7 @@ function note(kind,force=false){
   o.frequency.exponentialRampToValueAtTime(tone==='Bubble'?f*1.32:f*.99,t+.064)
   g.gain.setValueAtTime(.00001,t);g.gain.exponentialRampToValueAtTime(volume*.0015,t+.009)
   g.gain.exponentialRampToValueAtTime(.00001,t+.19)
-  o.connect(g).connect(ctx.destination);o.start(t);o.stop(t+.21)
+  o.connect(g).connect(interfaceGain);o.start(t);o.stop(t+.21)
  })
  clearTimeout(audioSleep)
  audioSleep=setTimeout(()=>{if(audioContext?.state==='running')audioContext.suspend().catch(()=>{})},1500)
@@ -42,17 +54,18 @@ function change(key,value){
 function openSection(symbol){
  if(symbol==='toolbar'){showGroup(groups.findIndex(g=>g[1]==='palette'));customizeToolbar(true);return}
  showGroup(groups.findIndex(g=>g[1]===symbol))
- const target={palette:'[data-pref=wallpaper]',globe:'[data-pref=recover_tabs]'}[symbol]
- if(target)$(target)?.closest('.row')?.scrollIntoView({block:'center'})
+ const target={palette:'#wallpapers',globe:'[data-pref=recover_tabs]'}[symbol]
+ if(target)$(target)?.scrollIntoView({block:symbol==='palette'?'start':'center'})
 }
 function showGroup(i){
+ if(!groups[i])return
  if($('#settings').classList.contains('editing'))customizeToolbar(false)
  finishRecording()
  $('#settingQuery').value=''
  $('#settingResults').hidden=true
  hideAccount()
- all('#pages section').forEach((page,j)=>page.hidden=j!==i)
- all('nav button').forEach((b,j)=>{
+ all('#pages > section').forEach((page,j)=>page.hidden=j!==i)
+ all('nav button[data-section]').forEach((b,j)=>{
   b.classList.toggle('current',i===j)
   if(i===j){b.setAttribute('aria-current','page');b.scrollIntoView({block:'nearest'})}
   else b.removeAttribute('aria-current')
@@ -67,7 +80,7 @@ function showGroup(i){
 }
 function setupSettingsSearch(){
  const input=$('#settingQuery'),results=$('#settingResults')
- const pages=all('#pages section')
+ const pages=all('#pages > section')
  const entries=[],labels=[]
  for(const [index,page] of pages.entries()){
   const category=groups[index][0]
@@ -81,9 +94,21 @@ function setupSettingsSearch(){
   for(const row of page.querySelectorAll('.group > .row')){
    if(row.closest('.group[hidden]')||row.hidden)continue
    const title=row.querySelector('h3')?.textContent
-   if(title)add(title,row,row.textContent)
+   if(title){
+    const heading=row.closest('.group').previousElementSibling
+    const section=heading?.matches('.sectionHeading,summary')?heading.textContent:''
+    const detail=Array.from(row.querySelectorAll('p,kbd,option,button'),e=>e.textContent).join(' ')
+    add(title,row,section+' '+detail)
+   }
   }
+  if(groups[index][1]==='menu')add('Edit Quick settings',page.querySelector('#quickActive'),'customize menu reorder hide items')
+  if(groups[index][1]==='shield'){
+   for(const summary of page.querySelectorAll('.dashboard details>summary'))add(summary.textContent,summary)
+  }
+  if(groups[index][1]==='import')add('Browser profiles',page.querySelector('#scanProfiles'),'import bookmarks tabs history from another browser')
   if(groups[index][1]==='palette'){
+   add('Edit site shortcuts',page.querySelector('#quickAdd'),'new tab links tiles favourites')
+   add('Toolbar buttons',page.querySelector('#directTools summary'),'drag rearrange toolbar icons')
    add('Themes',page.querySelector('.choices'),Object.keys(themes).join(' '))
    add('Wallpapers',page.querySelector('.desktopCard'),'background desktop wallpaper engine image picture mp4 video webm')
    add('Custom background image',page.querySelector('.pictureCard'),'wallpaper wallpaper image photo dim fit fill')
@@ -94,7 +119,7 @@ function setupSettingsSearch(){
  send('settingIndex',JSON.stringify(labels))
  labels.length=0
  let serial=0,pending=false,afterSearch=''
- const category=()=>Math.max(0,Array.from(all('nav button')).findIndex(b=>b.classList.contains('current')))
+ const category=()=>Math.max(0,Array.from(all('nav button[data-section]')).findIndex(b=>b.classList.contains('current')))
  input.oninput=()=>{
   hideAccount()
   const query=input.value.trim()
@@ -112,11 +137,14 @@ function setupSettingsSearch(){
   syncPreview()
   results.hidden=false
   syncToolbarEditor()
-  results.innerHTML='<h1>'+matches.length+(matches.length===1?' result':' results')+'</h1>'
+  results.innerHTML='<h1></h1>'
   const box=document.createElement('div')
   box.className='group'
+  let shown=0
   for(const row of matches){
    const {index,title,target,category}=entries[row]
+   if(!target.isConnected||target.closest('[hidden]:not(section):not(#settings)'))continue
+   shown++
    const b=document.createElement('button')
    b.textContent=title
    const sub=document.createElement('small')
@@ -125,17 +153,19 @@ function setupSettingsSearch(){
    b.onclick=()=>{
     showGroup(index)
     if(target===pages[index]){$('nav button.current').focus();return}
-    const more=target.closest('.prefMore')
-    if(more)more.open=true
+    for(let node=target;node&&node!==pages[index];node=node.parentElement){
+     if(node.matches('details'))node.open=true
+    }
     target.scrollIntoView({block:'center'})
     target.classList.add('searchHit')
     setTimeout(()=>target.classList.remove('searchHit'),1200)
-    const control=target.matches('button,summary')?target:target.querySelector('button:enabled,input:enabled,select:enabled')
+    const control=target.matches('button:enabled,summary')?target:target.querySelector('button:enabled,input:enabled,select:enabled,textarea:enabled')
     control?.focus({preventScroll:true})
    }
    box.append(b)
   }
-  if(!matches.length)box.innerHTML='<div class="emptyMenu">No settings found. Try a different word.</div>'
+  results.firstChild.textContent=shown+(shown===1?' result':' results')
+  if(!shown)box.innerHTML='<div class="emptyMenu">No settings found. Try a different word.</div>'
   results.append(box)
   $('#pages').scrollTop=0
   if(document.activeElement===input&&settingsActive(state)){
@@ -161,12 +191,37 @@ function setupSettingsSearch(){
   if(e.key==='ArrowDown'&&!results.hidden){results.querySelector('button')?.focus();e.preventDefault()}
  }
 }
-function showMaster(value){
- const reset=$('#masterReset')
- $('#masterSlider').value=value
- reset.textContent=value+'%'
- reset.classList.toggle('boosted',value>100)
+function bindMaster(row){
+ const slider=row.querySelector('input'),reset=row.querySelector('button')
+ let timer=0,editing=false
+ function display(value){
+  slider.value=value
+  slider.setAttribute('aria-valuetext',value+'%')
+  reset.textContent=value+'%'
+  reset.classList.toggle('boosted',value>100)
+ }
+ function commit(value){
+  clearTimeout(timer)
+  timer=0
+  editing=false
+  display(value)
+  send('masterVolume',JSON.stringify([value,true]))
+ }
+ slider.oninput=()=>{
+  editing=true
+  display(+slider.value)
+  // Coalesce drag events before asking Rust to update every window.
+  if(!timer)timer=setTimeout(()=>{
+   timer=0
+   if(slider.isConnected)send('masterVolume',JSON.stringify([+slider.value,false]))
+  },40)
+ }
+ slider.onchange=()=>commit(+slider.value)
+ slider.onblur=()=>{if(editing)commit(+slider.value)}
+ reset.onclick=()=>commit(100)
+ return value=>{if(!editing)display(value)}
 }
+let showMaster
 function masterVolumeRow(page){
  const heading=document.createElement('h2')
  heading.className='sectionHeading'
@@ -175,17 +230,10 @@ function masterVolumeRow(page){
  group.className='group'
  const row=document.createElement('div')
  row.className='row'
- row.innerHTML='<div><h3>Master volume</h3><p>Applies to all tabs.</p></div><div class="wallActions"><input id="masterSlider" type="range" min="0" max="200" value="100" aria-label="Master volume"><button class="outline" id="masterReset" title="Reset to 100%">100%</button></div>'
+ row.innerHTML='<div><h3>Master volume</h3><p>Tabs and interface sounds. Above 100% boosts supported audio.</p></div><div class="wallActions"><input id="masterSlider" type="range" min="0" max="200" value="100" aria-label="Master volume"><button class="outline" id="masterReset" title="Reset to 100%">100%</button></div>'
  group.append(row)
  page.querySelector('h1').after(heading,group)
- const slider=row.querySelector('input')
- function adjust(v,save){
-  showMaster(v)
-  send('masterVolume',JSON.stringify([v,save]))
- }
- slider.oninput=()=>adjust(+slider.value,false)
- slider.onchange=()=>adjust(+slider.value,true)
- row.querySelector('button').onclick=()=>adjust(100,true)
+ showMaster=bindMaster(row)
 }
 function customToneRow(page){
  const row=document.createElement('div');row.className='row'
@@ -200,11 +248,11 @@ function downloadsSettingsPage(page){
  idmRow.id='idmGroup'
  idmRow.innerHTML='<div><h3>IDM Integration Module</h3><p id="idmInfo"></p></div><button id="idmToggle" type="button" role="switch" aria-label="IDM Integration Module" class="switch"></button>'
  page.querySelector('[data-pref=idm_min_mb]').closest('.group').prepend(idmRow)
- $('#idmToggle').onclick=()=>change('idm',!state.prefs.idm)
+ $('#idmToggle').onclick=()=>change('idm',!state.idmEnabled)
  const folderRow=document.createElement('div')
  folderRow.className='row'
  folderRow.innerHTML='<div><h3>Downloads folder</h3></div><button type="button" class="outline" data-op="downloadsFolder">Open folder</button>'
- page.querySelector('[data-pref=auto_clear_downloads_days]').closest('.group').append(folderRow)
+ page.querySelector('[data-pref=auto_clear_downloads_days]').closest('.group').prepend(folderRow)
 }
 let settingsBuilt=false
 function mountSettings(){
@@ -215,12 +263,13 @@ function mountSettings(){
  buildSettings()
  buildQuickEditor()
  initToolbarEditor()
+ setupSettingsSearch()
  toolbarKey=appliedTools=undefined
  sessionKey=''
  if(desktopInfo)showDesktopInfo(desktopInfo)
 }
 function buildSettings(){
- const pages=all('#pages section'),buttons=all('nav button[data-section]')
+ const pages=all('#pages > section'),buttons=all('nav button[data-section]')
  for(const [i,[title,symbol]] of groups.entries()){
   const nav=buttons[i],page=pages[i]
   nav.insertAdjacentHTML('afterbegin',icon(symbol))
@@ -259,20 +308,15 @@ function buildSettings(){
    page.firstChild.after(choices)
    page.querySelector('[data-pref=wallpaper]').closest('.row').after(pictureControls())
   }
-  if(symbol==='screen')page.querySelector('[data-pref=stream_border]').closest('.group').append(streamBorderColours())
+  if(symbol==='screen'){
+   page.querySelector('[data-pref=stream_border]').closest('.group').append(streamBorderColours())
+  }
   if(symbol==='sound'){masterVolumeRow(page);customToneRow(page)}
   if(symbol==='palette'){wallpaperControls(page);buildToolbarEditor(page)}
   if(symbol==='download')downloadsSettingsPage(page)
   if(symbol==='shield')dashboardControls(page)
   if(symbol==='globe'){
-   const defRow=document.createElement('div')
-   defRow.className='row'
-   defRow.innerHTML='<div><h3>Default browser</h3></div><button type="button" class="outline" data-op="defaultBrowser">Windows defaults</button>'
-   page.querySelector('[data-pref=engine]').closest('.group').append(defRow)
-   const updRow=document.createElement('div')
-   updRow.className='row'
-   updRow.innerHTML='<div><h3 id="updateHeading">Naut</h3><p id="updateNote"></p></div><div class="linkTools"><button type="button" class="outline" id="checkUpdate">Check for updates</button><button type="button" class="outline" id="viewRelease" hidden>Release notes</button><button type="button" class="outline primary" id="installUpdate" hidden>Update &amp; restart</button></div>'
-   page.querySelector('[data-pref=auto_update]').closest('.group').append(updRow)
+   // Static settings rows come from the Rust settings template.
    $('#checkUpdate').onclick=()=>send('checkUpdate')
    $('#installUpdate').onclick=()=>send('installUpdate')
    $('#viewRelease').onclick=()=>{if(state?.update?.url)send('open',state.update.url)}
@@ -286,24 +330,43 @@ function buildSettings(){
   if(symbol==='keyboard')buildShortcutEditor(page)
  }
  showGroup(0)
- setupSettingsSearch()
 }
 function extensionsPage(page){
- page.insertAdjacentHTML('beforeend',
-  '<div class="group"><div class="row"><div><h3>Chrome Web Store</h3><form class="row" id="storeSearch"><input aria-label="Search Chrome Web Store" placeholder="Find extensions" maxlength="160"><button class="outline primary" type="submit">Search store</button></form><p>Choose Add to Naut to install immediately. Only install extensions you trust. They can read and change your browsing data.</p></div></div>'+
-  '<div class="row"><div><h3>Install from this PC</h3><p role="status" id="extStatus"></p></div><div class="linkTools"><button class="outline" id="extArchive">Add .crx / .zip</button><button class="outline" id="extFolder">Add folder</button></div></div></div>'+
-  '<h2 class="sectionHeading">Installed extensions</h2>'+
-  '<div class="group" id="extList"></div>'+
-  '<p>Reload tabs after changes. Update extensions manually. Some Chrome features are unavailable.</p>'+
-  '<p>Vencord Web is on by default. Discord prohibits client modifications. You can disable it above.</p>')
+ // The extension panel is already part of the settings template.
  $('#storeSearch').onsubmit=e=>{
   e.preventDefault()
   const q=e.target.elements[0].value.trim()
   send('open','https://chromewebstore.google.com/'+(q?'search/'+encodeURIComponent(q):'category/extensions'))
  }
  $('#extArchive').onclick=()=>send('extInstall','file')
+ $('#extMeasure').onclick=()=>{
+  const ticket=++usageTicket
+  $('#extMeasure').disabled=true
+  $('#extUsageStatus').textContent='Measuring for one second…'
+  $('#extReadings').replaceChildren()
+  send('extensionUsage',String(ticket))
+  usageTimeout=setTimeout(()=>extensionReport(ticket,null),6000)
+ }
  setupToolbarEditor(page)
  $('#extFolder').onclick=()=>send('extInstall','folder')
+}
+let usageTicket=0,usageTimeout
+function extensionReport(ticket,rows){
+ if(ticket!==usageTicket||!$('#extMeasure'))return
+ clearTimeout(usageTimeout)
+ $('#extMeasure').disabled=false
+ $('#extReadings').replaceChildren()
+ $('#extUsageStatus').textContent=!rows?'This WebView2 runtime could not report usage.':!rows.length?'No active extensions found.':
+  'Total RAM includes private and shared memory. Shared renderers include other frames. Scripts in tabs and workers may have no separate reading.'
+ for(const [name,value] of rows||[]){
+  const line=document.createElement('div')
+  line.className='row'
+  const label=document.createElement('span'),metric=document.createElement('strong')
+  label.textContent=name
+  metric.textContent=value
+  line.append(label,metric)
+  $('#extReadings').append(line)
+ }
 }
 function extStatus(msg){
  const el=$('#extStatus')
@@ -312,6 +375,14 @@ function extStatus(msg){
 function refreshExtensions(s){
  const box=$('#extList')
  if(!box)return
+ $('#extUsage').hidden=!!s.incognito
+ if(state?.extensions!==s.extensions||state?.ubo!==s.ubo){
+  ++usageTicket
+  clearTimeout(usageTimeout)
+  $('#extMeasure').disabled=false
+  $('#extReadings').replaceChildren()
+  $('#extUsageStatus').textContent='Measure memory and CPU on demand.'
+ }
  const items=s.extensions||[]
  box.replaceChildren()
  if(!items.length){
@@ -434,11 +505,12 @@ function appearance(s,firstSettings=false){
  }
  for(const sw of all('.swatch'))sw.disabled=!p.stream_border
  $('#idmToggle').disabled=!s.idmAvailable||s.incognito||p.protect_downloads
- $('#idmToggle').classList.toggle('checked',!!s.idmEnabled)
- $('#idmToggle').setAttribute('aria-checked',String(!!s.idmEnabled))
+ const usingIdm=!!s.idmEnabled&&!$('#idmToggle').disabled
+ $('#idmToggle').classList.toggle('checked',usingIdm)
+ $('#idmToggle').setAttribute('aria-checked',String(usingIdm))
  const idmMb=p.idm_min_mb??500
  const idmLimitText=idmMb===0?'all web downloads':('downloads over '+idmSize(idmMb))
- $('#idmInfo').textContent=s.incognito?'IDM is off in Incognito.':p.protect_downloads?'Download protection keeps transfers in Naut.':s.idmAvailable?'Automatically sends '+idmLimitText+' to IDM.'+(idmMb>0?' Smaller files use Naut.':''):'IDM not detected. Naut will handle downloads.'
+ $('#idmInfo').textContent=s.incognito?'IDM is off in Incognito.':p.protect_downloads?'Download protection keeps transfers in Naut.':!s.idmAvailable?'IDM not detected. Naut handles downloads.':!usingIdm?'IDM is off. Naut handles downloads.':'Send '+idmLimitText+' to IDM.'+(idmMb>0?' Smaller files stay in Naut.':'')
  $('#sessionNote').textContent=s.incognito?'Incognito uses a separate temporary profile. Downloads stay on this PC.':(s.savedProfile?'Using your saved profile.':'Temporary site data is removed on normal exit. Bookmarks, settings and downloads stay on this PC.')+(p.remember_sites!==!!s.savedProfile?' Open a new window to use the changed setting.':'')
  $('#removeSound').hidden=!s.sound
  $('#chooseSound').textContent=s.sound?'Change WAV':'Choose WAV'
@@ -446,7 +518,9 @@ function appearance(s,firstSettings=false){
  b.dataset.theme=p.theme
  applyCustom(s)
  if(settingsBuilt)wallpaperSettings(s)
- if(s.muted||p.tone!=='Custom'||s.sound!==state?.sound)customAudio?.pause()
+ if(interfaceGain)interfaceGain.gain.value=s.muted?0:masterFactor(p)
+ if(s.muted||p.tone!=='Custom'||s.sound!==state?.sound||!masterFactor(p))customAudio?.pause()
+ else if(customAudio)customAudio.volume=Math.min(1,p.volume*masterFactor(p)/customAudio.boost)
  b.classList.toggle('motion',p.motion)
  b.classList.toggle('memory-saver',p.saver)
  b.classList.toggle('compact',p.compact)
@@ -460,7 +534,11 @@ function appearance(s,firstSettings=false){
  if(s.update)syncUpdateUI(s)
  if(state?.prefs.compact!==p.compact)landscape()
  if(!settingsBuilt)return
- all('.choice').forEach(el=>el.classList.toggle('chosen',p.theme===el.dataset.theme))
+ all('.choice').forEach(el=>{
+  const selected=p.theme===el.dataset.theme
+  el.classList.toggle('chosen',selected)
+  el.setAttribute('aria-pressed',String(selected))
+ })
  for(const c of all('[data-pref]')){
   const k=c.dataset.pref
   const v=k==='mute'?s.muted:k==='stream'?s.stream:k==='ublock'?s.ubo:p[k]
@@ -469,17 +547,18 @@ function appearance(s,firstSettings=false){
   }else if(v!==undefined&&c.value!==String(v))c.value=v
   if(k==='save_previews'||k==='unload_idle'||k==='music_memory'||k==='video_low_memory'||k==='popout_quality')c.disabled=!p.saver
   if(k==='steady_playback')c.disabled=!p.saver||(!p.video_low_memory&&!p.music_memory)
+  if(k==='volume')c.title=v+'%'
   if(k==='tone')c.querySelector('option[value=Custom]').disabled=!s.sound
   if(k==='remember_sites'||k==='recover_tabs'||k==='startup_restore'||k==='background'||k==='auto_clear_downloads_days'||k==='auto_clear_history_days'||k==='auto_update')c.disabled=!!s.incognito
-  if(k==='idm_min_mb')c.disabled=!!s.incognito
+  if(k==='idm_min_mb')c.disabled=$('#idmToggle').disabled||!s.idmEnabled
   if(k==='winrar_extract')c.disabled=!s.winrarAvailable||!!s.incognito||p.protect_downloads
   if(k==='winrar_delete')c.disabled=!s.winrarAvailable||!!s.incognito||!p.winrar_extract||p.protect_downloads
   if(k==='wallpaper_motion')c.disabled=!p.motion
-  if(k==='preview')c.disabled=s.muted||!p.volume
+  if(k==='preview')c.disabled=s.muted||!p.volume||!masterFactor(p)
  }
  const wrNote=$('[data-pref=winrar_extract]')?.closest('.row')?.querySelector('p')
- if(wrNote)wrNote.textContent=s.incognito?'Auto-extraction is off in Incognito.':s.winrarAvailable?'Using '+(s.extractorName||'WinRAR')+'. Unpacks ZIP, RAR and 7z files into separate folders. Excludes IDM downloads.':'Install WinRAR or 7-Zip to extract archives.'
- if(firstSettings||!state||state.extensions!==s.extensions)refreshExtensions(s)
+ if(wrNote)wrNote.textContent=s.incognito?'Auto-extraction is off in Incognito.':p.protect_downloads?'Download protection disables automatic extraction.':s.winrarAvailable?'Using '+(s.extractorName||'WinRAR')+'. Unpacks ZIP, RAR and 7z files into separate folders. Excludes IDM downloads.':'Install WinRAR or 7-Zip to extract archives.'
+ if(firstSettings||!state||state.extensions!==s.extensions||state.ubo!==s.ubo||state.incognito!==s.incognito)refreshExtensions(s)
 }
 function syncUpdateUI(s){
  const u=s.update||{}
@@ -566,6 +645,8 @@ function fillQuickSettings(menu){
   if(hidden.has(key))el.remove()
   else items.set(key,el)
  }
+ const volume=items.get('masterVolume')
+ const syncVolume=volume&&bindMaster(volume)
  const links=menu.querySelector('.quickLinks')
  const custom=state.prefs.quick_order?.length
  const footer=menu.querySelector('.customizeAction')
@@ -593,12 +674,13 @@ function fillQuickSettings(menu){
   else if(open){closeMenu();send(open)}
  }
  menu.refresh=s=>{
+  syncVolume?.(s.prefs.master_volume??100)
   const tor=s.tor||{}
   for(const b of toggles){
    const key=b.dataset.toggle
    if(key==='background')b.disabled=!!s.incognito
    if(key==='tor'||key==='tor_kill_switch')b.disabled=!tor.available
-   b.setAttribute('aria-checked',String(key==='ublock'?s.ubo:key==='tor'?!!s.prefs.tor:key==='tor_kill_switch'?!!s.prefs.tor_kill_switch:s.prefs[key]))
+   b.setAttribute('aria-checked',String(!!s.prefs[key]))
   }
   if(torStatus.isConnected){
    const phase=tor.phase||'off'
@@ -636,15 +718,29 @@ function initShell(){
   let el=document.createElement('div');el.className='edge';el.dataset.edge=d
   el.onmousedown=e=>{if(!e.button){e.preventDefault();send('resize',d)}};document.body.append(el)
  }
- let down=null
- $('#titleRow').onmousedown=$('#strip').onmousedown=e=>{
-  if(e.button||e.target.closest('button,.tab'))return
-  if(e.detail===2){send('max');return}
-  down=[e.screenX,e.screenY]
+ // Keep the gesture when a fast drag leaves the narrow strip and crosses
+ // into the separate site WebView. Tab drags own their own pointer.
+ const caption=e=>!e.button&&!e.target.closest('button,.slot,.tab')
+ for(const row of [$('#titleRow'),$('#strip')]){
+  let down=null
+  row.onpointerdown=e=>{
+   if(!caption(e)||!e.isPrimary)return
+   if(e.isTrusted)row.setPointerCapture(e.pointerId)
+   down={id:e.pointerId,x:e.screenX,y:e.screenY,
+    origin:[Math.round(e.clientX*devicePixelRatio),Math.round(e.clientY*devicePixelRatio)]}
+  }
+  row.onpointermove=e=>{
+   if(!down||down.id!==e.pointerId)return
+   if(!(e.buttons&1)){down=null;return}
+   if(Math.hypot(e.screenX-down.x,e.screenY-down.y)<=3)return
+   const origin=down.origin
+   down=null
+   if(row.hasPointerCapture(e.pointerId))row.releasePointerCapture(e.pointerId)
+   send('drag',JSON.stringify(origin))
+  }
+  row.onpointerup=row.onpointercancel=row.onlostpointercapture=e=>{
+   if(down?.id===e.pointerId)down=null
+  }
+  row.ondblclick=e=>{if(caption(e))send('max')}
  }
- document.addEventListener('mousemove',e=>{
-  if(!down||!(e.buttons&1))return
-  if(Math.hypot(e.screenX-down[0],e.screenY-down[1])>3){down=null;send('drag')}
- })
- document.addEventListener('mouseup',()=>down=null)
 }
